@@ -4,6 +4,7 @@ import { defaultState, SCHOOL } from "../src/core/types";
 import { Engine, planKey } from "../src/app/engine";
 import { LLMClient, longRangeMilestones, planLines, plannerSystem } from "../src/ai/llmClient";
 import { mockESUHSD } from "../src/core/canvas";
+import { validateBlock } from "../src/core/schedule";
 import { heuristicEstimate, applyEstimate, ruleParse, validateCalls } from "../src/ai/heuristics";
 
 const NOW = new Date(2026, 10, 19, 15, 0);
@@ -279,6 +280,7 @@ describe("assign and reorder", () => {
     const a = store.state.blocks.find((b) => b.id === late.id)!, b = store.state.blocks.find((x) => x.id === early.id)!;
     expect(a.start < b.start).toBe(true);
     expect(a.locked && b.locked).toBe(true);
+    for (const x of [a, b]) expect(validateBlock(store.state.rules, store.state.events, x.start, x.end)).toBeNull();
   });
 
   it("rules understand 'do X on Saturday' and 'X before Y tonight'", () => {

@@ -86,7 +86,8 @@ export interface Task {
   /** a due date the student changed by hand; Canvas sync keeps it */
   due_override?: string;
   logged_minutes: number;
-  status: "open" | "done";
+  /** dismissed = deleted Canvas work, kept so the next sync does not add it again */
+  status: "open" | "done" | "dismissed";
   preclear_by?: string;
   first_step?: string;
   first_step_done?: boolean;

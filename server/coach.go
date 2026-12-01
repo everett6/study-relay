@@ -1231,6 +1231,9 @@ func (s *Server) toolPlanCompetitionGoal(goal, target, deadline string, assign b
 		now := s.now()
 		_, _, err = s.store.Update(func(st *State) error {
 			b := st.bucket(rm.Bucket)
+			if b == nil {
+				return fmt.Errorf("unknown bucket %q", rm.Bucket)
+			}
 			if b.TargetHours < rm.TargetHours {
 				b.TargetHours = rm.TargetHours
 			}

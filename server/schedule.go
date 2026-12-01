@@ -471,10 +471,14 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 		daySlots[i] = FreeGaps(st.Rules, d, st.Events, st.Blocks, now)
 	}
 
-	takeIn := func(from, maxDay int, dur int) (span, bool) {
+	// takeIn claims the first free time from day `from` to `maxDay`, ending by `by` (zero = any time).
+	takeIn := func(from, maxDay int, dur int, by time.Time) (span, bool) {
 		for i := from; i <= maxDay && i < 7; i++ {
 			for j := range daySlots[i] {
 				g := daySlots[i][j]
+				if !by.IsZero() && g.e.After(by) {
+					g.e = by
+				}
 				avail := int(g.e.Sub(g.s).Minutes())
 				if avail < min(dur, minBlock) {
 					continue
@@ -591,7 +595,7 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 				sp, ok = takeAt(i, at, h.Minutes)
 			}
 			if !ok {
-				sp, ok = takeIn(i, i, h.Minutes)
+				sp, ok = takeIn(i, i, h.Minutes, time.Time{})
 			}
 			if !ok {
 				continue
@@ -633,22 +637,17 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 		if need < 5 {
 			continue
 		}
-		minDay, maxDay := 0, 6
-		if t.DueAt != "" {
-			if due, err := parseLocal(t.DueAt, loc); err == nil {
-				diff := int(due.Sub(at(now, 0)).Hours() / 24)
-				if diff >= 0 && diff < maxDay {
-					maxDay = diff
-				}
-				if t.ReviewGap > 0 && diff > 0 {
-					minDay = max(1, diff-1)
-				}
+		minDay, by := 0, time.Time{}
+		if due, err := parseLocal(t.DueAt, loc); err == nil && due.After(now) { // overdue work goes in the first free time
+			by = due
+			if diff := int(due.Sub(at(now, 0)).Hours() / 24); t.ReviewGap > 0 && diff > 0 {
+				minDay = max(1, diff-1)
 			}
 		}
 		rem := need
 		for rem > 0 {
 			chunk := min(rem, blockMin)
-			sp, ok := takeIn(minDay, maxDay, chunk)
+			sp, ok := takeIn(minDay, 6, chunk, by)
 			if !ok {
 				atRisk = append(atRisk, AtRisk{TaskID: t.ID, Title: t.Title, Minutes: rem, Reason: "not enough free time before deadline"})
 				break

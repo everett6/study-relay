@@ -144,6 +144,16 @@ describe("Relay AI full privileges & short-term vs long-term tools", () => {
     expect(postBody.local_llm_auto_route).toBe("auto");
   });
 
+  it("does not save AI models when the current list could not be read", async () => {
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} });
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => init?.method === "POST" ? new Response("{}") : new Response("down", { status: 502 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const engine = new Engine(new Store(null, false), new LLMClient(), () => NOW);
+    const [call] = validateCalls([{ tool: "configure_ai", args: { add_fallback: "nvidia/nemotron:free" } }]);
+    await engine.apply(call, "", NOW).catch(() => {});
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
+
   it("move_block finds and reschedules ongoing or overslept blocks on from_date", async () => {
     const store = new Store(null, false);
     store.state = defaultState();

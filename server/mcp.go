@@ -370,7 +370,6 @@ func (s *Server) mcpDelete(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	s.touchPresence()
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {
 		httpError(w, http.StatusBadRequest, "read error")
@@ -927,6 +926,7 @@ var typeOf = map[string]string{"homework": "HW", "quiz": "Quiz", "test": "Exam",
 var baseLoad = map[string]int{"homework": 3, "quiz": 3, "test": 5, "lab": 3, "project": 4}
 
 func blocksFor(minutes, block, minBlock int) []int {
+	block = max(block, 15) // a saved 0 would never end the loop
 	out := []int{}
 	for minutes >= block {
 		out = append(out, block)
@@ -959,25 +959,10 @@ func (s *Server) toolTask(a taskArgs) (map[string]any, error) {
 				return fmt.Errorf("no task with id %s", a.TaskID)
 			}
 		} else if a.Match != "" {
-			q := strings.ToLower(a.Match)
-			var hits []*Task
-			for i := range st.Tasks {
-				if st.Tasks[i].Status == "open" &&
-					strings.Contains(strings.ToLower(st.Tasks[i].Course+" "+st.Tasks[i].Title), q) {
-					hits = append(hits, &st.Tasks[i])
-				}
+			var err error
+			if t, err = st.matchTask(a.Match, "open"); err != nil {
+				return err
 			}
-			if len(hits) == 0 {
-				return fmt.Errorf("no open task matches %q", a.Match)
-			}
-			if len(hits) > 1 {
-				names := []string{}
-				for _, h := range hits {
-					names = append(names, h.Title)
-				}
-				return fmt.Errorf("ambiguous match %q: %s", a.Match, strings.Join(names, "; "))
-			}
-			t = hits[0]
 		}
 		if t != nil { // override
 			if a.EstMinutes == nil && a.CognitiveLoad == nil {
@@ -1197,6 +1182,9 @@ func (s *Server) toolTimer(a timerArgs) (map[string]any, error) {
 				outcome = "done_early"
 			}
 			b := st.bucket(t.Bucket)
+			if b == nil {
+				return fmt.Errorf("unknown bucket %q", t.Bucket)
+			}
 			b.LoggedMinutes += actual
 			fb := Feedback{Kind: "session", Bucket: t.Bucket, TaskType: "Goal", AIMinutes: float64(t.PlannedMin),
 				RealMinutes: actual, Energy: energy, At: now.Format(localLayout)}
@@ -1312,13 +1300,13 @@ func (s *Server) toolMarkTask(taskID, match, status string) (map[string]any, err
 		if taskID != "" {
 			target = st.task(taskID)
 		} else if match != "" {
-			q := strings.ToLower(match)
-			for i := range st.Tasks {
-				t := &st.Tasks[i]
-				if strings.Contains(strings.ToLower(t.Title+" "+t.Course), q) {
-					target = t
-					break
-				}
+			from := "open"
+			if status == "open" {
+				from = "done"
+			}
+			var err error
+			if target, err = st.matchTask(match, from); err != nil {
+				return err
 			}
 		}
 		if target == nil {
@@ -1413,6 +1401,9 @@ func (s *Server) toolManageBlock(a blockArgs) (map[string]any, error) {
 		}
 		st.Meta.NeedsReplan = true
 		res = map[string]any{"block": *b, "needs_replan": true}
+		if err := ValidateBlock(st.Rules, st.Events, *b, s.loc); a.Action == "move" && err != nil {
+			res["warning"] = err.Error()
+		}
 		return nil
 	})
 	return res, err
@@ -1425,6 +1416,9 @@ func (s *Server) toolSetBucket(key string, targetHours, load *float64) (map[stri
 	var updated Bucket
 	_, _, err := s.store.Update(func(st *State) error {
 		b := st.bucket(strings.ToUpper(strings.TrimSpace(key)))
+		if b == nil {
+			return fmt.Errorf("unknown bucket %q", key)
+		}
 		if targetHours != nil {
 			if *targetHours < 0 || *targetHours > 40 {
 				return fmt.Errorf("target_hours must be 0-40")
@@ -1561,7 +1555,44 @@ func rulesChange(a rulesArgs) (string, string) {
 	return strings.Join(keys, ","), "Change routine: " + strings.Join(parts, ", ")
 }
 
-func applyRulesArgs(r *Rules, a rulesArgs) bool {
+// checkClock rejects anything but a 24-hour HH:MM, the only form the planners read.
+func checkClock(name, v string) error {
+	if _, err := time.Parse("15:04", v); err != nil || len(v) != 5 {
+		return fmt.Errorf("%s must be HH:MM (24-hour), got %q", name, v)
+	}
+	return nil
+}
+
+func (a rulesArgs) check() error {
+	for _, f := range []struct {
+		name   string
+		v      *int
+		lo, hi int
+	}{
+		{"after_school_min", a.AfterSchoolMin, 0, 180}, {"break_min", a.BreakMin, 0, 60}, {"block_min", a.BlockMin, 15, 120},
+		{"dinner_min", a.DinnerMin, 0, 240}, {"preclear_hours", a.PreclearHours, 0, 168},
+	} {
+		if f.v != nil && (*f.v < f.lo || *f.v > f.hi) {
+			return fmt.Errorf("%s must be %d-%d", f.name, f.lo, f.hi)
+		}
+	}
+	for _, f := range []struct {
+		name string
+		v    *string
+	}{{"dinner_start", a.DinnerStart}, {"sleep_cutoff", a.SleepCutoff}, {"school_start", a.SchoolStart}, {"school_end", a.SchoolEnd}} {
+		if f.v != nil {
+			if err := checkClock(f.name, *f.v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func applyRulesArgs(r *Rules, a rulesArgs) (bool, error) {
+	if err := a.check(); err != nil {
+		return false, err
+	}
 	changed := false
 	if a.AfterSchoolMin != nil {
 		r.AfterSchoolMin = *a.AfterSchoolMin
@@ -1599,15 +1630,18 @@ func applyRulesArgs(r *Rules, a rulesArgs) bool {
 		r.PreclearHours = *a.PreclearHours
 		changed = true
 	}
-	return changed
+	return changed, nil
 }
 
 func (s *Server) toolUpdateRules(a rulesArgs) (map[string]any, error) {
 	var out Rules
 	changed := false
 	_, _, err := s.store.Update(func(st *State) error {
-		if applyRulesArgs(&st.Rules, a) {
-			changed = true
+		var err error
+		if changed, err = applyRulesArgs(&st.Rules, a); err != nil {
+			return err
+		}
+		if changed {
 			st.Meta.NeedsReplan = true
 			if keys, did := rulesChange(a); keys != "" {
 				st.recordDecision("set_schedule:"+keys, did, mcpSaid, s.now().In(s.loc).Format("2006-01-02"))

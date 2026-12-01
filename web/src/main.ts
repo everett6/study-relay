@@ -12,7 +12,7 @@ import { rankOpenRouterFreeModels, type OpenRouterFreeModel } from "./ai/openRou
 import { TASK_TYPE } from "./ai/heuristics";
 import { CfCScheduler } from "./ai/cfcScheduler";
 import { MODE_COPY, recentRecord } from "./ai/momentum";
-import { Engine, TRACE_ACTIONS, uid, type Reply } from "./app/engine";
+import { Engine, TRACE_ACTIONS, uid, workKey, type Reply } from "./app/engine";
 import { EFFORT_IMPACT, QUADRANT, rankTasks, type Quadrant, type TaskRank } from "./core/matrix";
 import { checkRange, hmAdd } from "./app/blocks";
 import { Voice, speechSupported } from "./app/voice";
@@ -1257,7 +1257,7 @@ function Tasks(s: State) {
   const seenKeys = new Set<string>();
   const cutoff14 = addDays(t0, -14).getTime();
   const hasCleanup = open.some((t) => {
-    const k = `${t.course.trim().toLowerCase()}|${t.title.trim().toLowerCase()}`;
+    const k = workKey(t);
     if (seenKeys.has(k)) return true;
     seenKeys.add(k);
     return t.source !== "manual" && !!t.due_at && parseLocal(t.due_at).getTime() < cutoff14;
@@ -1451,15 +1451,20 @@ async function doCanvasSync(btn?: HTMLButtonElement) {
     const t = now();
     const ics = localStorage.getItem("ics_url");
     let incoming: Task[];
+    let submitted: string[] = [];
     let flagNote = "";
     try {
-      const r = await syncCanvas(proxyFetcher(), t); incoming = r.tasks; engine.updateGrades(r.grades, t);
+      const r = await syncCanvas(proxyFetcher(), t); incoming = r.tasks; submitted = r.submitted; engine.updateGrades(r.grades, t);
       if (r.flags) { const f = engine.updateFlags(r.flags, t); if (f.added) flagNote = ` Found ${f.added} zero/missing item${f.added > 1 ? "s" : ""}${f.planned ? `, planned make-up time for ${f.planned}` : ""}.`; }
     }
     catch (e) { if (!ics) throw e; incoming = await syncICS(proxyFetcher(), ics, t); }
-    const r = mergeTasks(store.state.tasks, incoming);
-    store.update((st) => { st.tasks = r.tasks; st.meta.last_canvas_sync = fmtLocal(t); });
-    toast(`Canvas synced: ${incoming.length} open assignments, ${r.added} new.${flagNote}`, flagNote ? "warn" : "ok");
+    let added = 0;
+    store.update((st) => { // merge inside the update: a replay after a 409 must not bring back this tab's older list
+      const r = mergeTasks(st.tasks, incoming, submitted);
+      ({ tasks: st.tasks, added } = r);
+      st.meta.last_canvas_sync = fmtLocal(t);
+    });
+    toast(`Canvas synced: ${incoming.length} open assignments, ${added} new.${flagNote}`, flagNote ? "warn" : "ok");
     await engine.estimateMissing();
   } catch (e) {
     toast(`Canvas sync failed: ${(e as Error).message}`, "warn");
@@ -2543,8 +2548,8 @@ function openSettings() {
         h("button", { type: "button", class: "btn ghost sm", onclick: () => { const n = engine.clearSampleData(); toast(n ? `Cleared ${n} sample task(s).` : "No sample data found.", "ok"); } }, "Clear sample data"),
         h("button", { type: "button", class: "btn ghost sm", onclick: () => { localStorage.removeItem("relay_token"); close(); openLoginSheet(); } }, "Sign out"),
         h("button", { type: "button", class: "btn ghost sm danger", onclick: async () => {
-          if (!(await confirmSheet("Reset all data?", "Clears all tasks, blocks, and sessions to start fresh.", "Reset everything"))) return;
-          await api("/api/account/reset", { method: "POST" });
+          if (!(await confirmSheet("Reset all data?", "Clears all tasks, blocks, sessions and AI usage to start fresh. The activity log and the daily backups (7 days) stay on the relay.", "Reset everything"))) return;
+          await api("/api/account/reset", {});
           location.reload();
         } }, "Reset all")),
       h("button", { class: "btn primary", onclick: () => {
@@ -3007,12 +3012,14 @@ async function openSetupWizard() {
   };
   const canvasTok = h("input", { type: "password", placeholder: "Canvas API Token", autocomplete: "off" });
   const testOut = h("p", { class: "muted small" }, "");
+  const saveCanvas = () => api("/api/integrations/config", { canvas_base_url: canvasUrl.value.trim(), canvas_api_token: canvasTok.value.trim() })
+    .then(() => true, (e: Error) => { toast(`Couldn't save Canvas: ${e.message}`, "warn"); return false; });
   const testBtn = h("button", {
     type: "button",
     class: "btn ghost sm",
     onclick: async () => {
       testOut.textContent = "Testing Canvas…";
-      await api("/api/integrations/config", { method: "POST", body: JSON.stringify({ canvas_base_url: canvasUrl.value.trim(), canvas_api_token: canvasTok.value.trim() }) }).catch(() => {});
+      if (!(await saveCanvas())) { testOut.textContent = "Not saved."; return; }
       const r = await api<Record<string, { ok: boolean; detail: string }>>("/api/integrations/test", {}).catch(() => null);
       const c = r?.canvas;
       testOut.textContent = c ? (c.ok ? `Connected: ${c.detail}` : `Error: ${c.detail}`) : "Could not reach server.";
@@ -3030,7 +3037,8 @@ async function openSetupWizard() {
         h("div", { class: "row end" },
           h("button", { type: "button", class: "btn ghost", onclick: () => { localStorage.setItem("setup_done", "1"); close(); } }, "Skip"),
           h("button", { type: "button", class: "btn primary", onclick: async () => {
-            await api("/api/presets/apply", { method: "POST", body: JSON.stringify({ id: presetSel.value }) }).catch(() => {});
+            try { await api("/api/presets/apply", { id: presetSel.value }); }
+            catch (e) { toast(`Couldn't apply the preset: ${(e as Error).message}`, "warn"); return; }
             store.update((st) => { const v = sleepInp.value; st.rules.sleep_cutoff = v && v >= "18:00" ? v : "22:30"; engine.replanInto(st); });
             step = 2; draw();
           } }, "Next")));
@@ -3044,7 +3052,7 @@ async function openSetupWizard() {
           h("button", { type: "button", class: "btn ghost", onclick: () => { step = 1; draw(); } }, "Back"),
           h("button", { type: "button", class: "btn primary", onclick: async () => {
             if (canvasTok.value.trim()) {
-              await api("/api/integrations/config", { method: "POST", body: JSON.stringify({ canvas_base_url: canvasUrl.value.trim(), canvas_api_token: canvasTok.value.trim() }) }).catch(() => {});
+              if (!(await saveCanvas())) return;
             }
             step = 3; draw();
           } }, "Next")));
@@ -3130,7 +3138,10 @@ document.addEventListener("keydown", (e) => {
   if (!store.state.tasks.length && integrations.canvas_server_token) void doCanvasSync();
   else void engine.estimateMissing();
   void refreshGrades();
-  setInterval(async () => { if (await store.pull()) engine.afterSync(); }, 5000);
+  setInterval(async () => {
+    if (document.hidden && store.status === "synced") return; // an unsaved edit still retries in the background
+    if (await store.pull()) engine.afterSync();
+  }, 5000);
   setInterval(() => { engine.afterSync(); render(); }, 60000); // close out passed blocks, refresh countdowns
   document.addEventListener("visibilitychange", async () => { if (!document.hidden && (await store.pull())) engine.afterSync(); });
 })();

@@ -235,9 +235,10 @@ func (s *Server) buildDigest() (map[string]any, error) {
 
 	openCount, doneCount := 0, 0
 	for _, t := range st.Tasks {
-		if t.Status == "done" {
+		switch t.Status {
+		case "done":
 			doneCount++
-		} else {
+		case "open":
 			openCount++
 		}
 	}

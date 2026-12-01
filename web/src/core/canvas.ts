@@ -88,13 +88,16 @@ interface RawAssignment {
   } | null;
 }
 
+const isSubmitted = (a: RawAssignment): boolean =>
+  !!a.submission && (!!a.submission.submitted_at || ["submitted", "graded", "pending_review"].includes(a.submission.workflow_state ?? ""));
+
 /** Convert Canvas assignments into open tasks (submitted ones are dropped). */
 export function parseAssignments(course: RawCourse, list: RawAssignment[], now: Date): Task[] {
   const courseName = cleanCourse(course.name);
   const out: Task[] = [];
   for (const a of list) {
     const sub = a.submission;
-    if (sub && (sub.submitted_at || ["submitted", "graded", "pending_review"].includes(sub.workflow_state ?? ""))) continue;
+    if (isSubmitted(a)) continue;
     const due = a.due_at ? new Date(a.due_at) : null;
     if (due && due.getTime() < now.getTime() - 3 * 86400000) continue; // long past
     const subTypes = (a.submission_types ?? []).filter((x) => x && x !== "none" && x !== "not_graded").map((x) => x.replace(/^online_/, "").replace(/_/g, " "));
@@ -180,14 +183,17 @@ async function getAll<T>(f: Fetcher, path: string, maxPages = 5): Promise<T[]> {
 }
 
 /** Pull active courses and their upcoming assignments. */
-export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]; courses: string[]; grades: GradeIn[]; flags: FlagIn[] | null }> {
+export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]; courses: string[]; grades: GradeIn[]; flags: FlagIn[] | null; submitted: string[] }> {
   const courses = await getAll<RawCourse>(f, "/api/v1/courses?enrollment_state=active&include[]=total_scores&per_page=50");
   const tasks: Task[] = [];
+  const submitted: string[] = []; // task ids already turned in
+  const noteSubmitted = (list: RawAssignment[]) => { for (const a of list) if (isSubmitted(a)) submitted.push(`canvas-${a.id}`); };
   for (const c of courses) {
     const list = await getAll<RawAssignment>(f,
       `/api/v1/courses/${c.id}/assignments?include[]=submission&include[]=submission_comments&order_by=due_at&bucket=future&per_page=50`, 3)
       .catch(() => [] as RawAssignment[]);
     tasks.push(...parseAssignments(c, list, now));
+    noteSubmitted(list);
   }
   // past work, for zeros and missing assignments (one or two pages per class)
   let flags: FlagIn[] | null = [];
@@ -196,8 +202,9 @@ export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]
       .catch(() => null);
     if (!past) { flags = null; break; } // couldn't read everything: keep the saved list as is
     flags.push(...parseFlags(c, past, now));
+    noteSubmitted(past);
   }
-  return { tasks, courses: courses.map((c) => cleanCourse(c.name)), grades: parseGrades(courses), flags };
+  return { tasks, courses: courses.map((c) => cleanCourse(c.name)), grades: parseGrades(courses), flags, submitted };
 }
 
 export async function syncICS(f: Fetcher, icsUrl: string, now: Date): Promise<Task[]> {
@@ -229,8 +236,8 @@ export function mockESUHSD(now: Date): Task[] {
   return courses.flatMap((c) => parseAssignments(c, raw.filter(([id]) => id === c.id).map(([, a]) => a), now));
 }
 
-/** Merge freshly synced tasks into the existing list, keeping human edits and progress. */
-export function mergeTasks(existing: Task[], incoming: Task[]): { tasks: Task[]; added: number } {
+/** Merge freshly synced tasks into the existing list, keeping human edits and progress, and close what was turned in. */
+export function mergeTasks(existing: Task[], incoming: Task[], submitted: string[] = []): { tasks: Task[]; added: number } {
   const byId = new Map(existing.map((t) => [t.id, t]));
   let added = 0;
   for (const t of incoming) {
@@ -238,6 +245,10 @@ export function mergeTasks(existing: Task[], incoming: Task[]): { tasks: Task[];
     if (!old) { byId.set(t.id, t); added++; continue; }
     byId.set(t.id, { ...old, title: t.title, course: t.course, description: t.description, comments: t.comments, due_at: old.due_override ?? t.due_at,
       points: t.points, category: old.est_source === "human" ? old.category : t.category });
+  }
+  for (const id of submitted) {
+    const t = byId.get(id);
+    if (t?.status === "open") byId.set(id, { ...t, status: "done" });
   }
   return { tasks: [...byId.values()], added };
 }

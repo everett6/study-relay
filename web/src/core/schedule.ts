@@ -140,6 +140,7 @@ const isQuietMs = (iv: Interval, midMs: number): boolean =>
 export function splitChunks(minutes: number, block: number, minBlock: number): number[] {
   minutes = Math.round(minutes);
   if (minutes <= 0) return [];
+  block = Math.max(15, block); // a saved 0 would throw
   const out: number[] = Array(Math.floor(minutes / block)).fill(block);
   const rem = minutes % block;
   if (!rem) return out;

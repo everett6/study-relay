@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -192,7 +193,7 @@ type Task struct {
 	// DueOverride is a due date the student changed by hand; Canvas sync keeps it.
 	DueOverride   string  `json:"due_override,omitempty"`
 	LoggedMinutes float64 `json:"logged_minutes"`
-	Status        string  `json:"status"` // open | done
+	Status        string  `json:"status"` // open | done | dismissed (deleted Canvas work, kept so sync does not add it again)
 	PreclearBy    string  `json:"preclear_by,omitempty"`
 	FirstStep     string  `json:"first_step,omitempty"`
 	FirstStepDone bool    `json:"first_step_done,omitempty"`
@@ -347,6 +348,26 @@ func (s *State) bucket(key string) *Bucket {
 		}
 	}
 	return nil
+}
+
+// matchTask finds the one task with this status whose course and title contain q.
+func (s *State) matchTask(q, status string) (*Task, error) {
+	var hits []*Task
+	names := []string{}
+	for i := range s.Tasks {
+		t := &s.Tasks[i]
+		if t.Status == status && strings.Contains(strings.ToLower(t.Course+" "+t.Title), strings.ToLower(q)) {
+			hits = append(hits, t)
+			names = append(names, t.Title)
+		}
+	}
+	switch len(hits) {
+	case 0:
+		return nil, fmt.Errorf("no %s task matches %q", status, q)
+	case 1:
+		return hits[0], nil
+	}
+	return nil, fmt.Errorf("ambiguous match %q: %s", q, strings.Join(names, "; "))
 }
 
 func (s *State) task(id string) *Task {

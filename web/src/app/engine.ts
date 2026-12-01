@@ -5,7 +5,7 @@ import type { Block, CalEvent, Draft, InboxItem, State, Task, WorkFlag } from ".
 import { classify, type FlagIn } from "../core/canvas";
 import { TASK_TYPE } from "../ai/heuristics";
 import { SCHOOL } from "../core/types";
-import { addDays, fmtDate, fmtLocal, hm, hm12, parseLocal, startOfDay } from "../core/time";
+import { addDays, fmtDate, fmtLocal, hm, hm12, isoWeek, parseLocal, startOfDay } from "../core/time";
 import { focusFor, matchCourse, recordGrades, subjectFocus } from "../core/grades";
 import { customTitle, fixedSpans, freeIntervals, isPianoItem, nextReviewGap, plan, splitChunks, studyWindow, validateBlock, type PaceFn, studyCap } from "../core/schedule";
 import { Store, api } from "../core/store";
@@ -43,6 +43,9 @@ import { ADJUST, checkIn, emptyMomentum, reconcile, recordSession } from "../ai/
 
 export const uid = (): string =>
   (globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2) + Date.now().toString(36)).replace(/-/g, "").slice(0, 10);
+
+/** Two open tasks are the same work only when the deadline matches too: "Vocab quiz" comes back every week. */
+export const workKey = (t: Task): string => `${t.course.trim().toLowerCase()}|${t.title.trim().toLowerCase()}|${t.due_at ?? ""}`;
 
 export interface Reply { text: string; tone?: "ok" | "warn" | "info"; data?: unknown }
 
@@ -600,7 +603,7 @@ export class Engine {
     const lenA = parseLocal(a.end).getTime() - parseLocal(a.start).getTime();
     const lenB = parseLocal(b.end).getTime() - parseLocal(b.start).getTime();
     const s0 = parseLocal(b.start), aEnd = parseLocal(a.end);
-    const newA: [string, string] = [fmtLocal(s0), fmtLocal(new Date(s0.getTime() + lenA))];
+    let newA: [string, string] = [fmtLocal(s0), fmtLocal(new Date(s0.getTime() + lenA))];
     // keep both inside the slots they had: the later one ends where the earlier one ended,
     // so a dinner or event between them stays between them
     let sB = new Date(aEnd.getTime() - lenB);
@@ -608,11 +611,10 @@ export class Engine {
       const gap = Math.max(st.rules.break_min * 60000, parseLocal(a.start).getTime() - parseLocal(b.end).getTime());
       sB = new Date(s0.getTime() + lenA + gap);
     }
-    const newB: [string, string] = [fmtLocal(sB), fmtLocal(new Date(sB.getTime() + lenB))];
-    for (const [s, e] of [newA, newB]) {
-      const err = validateBlock(st.rules, st.events, s, e);
-      if (err === "block must start and end on the same day") return { ok: false, text: `Can't swap them: ${err}.` };
-    }
+    let newB: [string, string] = [fmtLocal(sB), fmtLocal(new Date(sB.getTime() + lenB))];
+    // a longer block would run into dinner, an event or bedtime: trade the slots as they are, and the replan finds time for the rest
+    const tight = [newA, newB].some(([s, e]) => validateBlock(st.rules, st.events, s, e));
+    if (tight) { newA = [b.start, b.end]; newB = [a.start, a.end]; }
     this.store.update((s) => {
       for (const x of s.blocks) {
         if (x.id === a.id) Object.assign(x, { start: newA[0], end: newA[1], locked: true });
@@ -620,7 +622,7 @@ export class Engine {
       }
       this.replanInto(s, now);
     });
-    return { ok: true, text: `Swapped: ${first} at ${hm12(newA[0])}, then ${then} at ${hm12(newB[0])}.` };
+    return { ok: true, text: `Swapped: ${first} at ${hm12(newA[0])}, then ${then} at ${hm12(newB[0])}.${tight ? " Each took the other's time slot, so their lengths changed." : ""}` };
   }
 
   removeBlock(id: string): void {
@@ -701,6 +703,8 @@ export class Engine {
       if (t.state === "idle") return;
       const actual = Math.max(1, Math.round(this.timerElapsed(t) / 60));
       const planned = t.planned_min ?? st.rules.block_min;
+      const wk = isoWeek(now); // a tab left open since last week still holds last week's totals
+      for (const b of st.buckets) if (b.week !== wk) Object.assign(b, { week: wk, logged_minutes: 0 });
       const bucket = st.buckets.find((b) => b.key === (t.bucket ?? SCHOOL));
       if (bucket) bucket.logged_minutes += actual;
       const note = fb.note?.trim() || undefined;
@@ -743,8 +747,13 @@ export class Engine {
       const seen = new Set<string>();
       st.tasks = st.tasks.filter((t) => {
         if (t.status !== "open") return true;
-        const key = `${t.course.trim().toLowerCase()}|${t.title.trim().toLowerCase()}`;
-        if (seen.has(key)) { removed++; return false; }
+        const key = workKey(t);
+        if (seen.has(key)) {
+          removed++;
+          if (t.source !== "canvas") return false;
+          t.status = "dismissed";
+          return true;
+        }
         seen.add(key);
         if (t.source !== "manual" && t.due_at && parseLocal(t.due_at).getTime() < cutoff) {
           t.status = "done";
@@ -1900,7 +1909,8 @@ export class Engine {
         const task = findTask(String(a.task_query));
         if (!task) return { tone: "warn", text: `I couldn't find a task matching “${a.task_query}”.` };
         this.store.update((s) => {
-          s.tasks = s.tasks.filter((t) => t.id !== task.id);
+          if (task.source === "canvas") for (const t of s.tasks) { if (t.id === task.id) t.status = "dismissed"; } // removed, the next sync would add it again
+          else s.tasks = s.tasks.filter((t) => t.id !== task.id);
           s.blocks = s.blocks.filter((b) => b.task_id !== task.id);
           this.replanInto(s, now);
         });
@@ -2025,10 +2035,8 @@ export class Engine {
         const needsExisting = typeof a.add_fallback === "string" || typeof a.remove_fallback === "string";
         let currentFallbacks: string[] = [];
         if (needsExisting) {
-          try {
-            const cur = await api<{ local_llm_fallbacks?: string }>(" /api/integrations/config".trim());
-            currentFallbacks = String(cur.local_llm_fallbacks ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-          } catch { /* ignore if offline */ }
+          const cur = await api<{ local_llm_fallbacks?: string }>("/api/integrations/config");
+          currentFallbacks = String(cur.local_llm_fallbacks ?? "").split(",").map((x) => x.trim()).filter(Boolean);
         }
         if (typeof a.model === "string" && a.model.trim()) cfgPayload.local_llm_model = a.model.trim();
         if (Array.isArray(c.args.fallbacks)) {

@@ -64,15 +64,6 @@ func OpenStore(path string) (*Store, error) {
 			cached_tokens INTEGER NOT NULL,
 			cost REAL NOT NULL,
 			context_window INTEGER NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS correction_history (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			task_id TEXT NOT NULL UNIQUE,
-			course TEXT NOT NULL,
-			title TEXT NOT NULL,
-			category TEXT NOT NULL,
-			estimated_minutes INTEGER NOT NULL,
-			actual_minutes INTEGER NOT NULL,
-			at TEXT NOT NULL)`,
 	} {
 		if _, err := db.Exec(p); err != nil {
 			db.Close()
@@ -124,7 +115,8 @@ func (s *Store) ListAudit(limit int) ([]AuditEntry, error) {
 func (s *Store) Reset() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec("DELETE FROM state")
+	// correction_history is a table older versions filled
+	_, err := s.db.Exec("DELETE FROM llm_usage; DROP TABLE IF EXISTS correction_history; DELETE FROM state")
 	return err
 }
 
@@ -227,54 +219,6 @@ func (s *Store) Update(fn func(*State) error) (int64, *State, error) {
 	}
 	nv, err := s.putLocked(v, st)
 	return nv, st, err
-}
-
-// RecordCorrection persists a human -/+ stepper estimate correction for few-shot LFM calibration.
-func (s *Store) RecordCorrection(t Task) {
-	if t.HumanMinutes == nil || *t.HumanMinutes <= 0 {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, _ = s.db.Exec(
-		`INSERT INTO correction_history (task_id, course, title, category, estimated_minutes, actual_minutes, at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(task_id) DO UPDATE SET actual_minutes = excluded.actual_minutes, at = excluded.at`,
-		t.ID, t.Course, t.Title, t.Category, t.LLMMinutes, *t.HumanMinutes, time.Now().UTC().Format(time.RFC3339),
-	)
-}
-
-type CorrectionExample struct {
-	Course    string
-	Title     string
-	Estimated int
-	Actual    int
-}
-
-// RecentCorrections returns the latest human estimate corrections (same course prioritized).
-func (s *Store) RecentCorrections(course string, limit int) []CorrectionExample {
-	if limit <= 0 {
-		limit = 4
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(
-		`SELECT course, title, estimated_minutes, actual_minutes
-		 FROM correction_history
-		 ORDER BY (LOWER(course) = LOWER(?)) DESC, id DESC
-		 LIMIT ?`, course, limit)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-	var out []CorrectionExample
-	for rows.Next() {
-		var c CorrectionExample
-		if rows.Scan(&c.Course, &c.Title, &c.Estimated, &c.Actual) == nil {
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 // BackupOnce writes a zero-downtime SQLite snapshot via VACUUM INTO and prunes backups > 7 days old.

@@ -42,21 +42,15 @@ var version = "1.1.0"
 var distFS embed.FS
 
 type Config struct {
-	CanvasBase      string
-	Token           string // optional shared secret for /api/sync and /mcp
-	AllowedOrigins  []string
-	LocalLLMURL     string
-	LocalLLMModel   string
-	LocalLLMCtx     int
-	LocalLLMAPIKey  string
-	MatrixLlamaBin  string
-	MatrixGGUFPath  string
-	MatrixLlamaPort int
-	// MatrixLlamaCore is the CPU core the ephemeral llama-server is pinned to.
-	// PiQuant owns core 3 on the Pi, so that core is refused.
-	MatrixLlamaCore int
-	RelayUser       string
-	RelayPass       string
+	CanvasBase     string
+	Token          string // optional shared secret for /api/sync and /mcp
+	AllowedOrigins []string
+	LocalLLMURL    string
+	LocalLLMModel  string
+	LocalLLMCtx    int
+	LocalLLMAPIKey string
+	RelayUser      string
+	RelayPass      string
 	// LoopbackOnly refuses requests for any other host name (DNS rebinding) while no token is set.
 	LoopbackOnly bool
 }
@@ -284,7 +278,11 @@ func (s *Server) originCheck(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (s *Server) getSync(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) getSync(w http.ResponseWriter, r *http.Request) {
+	if v := s.store.Version(); r.URL.Query().Get("since") == strconv.FormatInt(v, 10) {
+		writeJSON(w, http.StatusOK, map[string]any{"version": v}) // nothing new: a poll needs no document
+		return
+	}
 	v, st, err := s.store.Get()
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())
@@ -306,7 +304,6 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 	}
 	body.State.Meta.UpdatedBy = "browser"
 	body.State.Meta.UpdatedAt = s.now().Format(localLayout)
-	s.touchPresence()
 	nv, err := s.store.Put(body.BaseVersion, body.State)
 	if errors.Is(err, ErrConflict) {
 		v, cur, _ := s.store.Get()
@@ -316,14 +313,6 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
-	}
-	for _, t := range body.State.Tasks {
-		if t.HumanMinutes != nil && t.EstSource == "human" {
-			s.store.RecordCorrection(t)
-		}
-	}
-	if len(unestimatedOpenTasks(body.State)) > 0 {
-		s.triggerPiMatrixAsync()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"version": nv})
 }
@@ -605,19 +594,13 @@ func main() {
 		log.Printf("relay is reachable from the network, so it requires a token (saved in %s). "+
 			"Run `study-relay pair` to print a link that signs a device in. Set RELAY_TOKEN to choose your own.", tokenFile)
 	}
-	matrixPort, _ := strconv.Atoi(env("MATRIX_LLAMA_PORT", "18089"))
-	matrixCore, _ := strconv.Atoi(env("MATRIX_LLAMA_CORE", "0"))
 	srv := NewServer(store, Config{
-		CanvasBase:      env("CANVAS_BASE_URL", canvasDefault),
-		Token:           token,
-		AllowedOrigins:  origins,
-		MatrixLlamaBin:  os.Getenv("MATRIX_LLAMA_BIN"),
-		MatrixGGUFPath:  os.Getenv("MATRIX_GGUF_PATH"),
-		MatrixLlamaPort: matrixPort,
-		MatrixLlamaCore: matrixCore,
-		RelayUser:       os.Getenv("RELAY_USER"),
-		RelayPass:       os.Getenv("RELAY_PASS"),
-		LoopbackOnly:    loopbackOnly(addr) && os.Getenv("RELAY_OPEN") != "1",
+		CanvasBase:     env("CANVAS_BASE_URL", canvasDefault),
+		Token:          token,
+		AllowedOrigins: origins,
+		RelayUser:      os.Getenv("RELAY_USER"),
+		RelayPass:      os.Getenv("RELAY_PASS"),
+		LoopbackOnly:   loopbackOnly(addr) && os.Getenv("RELAY_OPEN") != "1",
 	}, loc, nil)
 	srv.integPtr.Store(IntegrationsFromEnv())
 	if presetID != "" {
@@ -641,8 +624,6 @@ func main() {
 	}()
 	go srv.pollLoop(ctx)
 	go srv.gradesLoop(ctx)
-	go srv.idleUnloadLoop(ctx)
-	go srv.hourlyBatchLoop(ctx)
 	go store.BackupLoop(ctx, dbPath)
 	log.Printf("study-relay %s listening on %s (demo=%v preset=%s integrations: %v)", version, hs.Addr, demoMode, presetID, srv.integ().Status())
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {

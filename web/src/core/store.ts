@@ -45,7 +45,8 @@ export type Mutation = (s: State) => void;
 export type SyncStatus = "offline" | "syncing" | "synced" | "error";
 
 export interface Transport {
-  get(): Promise<{ version: number; state: State; server_time?: string }>;
+  /** `since` is the version already held: when nothing changed the relay may leave the state out. */
+  get(since?: number): Promise<{ version: number; state?: State; server_time?: string }>;
   put(base: number, state: State): Promise<{ ok: true; version: number } | { ok: false; version: number; state: State }>;
 }
 
@@ -57,8 +58,8 @@ export function httpTransport(base = ""): Transport {
     return h;
   };
   return {
-    async get() {
-      const r = await fetch(`${base}/api/sync`, { headers: headers() });
+    async get(since) {
+      const r = await fetch(`${base}/api/sync${since === undefined ? "" : `?since=${since}`}`, { headers: headers() });
       if (!r.ok) throw failed(r.status, `sync ${r.status}`);
       return r.json();
     },
@@ -210,14 +211,14 @@ export class Store {
       await this.flushing; // never judge the relay's copy while our own save is on its way
       this.status = "syncing";
       const before = this.version;
-      const r = await this.transport.get();
+      const r = await this.transport.get(this.version);
       if (this.flushing || this.version !== before) return false; // it went out meanwhile; this copy is old
       if (r.version === this.version && !this.pending.length) {
         this.status = "synced";
         if (prevStatus !== "synced") this.emit();
         return false;
       }
-      if (r.version !== this.version) this.rebase(r);
+      if (r.state && r.version !== this.version) this.rebase({ version: r.version, state: r.state });
       this.status = "synced";
       this.emit();
       if (this.pending.length) await this.flush();

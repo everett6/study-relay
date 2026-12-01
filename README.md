@@ -50,7 +50,7 @@ cp .env.example .env && chmod 600 .env            # add your Canvas token; every
 ./study-relay                                     # open http://localhost:8000
 ```
 
-**Security defaults.** The relay listens on this computer only (`127.0.0.1:8000`). To reach it from your phone or other devices, set `RELAY_ADDR=:8000`. It then refuses requests without a token: it creates one next to the database on first start. Run `./study-relay pair http://<this-computer>:8000` and open the printed link once on each device; that signs the browser in. Your Canvas token, app passwords and the relay token never leave the relay or `.env`.
+**Security defaults.** The relay listens on this computer only (`127.0.0.1:8000`). To reach it from your phone or other devices, set `RELAY_ADDR=:8000`. It then refuses requests without a token: it creates one next to the database on first start. Run `./study-relay pair http://<this-computer>:8000` and open the printed link once on each device; that signs the browser in. Whenever you change the password, change `RELAY_TOKEN` too and restart: a new token ends every device and assistant login, a new password alone does not. Your Canvas token, app passwords and the relay token never leave the relay or `.env`.
 
 ## Run locally
 
@@ -124,7 +124,7 @@ Exposes **20 tools**, **4 resources** (`study://schedule/today`, `study://tasks/
 
 ## Linux Desktop App & Docker Hosting
 
-- **Linux desktop app (with 32K-context native LFM via Ollama):**
+- **Linux desktop app** (a window onto the relay at `RELAY_URL`; sign in once inside it. It starts no server or model on this computer):
   ```bash
   ./install-desktop-app.sh   # installs "Study Flow" to ~/.local/share/applications/
   ```

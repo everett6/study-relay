@@ -399,6 +399,20 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 }
 
 func applyRecurringRule(st *State, now time.Time, newID func() string, kind string, days []int, start, end, title string) error {
+	for i, d := range days {
+		if d == 0 {
+			days[i] = 7 // some callers count Sunday as 0
+		} else if d < 1 || d > 7 {
+			return fmt.Errorf("days must be 1 (Mon) to 7 (Sun), got %d", d)
+		}
+	}
+	for name, v := range map[string]string{"start": start, "end": end} {
+		if v != "" {
+			if err := checkClock(name, v); err != nil {
+				return err
+			}
+		}
+	}
 	switch kind {
 	case "quiet_home_alone":
 		if start == "" || end == "" {
@@ -416,6 +430,9 @@ func applyRecurringRule(st *State, now time.Time, newID func() string, kind stri
 			}
 		}
 	case "family_dinner":
+		if len(days) > 0 && len(days) < 7 {
+			return fmt.Errorf("family_dinner applies to every day; leave days empty")
+		}
 		if start != "" {
 			st.Rules.DinnerStart = start
 		}
@@ -486,8 +503,14 @@ func (s *Server) toolSetRecurring(kind string, days []int, start, end, title str
 func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[string]any, error) {
 	now := s.now()
 	applied := []string{}
+	warnings := []string{}
 	var snap map[string]any
 	_, st, err := s.store.Update(func(st *State) error {
+		warn := func(b Block) {
+			if err := ValidateBlock(st.Rules, st.Events, b, s.loc); err != nil {
+				warnings = append(warnings, b.Title+": "+err.Error())
+			}
+		}
 		for _, raw := range actions {
 			var op struct {
 				Op             string   `json:"op"`
@@ -521,20 +544,23 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 			}
 			switch op.Op {
 			case "complete":
-				q := strings.ToLower(op.Match)
-				for i := range st.Tasks {
-					t := &st.Tasks[i]
-					if (op.TaskID != "" && t.ID == op.TaskID) || (q != "" && t.Status == "open" && strings.Contains(strings.ToLower(t.Title+" "+t.Course), q)) {
-						t.Status = "done"
-						for j := range st.Blocks {
-							if st.Blocks[j].TaskID == t.ID && st.Blocks[j].Status == "planned" {
-								st.Blocks[j].Status = "done"
-							}
-						}
-						applied = append(applied, "complete:"+t.Title)
-						break
+				t := st.task(op.TaskID)
+				if t == nil && op.Match != "" {
+					var err error
+					if t, err = st.matchTask(op.Match, "open"); err != nil {
+						return err
 					}
 				}
+				if t == nil {
+					continue
+				}
+				t.Status = "done"
+				for j := range st.Blocks {
+					if st.Blocks[j].TaskID == t.ID && st.Blocks[j].Status == "planned" {
+						st.Blocks[j].Status = "done"
+					}
+				}
+				applied = append(applied, "complete:"+t.Title)
 			case "add":
 				if op.Title == "" {
 					continue
@@ -587,6 +613,7 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 								}
 								b.Date, b.Start, b.End, b.Locked = op.Date, ns.Format(localLayout), ne.Format(localLayout), true
 								applied = append(applied, "move:"+b.Title)
+								warn(*b)
 							}
 						}
 						break
@@ -630,13 +657,14 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				}
 				st.Blocks = append(st.Blocks, b)
 				applied = append(applied, "schedule_block:"+b.Title)
+				warn(b)
 			case "set_recurring":
 				if err := applyRecurringRule(st, now, s.newID, op.Kind, op.Days, op.Start, op.End, op.Title); err != nil {
 					return err
 				}
 				applied = append(applied, "set_recurring:"+op.Kind)
 			case "update_rules":
-				if applyRulesArgs(&st.Rules, rulesArgs{
+				did, err := applyRulesArgs(&st.Rules, rulesArgs{
 					AfterSchoolMin: op.AfterSchoolMin,
 					BreakMin:       op.BreakMin,
 					BlockMin:       op.BlockMin,
@@ -645,7 +673,11 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 					SleepCutoff:    op.SleepCutoff,
 					SchoolStart:    op.SchoolStart,
 					SchoolEnd:      op.SchoolEnd,
-				}) {
+				})
+				if err != nil {
+					return err
+				}
+				if did {
 					applied = append(applied, "update_rules")
 				}
 			}
@@ -662,6 +694,9 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 		return nil, err
 	}
 	snap["applied"] = applied
+	if len(warnings) > 0 {
+		snap["warnings"] = warnings
+	}
 	snap["rules"] = st.Rules
 	return snap, nil
 }
@@ -768,7 +803,12 @@ func (s *Server) toolLogProblemSet(bucket, topic string, attempted, solved int, 
 			st.Problems = st.Problems[len(st.Problems)-200:]
 		}
 		if minutes > 0 {
-			st.bucket(bKey).LoggedMinutes += minutes
+			b := st.bucket(bKey)
+			if b == nil {
+				return fmt.Errorf("unknown bucket %q", bucket)
+			}
+			st.normalizeWeek(now)
+			b.LoggedMinutes += minutes
 		}
 		if acc < 75 {
 			t := Task{
@@ -1167,6 +1207,10 @@ func (s *Server) toolDeleteTaskOrEvent(taskID, eventID string, replan bool) (map
 			for _, t := range st.Tasks {
 				if t.ID == taskID {
 					removed = append(removed, "task:"+t.Title)
+					if t.Source == "canvas" { // a removed row would come back on the next Canvas sync
+						t.Status = "dismissed"
+						nextTasks = append(nextTasks, t)
+					}
 					continue
 				}
 				nextTasks = append(nextTasks, t)

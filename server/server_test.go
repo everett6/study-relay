@@ -3,16 +3,17 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -905,58 +906,6 @@ func TestMCPExtendedToolsResourcesPrompts(t *testing.T) {
 	}
 }
 
-func TestPiMatrixEstimatorParsesDirectionsAndComments(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body map[string]any
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		msgs := body["messages"].([]any)
-		user := msgs[1].(map[string]any)["content"].(string)
-		if !strings.Contains(user, "Problems 1-10") || !strings.Contains(user, "Teacher: skip #9") {
-			t.Fatalf("expected directions and comments in prompt, got: %s", user)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{
-				"message": map[string]any{"content": `{"task_type":"HW","cognitive_load":4,"minutes":43,"confidence":0.85,"why":"9 physics problems"}`},
-			}},
-		})
-	}))
-	defer srv.Close()
-
-	pts := 20.0
-	task := Task{
-		ID:          "t1",
-		Course:      "AP Physics 1",
-		Title:       "Rotational Set",
-		Description: "Problems 1-10",
-		Comments:    []string{"Teacher: skip #9"},
-		Category:    "homework",
-		Points:      &pts,
-		Status:      "open",
-		EstSource:   "heuristic",
-	}
-	todo := unestimatedOpenTasks(&State{Tasks: []Task{task}})
-	if len(todo) != 1 {
-		t.Fatalf("expected 1 unestimated task, got %d", len(todo))
-	}
-	est, err := estimateTaskViaEndpoint(context.Background(), srv.Client(), srv.URL, "lfm3", task)
-	if err != nil {
-		t.Fatalf("estimateTaskViaEndpoint: %v", err)
-	}
-	if est.Minutes != 45 || est.CognitiveLoad != 4 {
-		t.Fatalf("unexpected estimate: %+v", est)
-	}
-}
-
-// PiQuant runs on core 3; matrix estimation must never be pinned to the same core.
-func TestMatrixLlamaCoreNeverUsesPiQuantCore(t *testing.T) {
-	for _, tc := range []struct{ cfg, want int }{{0, 0}, {1, 1}, {2, 2}, {3, 0}, {-1, 0}} {
-		s, _, _ := newTestServer(t, Config{MatrixLlamaCore: tc.cfg})
-		if got := s.matrixCore(); got != tc.want {
-			t.Errorf("MatrixLlamaCore=%d -> core %d, want %d", tc.cfg, got, tc.want)
-		}
-	}
-}
-
 func TestSchoolHolidaysOpenFullDay(t *testing.T) {
 	r := DefaultState().Rules
 	la, _ := time.LoadLocation("America/Los_Angeles")
@@ -1319,20 +1268,15 @@ func TestTokenlessRelayRefusesOtherSites(t *testing.T) {
 	}
 }
 
-func TestTooLargeStateSaysSoAndLearnsNothing(t *testing.T) {
+func TestTooLargeStateSaysSo(t *testing.T) {
 	s, _, _ := newTestServer(t, Config{})
 	v, st, _ := s.store.Get()
-	m := 60
-	st.Tasks[0].HumanMinutes, st.Tasks[0].EstSource = &m, "human"
 	st.Tasks[0].Description = strings.Repeat("x", maxStateBytes+1)
 	raw, _ := json.Marshal(map[string]any{"base_version": v, "state": st})
 	rec := httptest.NewRecorder()
 	s.Routes().ServeHTTP(rec, httptest.NewRequest("POST", "/api/sync", bytes.NewReader(raw)))
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "too large") {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
-	}
-	if n := len(s.store.RecentCorrections("", 4)); n != 0 {
-		t.Fatalf("a refused save must not be learned from, got %d", n)
 	}
 }
 
@@ -1343,5 +1287,160 @@ func TestDraftIsSentOnlyOnce(t *testing.T) {
 	s.Routes().ServeHTTP(rec, httptest.NewRequest("POST", "/api/email/send", strings.NewReader(`{"draft_id":"d1"}`)))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("got %d, want 409", rec.Code)
+	}
+}
+
+func TestRulesRejectBadValues(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	h := s.Routes()
+	for _, a := range []map[string]any{{"block_min": 0}, {"break_min": -1}, {"sleep_cutoff": "10:30 PM"}, {"dinner_start": "7 PM"}, {"school_end": "7:00"}} {
+		if _, isErr := callTool(t, h, "update_rules_and_breaks", a); !isErr {
+			t.Errorf("accepted %v", a)
+		}
+	}
+	for _, a := range []map[string]any{
+		{"op": "update_rules", "default_block_min": 0},
+		{"op": "set_recurring", "kind": "quiet_home_alone", "start": "3 PM", "end": "16:00"},
+		{"op": "set_recurring", "kind": "rest_days", "days": []int{8}},
+		{"op": "set_recurring", "kind": "family_dinner", "days": []int{1}, "start": "18:00"},
+	} {
+		if _, isErr := callTool(t, h, "batch_update_schedule", map[string]any{"actions": []any{a}}); !isErr {
+			t.Errorf("accepted %v", a)
+		}
+	}
+	if _, st, _ := s.store.Get(); st.Rules.BlockMin != DefaultState().Rules.BlockMin || st.Rules.SleepCutoff != DefaultState().Rules.SleepCutoff {
+		t.Fatalf("a refused change was saved: %+v", st.Rules)
+	}
+	if got := blocksFor(30, 0, 15); !slices.Equal(got, []int{15, 15}) { // an already saved 0 must not loop forever
+		t.Fatalf("blocksFor %v", got)
+	}
+	callTool(t, h, "set_recurring_schedule", map[string]any{"kind": "recurring_class", "days": []int{0}, "start": "10:00", "end": "11:00"})
+	if _, st, _ := s.store.Get(); len(st.Events) == 0 || !strings.HasPrefix(st.Events[0].Start, "2026-11-22T10:00") {
+		t.Fatalf("Sunday sent as 0: %v", st.Events)
+	}
+}
+
+func TestUnknownBucketIsAnError(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	h := s.Routes()
+	callTool(t, h, "control_study_timer", map[string]any{"action": "start", "bucket": "AIME"})
+	_, _, _ = s.store.Update(func(st *State) error { st.Buckets = []Bucket{{Key: school}}; return nil })
+	for name, a := range map[string]map[string]any{
+		"set_bucket_target":     {"bucket": "CHESS", "target_hours": 3},
+		"log_problem_set":       {"bucket": "CHESS", "topic": "x", "attempted": 10, "solved": 9, "minutes": 30},
+		"control_study_timer":   {"action": "complete"},
+		"plan_competition_goal": {"goal": "ACT"},
+	} {
+		if out, isErr := callTool(t, h, name, a); !isErr || !strings.Contains(out["error"].(string), "unknown bucket") {
+			t.Errorf("%s: %v", name, out)
+		}
+	}
+}
+
+func TestProblemSetMinutesSurviveANewWeek(t *testing.T) {
+	s, clock, _ := newTestServer(t, Config{})
+	h := s.Routes()
+	log := map[string]any{"bucket": "AIME", "topic": "nt", "attempted": 10, "solved": 9, "minutes": 30}
+	callTool(t, h, "log_problem_set", log)
+	clock.Add(5 * 24 * time.Hour)
+	callTool(t, h, "log_problem_set", log)
+	_, st, _ := s.store.Get()
+	st.normalizeWeek(clock.Now())
+	if got := st.bucket("AIME").LoggedMinutes; got != 30 {
+		t.Fatalf("this week: %v, want 30", got)
+	}
+}
+
+func TestMarkDoneNeedsOneOpenMatch(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	h := s.Routes()
+	if out, isErr := callTool(t, h, "mark_task_done", map[string]any{"match": "AP"}); !isErr || !strings.Contains(out["error"].(string), "ambiguous") {
+		t.Fatalf("ambiguous: %v", out)
+	}
+	callTool(t, h, "mark_task_done", map[string]any{"match": "physics"})
+	if _, isErr := callTool(t, h, "mark_task_done", map[string]any{"match": "physics"}); !isErr {
+		t.Fatal("matched a finished task")
+	}
+	if _, isErr := callTool(t, h, "mark_task_done", map[string]any{"match": "physics", "status": "open"}); isErr {
+		t.Fatal("could not reopen")
+	}
+}
+
+func TestMovesIntoProtectedTimeWarn(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	h := s.Routes()
+	out, _ := callTool(t, h, "manage_block", map[string]any{"block_id": "b1", "action": "move", "date": "2026-11-20", "start": "02:00"})
+	if out["warning"] == nil {
+		t.Fatalf("no warning: %v", out)
+	}
+	out, _ = callTool(t, h, "manage_block", map[string]any{"block_id": "b1", "action": "move", "date": "2026-11-20", "start": "17:30"})
+	if out["warning"] != nil {
+		t.Fatalf("warned about a free time: %v", out)
+	}
+	out, _ = callTool(t, h, "batch_update_schedule", map[string]any{"actions": []any{
+		map[string]any{"op": "schedule_block", "title": "X", "bucket": "AIME", "date": "2026-11-20", "start": "02:00", "end": "03:00"}}})
+	if out["warnings"] == nil {
+		t.Fatalf("no batch warning: %v", out)
+	}
+}
+
+func TestReplanKeepsWorkBeforeItsDueTime(t *testing.T) {
+	st := DefaultState()
+	st.Tasks = []Task{{ID: "x", Title: "X", DueAt: "2026-11-20T08:00", EstMinutes: 400, Status: "open", CognitiveLoad: 3},
+		{ID: "late", Title: "Late", DueAt: "2026-11-19T09:00", EstMinutes: 30, Status: "open", CognitiveLoad: 3}}
+	n := 0
+	ReplanServer(st, time.Date(2026, 11, 19, 15, 0, 0, 0, la), func() string { n++; return fmt.Sprint(n) }, la)
+	late := false
+	for _, b := range st.Blocks {
+		if b.TaskID == "x" && b.End > "2026-11-20T08:00" {
+			t.Errorf("planned after it is due: %s", b.Start)
+		}
+		late = late || b.TaskID == "late"
+	}
+	if len(st.Meta.AtRisk) != 1 || st.Meta.AtRisk[0].TaskID != "x" || !late {
+		t.Fatalf("at risk %v, overdue work planned %v", st.Meta.AtRisk, late)
+	}
+}
+
+func TestDeletedCanvasTaskIsKeptAsDismissed(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	_, _, _ = s.store.Update(func(st *State) error { st.task("phys").Source = "canvas"; return nil })
+	for _, id := range []string{"phys", "calc"} {
+		callTool(t, s.Routes(), "delete_task_or_event", map[string]any{"task_id": id})
+	}
+	_, st, _ := s.store.Get()
+	if st.task("phys") == nil || st.task("phys").Status != "dismissed" || st.task("calc") != nil {
+		t.Fatalf("%+v", st.Tasks)
+	}
+}
+
+func TestSyncSinceSkipsTheDocument(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	get := func(q string) map[string]any {
+		rec := httptest.NewRecorder()
+		s.Routes().ServeHTTP(rec, httptest.NewRequest("GET", "/api/sync"+q, nil))
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	if out := get(fmt.Sprintf("?since=%d", s.store.Version())); out["state"] != nil || out["version"] == nil {
+		t.Fatalf("same version: %v", out)
+	}
+	if get("?since=0")["state"] == nil || get("")["state"] == nil {
+		t.Fatal("an older copy must get the document")
+	}
+}
+
+func TestResetClearsUsageAndCorrections(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	if _, err := s.store.db.Exec(`CREATE TABLE correction_history (id INTEGER); INSERT INTO llm_usage VALUES (NULL,1,'m','p',1,1,0,0,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.store.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := s.store.db.QueryRow(`SELECT (SELECT COUNT(*) FROM llm_usage) + (SELECT COUNT(*) FROM state) + (SELECT COUNT(*) FROM sqlite_master WHERE name='correction_history')`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("left %d, %v", n, err)
 	}
 }
