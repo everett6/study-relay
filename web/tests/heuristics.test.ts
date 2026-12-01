@@ -28,7 +28,7 @@ describe("rule parser (LLM fallback)", () => {
   });
   it("bucket target, estimate and done", () => {
     expect(ruleParse("bump AIME target to 8", NOW, B)[0]).toMatchObject({ tool: "set_bucket_target", args: { bucket: "AIME", hours: 8 } });
-    expect(ruleParse("bump self-improvement goal to 4 hours", NOW, B)[0]).toMatchObject({ tool: "set_bucket_target", args: { bucket: "SELF", hours: 4 } });
+    expect(ruleParse("bump physics goal to 4 hours", NOW, B)[0]).toMatchObject({ tool: "set_bucket_target", args: { bucket: "PHYSICS", hours: 4 } });
     expect(ruleParse("set physics lab estimate to 2 hours", NOW, B)[0]).toMatchObject({ tool: "set_estimate", args: { minutes: 120 } });
     expect(ruleParse("I finished my calc homework", NOW, B)[0]).toMatchObject({ tool: "mark_done" });
   });

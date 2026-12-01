@@ -1,17 +1,44 @@
 // App engine: owns the store, the CfC net and the LLM client, and turns user actions,
 // chat/voice commands and relay (MCP) edits into a consistent re-planned state.
 
-import type { Block, Draft, InboxItem, State, Task, WorkFlag } from "../core/types";
+import type { Block, CalEvent, Draft, InboxItem, State, Task, WorkFlag } from "../core/types";
 import { classify, type FlagIn } from "../core/canvas";
 import { TASK_TYPE } from "../ai/heuristics";
 import { SCHOOL } from "../core/types";
 import { addDays, fmtDate, fmtLocal, hm, hm12, parseLocal, startOfDay } from "../core/time";
 import { focusFor, matchCourse, recordGrades, subjectFocus } from "../core/grades";
-import { freeIntervals, isPianoItem, plan, splitChunks, validateBlock, type PaceFn } from "../core/schedule";
+import { customTitle, fixedSpans, freeIntervals, isPianoItem, nextReviewGap, plan, splitChunks, studyWindow, validateBlock, type PaceFn, studyCap } from "../core/schedule";
 import { Store, api } from "../core/store";
 import { CfCScheduler, features } from "../ai/cfcScheduler";
-import { applyEstimate, heuristicEstimate, matchTasks, resolveBucket, resolveTarget, validateSchedulePatch, type ToolCall } from "../ai/heuristics";
-import { LLMClient } from "../ai/llmClient";
+import { applyEstimate, heuristicEstimate, matchTasks, parseDate, resolveBucket, resolveTarget, validateSchedulePatch, type ToolCall } from "../ai/heuristics";
+import { needlessOverlapAsk, LLMClient, shortDue as shortDueText } from "../ai/llmClient";
+import { decide, decisionText, EFFORT_IMPACT, QUADRANT, rankTasks, type DecisionCriterion, type DecisionResult, type TaskRank } from "../core/matrix";
+import { resolveWork, schedulePieces, type WorkItem, type WorkPlan } from "./planWork";
+import { parseWorkList } from "../ai/heuristics";
+import { betterTry, canTry, failed, inventedTimes, previewOf } from "./turn";
+import { undoInto } from "../core/undo";
+import { applyTimeEdit, checkRange, describeWork, findOnCalendar, LATE_START, minutesOf, shiftPlan, spanOf, type Found } from "./blocks";
+
+export const SLASH_HELP = "Commands:\n" +
+  "/calendar <work> [day] [morning|afternoon|evening] — puts each piece of work on your calendar at good times, e.g. “/calendar english hw, physics worksheet, AIME friday”\n" +
+  "/undo — undo the last chat change\n" +
+  "/help — this list";
+
+/** Slash commands run directly, without the model. */
+function slashCommand(text: string, now: Date): { calls: ToolCall[]; reply: string; thinking: string; via: "rules" } | { help: string } | null {
+  const t = text.trim();
+  if (!t.startsWith("/")) return null;
+  const cmd = t.slice(1).split(/\s+/)[0].toLowerCase();
+  if (cmd === "calendar" || cmd === "cal") {
+    const work = parseWorkList(t, now, true);
+    if (!work) return { help: "Tell me what to put on the calendar, e.g. “/calendar english hw, physics worksheet and AIME friday”." };
+    return { calls: [{ tool: "plan_work", args: { ...work } }], reply: "", thinking: "", via: "rules" };
+  }
+  if (cmd === "undo") return { calls: [{ tool: "undo_last", args: {} }], reply: "", thinking: "", via: "rules" };
+  return { help: SLASH_HELP };
+}
+import { recordDecision } from "../ai/context";
+import { addNote, autoLesson, expandSlang, isCorrection, removeNote, ungroundedClaims } from "../ai/memory";
 import { ADJUST, checkIn, emptyMomentum, reconcile, recordSession } from "../ai/momentum";
 
 export const uid = (): string =>
@@ -19,12 +46,15 @@ export const uid = (): string =>
 
 export interface Reply { text: string; tone?: "ok" | "warn" | "info"; data?: unknown }
 
-const TRACE_ACTIONS: Record<ToolCall["tool"], string> = {
+export const TRACE_ACTIONS: Record<ToolCall["tool"], string> = {
   add_event: "Add calendar event",
   preclear_task: "Protect a task before a deadline",
   cancel_study: "Cancel study blocks",
   set_bucket_target: "Adjust weekly goal",
   move_block: "Move a study block",
+  add_block: "Add a calendar block",
+  edit_block: "Edit a calendar block",
+  shift_day: "Move a whole day's blocks",
   set_estimate: "Adjust task estimate",
   set_load: "Adjust task effort",
   mark_done: "Mark task complete",
@@ -34,18 +64,37 @@ const TRACE_ACTIONS: Record<ToolCall["tool"], string> = {
   check_in: "Log a check-in",
   keep_block: "Pin a study block",
   schedule_task: "Schedule a task",
+  plan_work: "Plan work on the calendar",
+  set_habit: "Set a daily routine",
+  ask_user: "Ask you a question",
   order_blocks: "Order study blocks",
   set_grade_target: "Set a grade target",
   set_schedule: "Change routine settings",
   set_goal_days: "Choose days for a weekly goal",
   days_off: "Mark days with no school",
+  block_time: "Protect time from studying",
+  set_due: "Change a due date",
+  set_workload: "Change the study load",
+  focus_day: "Make it a focus day",
+  undo_last: "Undo the last change",
   add_task: "Save a dated milestone",
   remove_block: "Remove a study block",
   add_exam: "Add an exam",
   set_weekly_focus: "Set this week's focus",
+  save_goal: "Save a goal",
+  remove_goal: "Remove a goal",
   clear_day: "Clear a whole day",
   set_priority: "Change task priority",
   explain_plan: "Explain the plan",
+  delete_task: "Delete a task",
+  delete_event: "Delete a calendar event",
+  edit_task: "Edit task details",
+  triage_inbox: "Manage inbox and drafts",
+  break_down_goal: "Break down a long-term goal",
+  remember: "Remember a note or lesson",
+  configure_ai: "Update Relay AI settings",
+  prioritize: "Rank tasks with the priority matrix",
+  decision_matrix: "Weigh a choice with a decision matrix",
 };
 
 /** Fingerprint of everything the planner reads. Plans are rebuilt whenever it changes. */
@@ -68,7 +117,20 @@ export function planKey(st: State): string {
 }
 
 /** A reply that says a change happened (\"I've moved…\", \"Updated your…\"). */
+const dayLabel = (d: string) => new Date(`${d}T12:00`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+
+/** Removals first, then pins, then moves and additions, so re-planning keeps what the student kept. */
+const FREE_FIRST = new Set<ToolCall["tool"]>(["delete_task", "delete_event", "remove_block", "clear_day", "cancel_study", "days_off", "set_goal_days"]);
+const rank = (t: ToolCall["tool"]): number => FREE_FIRST.has(t) ? 0 : t === "keep_block" ? 1 : t === "move_block" || t === "edit_block" || t === "shift_day" ? 2 : 3;
+const inOrder = (calls: ToolCall[]): ToolCall[] => [...calls].sort((a, b) => rank(a.tool) - rank(b.tool));
 const CLAIMS_CHANGE = /\b(i'?ve|i have|i)\s+(moved|removed|cleared|updated|changed|set|added|adjusted|rescheduled|blocked|scheduled)\b|^(updated|moved|removed|cleared|changed|set|added|done)\b/i;
+
+/** Keep removed routines (and a goal the student took off) away from those days, or the planner puts them back. */
+function keepOff(s: State, gone: Block[], today: string, goal: string | null = null): void {
+  const skip = Object.fromEntries(Object.entries(s.rules.skip_goal_dates ?? {}).filter(([d]) => d >= today));
+  for (const b of gone) for (const key of [b.habit, goal]) if (key) skip[b.date] = [...new Set([...(skip[b.date] ?? []), key])];
+  s.rules.skip_goal_dates = skip;
+}
 
 export class Engine {
   cfc: CfCScheduler;
@@ -308,23 +370,139 @@ export class Engine {
   }
 
   markDone(taskId: string, done = true): void {
-    this.store.update((st) => { const t = st.tasks.find((x) => x.id === taskId); if (t) t.status = done ? "done" : "open"; this.replanInto(st); });
+    this.store.update((st) => {
+      const t = st.tasks.find((x) => x.id === taskId);
+      if (t?.review_gap && done && t.status === "open") this.queueReview(st, t, false);
+      if (t?.review_gap && !done) st.tasks = st.tasks.filter((x) => x.id !== `rev-${t.id}`); // undo takes its follow-up back
+      if (t) t.status = done ? "done" : "open";
+      this.replanInto(st);
+    });
   }
 
-  /** Manual drag/drop or edit of a block; locked so the planner respects it. */
-  moveBlock(id: string, date: string, startHM: string): string | null {
+  /** Plan the next look at something: from memory first, spaced wider each time it sticks.
+   *  shortcut: reviews ticked off by another AI app (server side) end the chain. */
+  private queueReview(st: State, of: { id: string; course: string; title: string; review_gap?: number }, shaky: boolean): void {
+    const now = this.clock(), id = `rev-${of.id}`;
+    const gap = nextReviewGap(st, now, of.course, of.review_gap, shaky);
+    if (gap == null || st.tasks.some((x) => x.id === id)) return;
+    st.tasks.push({
+      id, source: "manual", course: of.course, title: of.title.startsWith("Review") ? of.title : `Review: ${of.title}`,
+      category: "quiz", task_type: "Quiz", due_at: fmtLocal(addDays(now, gap)).slice(0, 11) + "21:00", review_gap: gap,
+      first_step: "Write what you remember before opening your notes", cognitive_load: 3, llm_minutes: 20, estimated_minutes: 20,
+      confidence: 0.85, recommended_45m_blocks: [20], est_source: "human", logged_minutes: 0, status: "open",
+    });
+  }
+
+  /** Check if moving a block conflicts with protected time, and how many minutes would fit before it. */
+  previewMoveConflict(id: string, date: string, startHM: string): { reason: string; fitMin: number } | null {
     const b = this.state.blocks.find((x) => x.id === id);
-    if (!b) return "block not found";
+    if (!b) return null;
     const dur = (parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000;
     const s = parseLocal(`${date}T${startHM}`);
     const e = new Date(s.getTime() + dur * 60000);
     const err = validateBlock(this.state.rules, this.state.events, fmtLocal(s), fmtLocal(e));
-    if (err) return err;
-    this.store.update((st) => {
+    if (!err) return null;
+    const [ws, we] = studyWindow(this.state.rules, s);
+    let fitMin = 0;
+    if (s >= ws && s < we) {
+      let maxEnd = we.getTime();
+      for (const f of fixedSpans(this.state.rules, s, this.state.events)) {
+        if (s >= f.s && s < f.e) { maxEnd = s.getTime(); break; }
+        if (f.s > s && f.s.getTime() < maxEnd) maxEnd = f.s.getTime();
+      }
+      const fit = Math.floor((maxEnd - s.getTime()) / 60000);
+      if (fit >= 15 && fit < dur) fitMin = fit;
+    }
+    return { reason: err, fitMin };
+  }
+
+  /** Manual drag/drop or edit of a block; locked so the planner respects it. */
+  moveBlock(id: string, date: string, startHM: string, opts?: { durationMin?: number }): string | null {
+    const b = this.state.blocks.find((x) => x.id === id);
+    if (!b) return "block not found";
+    const dur = opts?.durationMin && opts.durationMin > 0
+      ? opts.durationMin
+      : (parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000;
+    const s = parseLocal(`${date}T${startHM}`);
+    const e = new Date(s.getTime() + dur * 60000);
+    const err = validateBlock(this.state.rules, this.state.events, fmtLocal(s), fmtLocal(e));
+    if (err === "block must start and end on the same day") return err;
+    this.manual(`Move ${b.title}`, (st) => {
       const x = st.blocks.find((y) => y.id === id);
-      if (!x) return;
-      Object.assign(x, { date, start: fmtLocal(s), end: fmtLocal(e), locked: true });
-      this.replanInto(st);
+      if (x) Object.assign(x, { date, start: fmtLocal(s), end: fmtLocal(e), locked: true, updated_at: Date.now() });
+    });
+    return null;
+  }
+
+  /** A calendar edit by hand, undoable like a chat change. */
+  private manual(label: string, fn: (s: State) => void): void {
+    const before = structuredClone(this.state);
+    this.store.update((s) => { fn(s); this.replanInto(s); });
+    this.pushUndo(before, label, { manual: true });
+  }
+
+  /** Add the student's own block on one or more days: study (pinned) or time kept free (event/blackout). */
+  addBlock(spec: { kind: "study" | "busy" | "event"; title?: string; goal?: string; taskId?: string; dates: string[]; start: string; end: string }): string | null {
+    const dates = [...new Set(spec.dates)].sort();
+    if (!dates.length) return "Pick a date.";
+    for (const d of dates) {
+      const c = checkRange(this.state, d, spec.start, spec.end);
+      if (c.error) return c.error;
+      if (parseLocal(`${d}T${spec.end}`) <= this.clock()) return "That time has already passed.";
+    }
+    const title = (spec.title ?? "").trim().slice(0, 80);
+    const task = spec.taskId ? this.state.tasks.find((t) => t.id === spec.taskId) : undefined;
+    const goal = this.state.buckets.find((b) => b.key === spec.goal);
+    if (isPianoItem({ title: task ? task.title : title, course: task?.course })) return "Piano isn't planned here, so it can't be added.";
+    const made = dates.map((d) => ({ id: uid(), ...spanOf(d, spec.start, spec.end), updated_at: Date.now() }));
+    this.manual(`Add ${title || task?.title || goal?.name || "block"}`, (s) => {
+      for (const m of made) {
+        const { date, ...when } = m;
+        if (spec.kind !== "study") { s.events.push({ ...when, title: title || (spec.kind === "event" ? "Event" : "Busy"), kind: spec.kind === "event" ? "event" : "blackout" }); continue; }
+        s.blocks.push({ ...when, date, quiet: false, locked: true, status: "planned",
+          ...(task ? { kind: "task" as const, task_id: task.id, bucket: SCHOOL, title: title || `${task.course}: ${task.title}`, load: task.cognitive_load }
+            : { kind: "bucket" as const, bucket: goal?.key ?? SCHOOL, title: title || goal?.name || "Study", load: goal?.load ?? 3 }) });
+      }
+    });
+    return null;
+  }
+
+  /** Change anything about a block. It is pinned, unless `pinned: false` hands it back to the planner. */
+  editBlock(id: string, patch: { title?: string; date?: string; start?: string; end?: string; goal?: string; taskId?: string; pinned?: boolean }): string | null {
+    const cur = this.state.blocks.find((x) => x.id === id);
+    if (!cur) return "That block was just re-planned. Open it again.";
+    const when = spanOf(patch.date ?? cur.date, patch.start ?? cur.start.slice(11), patch.end ?? cur.end.slice(11));
+    const c = checkRange(this.state, when.date, when.start.slice(11), when.end.slice(11), new Set([id]));
+    if (c.error) return c.error;
+    if (when.start !== cur.start && parseLocal(when.end) <= this.clock()) return "That time has already passed.";
+    const task = patch.taskId ? this.state.tasks.find((t) => t.id === patch.taskId) : undefined;
+    const goal = patch.goal ? this.state.buckets.find((b) => b.key === patch.goal) : undefined;
+    const title = patch.title?.trim().slice(0, 80);
+    const next: Block = { ...cur, ...when, locked: patch.pinned ?? true, updated_at: Date.now() };
+    if (task) Object.assign(next, { kind: "task", task_id: task.id, bucket: SCHOOL, title: `${task.course}: ${task.title}`, load: task.cognitive_load });
+    else if (goal && (goal.key !== cur.bucket || cur.task_id)) { delete next.task_id; delete next.habit; Object.assign(next, { kind: "bucket", bucket: goal.key, title: goal.name, load: goal.load }); }
+    if (title) next.title = title;
+    if (isPianoItem(next)) return "Piano isn't planned here, so it can't be used as a name.";
+    this.manual(`Edit ${cur.title}`, (s) => {
+      // the relay may have re-planned meanwhile: the student's version replaces or rejoins the plan
+      const i = s.blocks.findIndex((x) => x.id === id);
+      if (i >= 0) s.blocks[i] = structuredClone(next); else if (next.locked) s.blocks.push(structuredClone(next));
+    });
+    return null;
+  }
+
+  /** Change an event or protected time. */
+  editEvent(id: string, patch: { title?: string; kind?: "event" | "blackout"; start?: string; end?: string }): string | null {
+    const cur = this.state.events.find((x) => x.id === id);
+    if (!cur) return "That event is no longer there.";
+    const next = { ...cur, ...patch, title: patch.title?.trim().slice(0, 80) || cur.title, updated_at: Date.now() };
+    const s0 = parseLocal(next.start), e0 = parseLocal(next.end);
+    if (!(s0.getTime() > 0) || !(e0.getTime() > 0)) return "Pick a start and an end time.";
+    if (e0 <= s0) return "The end has to be after the start.";
+    if (isPianoItem(next)) return "Piano isn't planned here, so it can't be used as a name.";
+    this.manual(`Edit ${cur.title}`, (s) => {
+      const i = s.events.findIndex((x) => x.id === id);
+      if (i >= 0) s.events[i] = structuredClone(next); else s.events.push(structuredClone(next));
     });
     return null;
   }
@@ -367,6 +545,44 @@ export class Engine {
     return { placed: Math.round(mins), short: Math.max(0, Math.round(need - mins)) };
   }
 
+  /** Put several pieces of work on the calendar as kept blocks (see planWork.ts). Each piece is
+   *  broken into ordered steps first: by the model from the assignment's directions, or a template. */
+  async planWork(items: WorkItem[], date: string | null, window: string | null, now = this.clock()): Promise<WorkPlan> {
+    const { pieces, tasks } = resolveWork(this.state, items, uid);
+    const minStep = this.state.rules.min_block_min;
+    await Promise.all(pieces.map(async (p) => {
+      if (p.steps) return;
+      const subject = p.task ?? { course: p.bucket ?? "", title: p.title, category: "homework" as const };
+      p.steps = (await this.llm.breakDown(subject, p.minutes, p.load, minStep)).steps;
+    }));
+    const plan = schedulePieces(this.state, pieces, tasks, { date, window }, now, uid);
+    if (plan.blocks.length) {
+      const replaced = new Set(plan.replaces);
+      this.store.update((s) => {
+        for (const t of plan.tasks) if (plan.blocks.some((b) => b.task_id === t.id)) s.tasks.push({ ...t, steps: plan.steps[t.id] });
+        for (const t of s.tasks) {
+          if (!plan.steps[t.id] || plan.tasks.some((x) => x.id === t.id)) continue;
+          // keep the steps already finished, then the plan's
+          t.steps = [...(t.steps ?? []).filter((x) => x.done), ...plan.steps[t.id].filter((x) => !x.done)];
+        }
+        s.blocks = s.blocks.filter((b) => !(b.task_id && replaced.has(b.task_id) && b.status === "planned")).concat(plan.blocks);
+        this.replanInto(s, now);
+      });
+    }
+    return plan;
+  }
+
+  /** Put one saved assignment on the calendar; its title is a name, never read as a message. */
+  async planTask(id: string): Promise<string> {
+    const t = this.state.tasks.find((x) => x.id === id);
+    if (!t) return "That assignment is gone.";
+    const before = structuredClone(this.state);
+    const plan = await this.planWork([{ what: t.title, taskId: id }], null, null);
+    if (!plan.blocks.length) return ["No free time for that in the next 7 days", ...plan.notes].join(". ") + ".";
+    this.pushUndo(before, `Plan ${t.title}`);
+    return ["On your calendar:", ...plan.lines, ...plan.notes].join(" ");
+  }
+
   /** Make `first` come before `then` on a day by swapping their slots (both become kept). */
   orderBlocks(first: string, then: string, date: string, now = this.clock()): { ok: boolean; text: string } {
     const st = this.state;
@@ -395,7 +611,7 @@ export class Engine {
     const newB: [string, string] = [fmtLocal(sB), fmtLocal(new Date(sB.getTime() + lenB))];
     for (const [s, e] of [newA, newB]) {
       const err = validateBlock(st.rules, st.events, s, e);
-      if (err) return { ok: false, text: `Can't swap them: ${err}.` };
+      if (err === "block must start and end on the same day") return { ok: false, text: `Can't swap them: ${err}.` };
     }
     this.store.update((s) => {
       for (const x of s.blocks) {
@@ -408,14 +624,27 @@ export class Engine {
   }
 
   removeBlock(id: string): void {
-    this.store.update((st) => {
-      const b = st.blocks.find((x) => x.id === id);
-      if (!b) return;
+    const b = this.state.blocks.find((x) => x.id === id);
+    if (!b) return;
+    const hold: CalEvent = { id: uid(), title: "Skipped block", kind: "blackout", start: b.start, end: b.end, updated_at: Date.now() };
+    this.manual(`Skip ${b.title}`, (st) => {
       st.blocks = st.blocks.filter((x) => x.id !== id);
       // keep the planner from just putting it back today: blackout its slot
-      st.events.push({ id: uid(), title: "Skipped block", kind: "blackout", start: b.start, end: b.end });
-      this.replanInto(st);
+      st.events.push({ ...hold });
+      keepOff(st, [b], fmtDate(this.clock()));
     });
+  }
+
+  /** Delete a block cleanly without blacking out its time slot. */
+  deleteBlock(id: string): void {
+    const b = this.state.blocks.find((x) => x.id === id);
+    if (b) this.manual(`Delete ${b.title}`, (st) => { st.blocks = st.blocks.filter((x) => x.id !== id); keepOff(st, [b], fmtDate(this.clock())); });
+  }
+
+  /** Delete a calendar event or blackout and replan around the freed time. */
+  deleteEvent(id: string): void {
+    const e = this.state.events.find((x) => x.id === id);
+    if (e) this.manual(`Delete ${e.title}`, (st) => { st.events = st.events.filter((x) => x.id !== id); });
   }
 
   // ------------------------------------------------------------------ timer
@@ -497,16 +726,8 @@ export class Engine {
         this.cfc.observe(now, features(now, "Goal", planned, this.cfc.paceFor("__buckets__"), fb.energy, false),
           Math.max(0.5, Math.min(2, planned / actual)), "__buckets__");
       }
-      // If recall confidence was shaky (1) and a concept/note was captured, schedule a 20m spaced review in 2 days.
-      if (fb.confidence === 1 && note) {
-        const due = fmtLocal(addDays(now, 2)).slice(0, 11) + "21:00";
-        st.tasks.push({
-          id: `rev-${uid()}`, source: "manual", course: task?.course || (t.bucket ?? "Review"),
-          title: `Review: ${note.slice(0, 80)}`, category: "quiz", task_type: "Quiz",
-          due_at: due, cognitive_load: 3, llm_minutes: 20, estimated_minutes: 20,
-          confidence: 0.85, recommended_45m_blocks: [20], est_source: "human", logged_minutes: 0, status: "open",
-        });
-      }
+      if (task?.review_gap) { if (fb.outcome === "done") this.queueReview(st, task, fb.confidence === 1); }
+      else if (fb.confidence === 1 && note) this.queueReview(st, { id: uid(), course: task?.course || (t.bucket ?? "Review"), title: note.slice(0, 80) }, true);
       recordSession(st, now, { blockId: block?.id, planned, actual, energy: fb.energy });
       st.timer = { state: "idle", elapsed_sec: 0 };
       st.cfc = this.cfc.toJSON();
@@ -588,7 +809,12 @@ export class Engine {
   }
 
   updateDraft(id: string, patch: Partial<Pick<Draft, "to" | "subject" | "body">>): void {
-    this.store.update((st) => { const d = st.drafts.find((x) => x.id === id); if (d) Object.assign(d, patch); });
+    this.store.update((st) => {
+      const d = st.drafts.find((x) => x.id === id);
+      if (!d) return;
+      Object.assign(d, patch);
+      if (d.status === "failed") { d.status = "draft"; d.error = undefined; }
+    });
   }
 
   deleteDraft(id: string): void { this.store.update((st) => { st.drafts = st.drafts.filter((x) => x.id !== id); }); }
@@ -598,41 +824,200 @@ export class Engine {
     await this.store.flush();
     const d = this.state.drafts.find((x) => x.id === id);
     if (!d) throw new Error("draft not found");
-    await api("/api/email/send", { draft_id: id, to: d.to, subject: d.subject, body: d.body });
-    await this.store.pull();
+    try {
+      await api("/api/email/send", { draft_id: id, to: d.to, subject: d.subject, body: d.body });
+    } finally {
+      await this.store.pull().catch(() => {});
+    }
+  }
+
+  /** Accept all new inbox items and send all pending (or previously failed) drafts. Only called from the Inbox button. */
+  async approveAll(): Promise<{ accepted: number; sent: number; failed: number; errors: string[] }> {
+    const newIds = this.state.inbox.filter((i) => i.status === "new").map((i) => i.id);
+    const pendingDrafts = this.state.drafts.filter((d) => d.status === "draft" || d.status === "failed").map((d) => d.id);
+    if (newIds.length > 0) {
+      const idSet = new Set(newIds);
+      this.store.update((st) => {
+        for (const it of st.inbox) {
+          if (idSet.has(it.id)) it.status = "accepted";
+        }
+      });
+    }
+    let sent = 0;
+    const errors: string[] = [];
+    for (const id of pendingDrafts) {
+      try {
+        await this.sendDraft(id);
+        sent++;
+      } catch (err) {
+        const msg = (err as Error).message;
+        errors.push(msg);
+        const cur = this.state.drafts.find((x) => x.id === id);
+        if (cur && cur.status !== "sent" && (cur.status !== "failed" || !cur.error)) {
+          this.store.update((st) => {
+            const d = st.drafts.find((x) => x.id === id);
+            if (d && d.status !== "sent") { d.status = "failed"; d.error = d.error || msg; }
+          });
+        }
+      }
+    }
+    return { accepted: newIds.length, sent, failed: errors.length, errors };
   }
 
   // ------------------------------------------------------------------ chat & voice
   lastThinking = "";
-  lastVia: "llm" | "rules" = "rules";
+  lastVia: "llm" | "rules" | "error" = "error";
   lastReply = "";
+  /** the matrix the last AI turn built (prioritize / decision_matrix), for the coach card to draw */
+  lastMatrix: { kind: "tasks"; ranked: TaskRank[] } | { kind: "decision"; question: string; criteria: DecisionCriterion[]; result: DecisionResult } | null = null;
+  /** the question the AI asked last turn; the next message is read as its answer */
+  pendingAsk: { question: string; options: string[]; original: string } | null = null;
+  /** a large change waiting for Apply or Cancel */
+  private pendingApply: { calls: ToolCall[]; text: string; reply: string; via: "llm" | "rules"; preview: string } | null = null;
   lastTrace: string[] = [];
-  /** Snapshot taken before an AI turn so its changes can be undone in one click. */
-  private undoSnapshot: { state: State; label: string } | null = null;
+  /** The latest changes (chat or by hand), newest last, each undoable on its own. */
+  private undoStack: { id: number; before: State; after: State; label: string; device?: string[]; manual?: boolean }[] = [];
+  private undoSeq = 0;
 
-  /** Undo the last AI turn's changes. Returns the label of what was undone, or null. */
-  undoLastAI(): string | null {
-    if (!this.undoSnapshot) return null;
-    const { state, label } = this.undoSnapshot;
-    this.undoSnapshot = null;
-    this.store.replace(state);
-    return label;
+  private pushUndo(before: State, label: string, extra: { device?: string[]; manual?: boolean } = {}): number {
+    const id = ++this.undoSeq;
+    this.undoStack.push({ id, before, after: structuredClone(this.state), label, ...extra });
+    if (this.undoStack.length > 10) this.undoStack.shift();
+    return id;
   }
 
-  get canUndoAI(): boolean { return this.undoSnapshot !== null; }
+  /** Take back the newest change only; anything that happened since stays. Returns its label, or null. */
+  undoLast(): string | null {
+    const step = this.undoStack.pop();
+    if (!step) return null;
+    // an on-device answer the student undid: the relay takes that kind of change from now on
+    if (step.device?.length) this.llm.distrustDevice(step.device);
+    const stamp = Date.now();
+    this.store.update((st) => undoInto(st, step.before, step.after, stamp));
+    return step.label;
+  }
+  undoLastAI(): string | null { return this.undoLast(); }
+
+  get canUndoAI(): boolean { const top = this.undoStack[this.undoStack.length - 1]; return !!top && !top.manual; }
+  /** The newest change made by hand (for the toast's Undo button), 0 if a chat change came after it. */
+  get lastManual(): number { const top = this.undoStack[this.undoStack.length - 1]; return top?.manual ? top.id : 0; }
+  undoManual(id: number): string | null { return id && this.lastManual === id ? this.undoLast() : null; }
+
+  /** Run calls on a copy of the plan: what would happen, without it happening. */
+  private async tryOut(calls: ToolCall[], text: string, now: Date): Promise<{ outcomes: Reply[]; state: State }> {
+    const store = new Store(null, false);
+    store.state = structuredClone(this.state);
+    const copy = new Engine(store, new LLMClient(), this.clock);
+    copy.lastTouched = [...this.lastTouched];
+    const outcomes: Reply[] = [];
+    for (const c of inOrder(calls)) outcomes.push(await copy.apply(structuredClone(c), text, now));
+    return { outcomes, state: store.state };
+  }
 
   async run(text: string): Promise<Reply[]> {
     const now = this.clock();
+    const waiting = this.pendingApply;
+    this.pendingApply = null;
+    const word = text.trim().toLowerCase().replace(/[.!]+$/, "");
+    if (waiting && /^(cancel|no|nope|nah|nvm|never ?mind|don'?t)$/.test(word)) {
+      this.pendingAsk = null;
+      this.lastVia = waiting.via; this.lastReply = ""; this.lastMatrix = null;
+      this.lastTrace = [`Request: ${text}`, "Cancelled; nothing changed."];
+      this.noteOutcome("[What actually happened: the student cancelled, so nothing changed.]");
+      return [{ tone: "info", text: "Cancelled. Nothing changed." }];
+    }
+    const confirmed = waiting && /^(apply|yes|yep|yeah|yup|ok|okay|sure|do it|go ahead|confirm|apply it)$/.test(word) ? waiting : null;
+    if (confirmed) {
+      this.pendingAsk = null;
+      text = confirmed.text;
+      Object.assign(this.llm, { lastRepairs: [], lastRejected: 0, lastUnread: "", lastError: "", lastUnusable: false, lastSelfChecked: false, lastNotice: "", lastUsage: null });
+    }
     this.llm.restoreHistory(this.state.ai_memory);
     const storedMemory = JSON.stringify(this.state.ai_memory ?? []);
-    const { calls, reply, thinking, via } = await this.llm.command(text, this.state, now);
+    const slash = confirmed ? null : slashCommand(text, now);
+    if (slash && "help" in slash) {
+      this.lastTrace = [`Request: ${text}`, "Decision source: Slash command"];
+      return [{ tone: "info", text: slash.help }];
+    }
+    if (slash) { this.llm.lastOnDevice = false; this.llm.lastBy = "Slash command"; }
+    // an answer to the question asked last turn goes back with the request it was about
+    const asked = this.pendingAsk;
+    this.pendingAsk = null;
+    this.lastMatrix = null;
+    const sent = !slash && asked && text.length <= 120
+      ? `${asked.original}\n(You asked: “${asked.question}” The student answered: “${text}”. Now do it; don't ask again.)`
+      : text;
+    // being corrected is the best signal there is: write the lesson down even if the model doesn't
+    const hist = this.llm.chatHistory;
+    if (!slash && !asked && !confirmed && isCorrection(text) && hist.length >= 2 && hist[hist.length - 1].role === "assistant") {
+      const lesson = autoLesson(hist[hist.length - 2].content, hist[hist.length - 1].content, text);
+      this.store.update((s) => { s.ai_notes = addNote(s.ai_notes, { kind: "lesson", text: lesson, source: "auto", date: fmtDate(now) }); });
+    }
+    const res = confirmed ? { calls: confirmed.calls, modelCalls: confirmed.calls, reply: confirmed.reply, thinking: "", via: confirmed.via }
+      : slash ?? await this.llm.command(sent, this.state, now);
+    const { thinking, via } = res;
+    let reply = res.reply;
+    const notes: string[] = [];
+    // one question per request: after an answer, act on it
+    if (asked && res.calls.some((c) => c.tool === "ask_user")) {
+      const rest = res.calls.filter((c) => c.tool !== "ask_user");
+      if (rest.length) { res.calls = rest; notes.push("The AI asked a second question; it was dropped and the rest was done."); }
+      else if (via === "llm") {
+        const again = await this.llm.repair(sent, this.state, now, { calls: res.calls, reply }, 'The student already answered one question. Do not ask again: choose the most sensible option, reply with the complete JSON {"calls":[...],"reply":"..."} and say in the reply what you assumed.');
+        const acts = again?.calls.filter((c) => c.tool !== "ask_user") ?? [];
+        if (acts.length) { res.calls = acts; reply = again!.reply; notes.push("The AI asked a second question, so it was told to decide."); }
+      }
+    }
+    // none of its calls could be read: show it the calls and let it try once more
+    if (via === "llm" && !res.calls.length && this.llm.lastUnread) {
+      const again = await this.llm.repair(sent, this.state, now, { calls: [], reply }, `Nothing has been changed. The app could not read these calls: ${this.llm.lastUnread}\nUse only the tools and argument names listed under Tools, and reply with the complete JSON {"calls":[...],"reply":"..."} for my message. If it can't be done with them, send "calls":[] and say so plainly.`);
+      if (again?.calls.length) {
+        res.calls = again.calls; reply = again.reply; this.llm.lastRejected = 0; this.llm.lastUnread = "";
+        notes.push("The AI's first answer couldn't be read, so it was asked once more.");
+      }
+    }
+    // the time was given, so an overlap is the student's choice: do it and name the overlap
+    if (via === "llm" && !asked && res.calls.length === 1 && res.calls[0].tool === "ask_user" && needlessOverlapAsk(text, String(res.calls[0].args.question ?? ""))) {
+      const again = await this.llm.repair(sent, this.state, now, { calls: res.calls, reply }, 'Do not ask. The student gave the time, so do it at that time even though it overlaps, keep the other items where they are, and name the overlap in the reply. Reply with the complete JSON {"calls":[...],"reply":"..."}.');
+      const acts = again?.calls.filter((c) => c.tool !== "ask_user") ?? [];
+      if (acts.length) { res.calls = acts; reply = again!.reply; notes.push("The AI asked which of two overlapping things wins; the time was given, so it was told to do it."); }
+    }
+    // a question means "don't change anything yet"
+    const ask = res.calls.find((c) => c.tool === "ask_user");
+    let calls = ask ? [] : res.calls;
+    // try the calls on a copy first; if something fails, the model gets one chance to fix it
+    let tried: Awaited<ReturnType<Engine["tryOut"]>> | null = null;
+    if (!slash && !confirmed && canTry(calls)) {
+      try {
+        tried = await this.tryOut(calls, text, now);
+        if (via === "llm" && !this.llm.lastSelfChecked && tried.outcomes.some(failed)) {
+          const report = inOrder(calls).map((c, i) => `${c.tool}: ${failed(tried!.outcomes[i]) ? "FAILED" : "ok"} - ${tried!.outcomes[i].text}`).join("\n").slice(0, 1800);
+          const again = await this.llm.repair(sent, this.state, now, { calls, reply }, `Nothing has been changed yet. A trial of your calls gave:\n${report}\nFix the failed part using the Plan (another tool, the right name, day or time) and reply with the complete JSON {"calls":[...],"reply":"..."} for my message, keeping the calls that worked. If it truly can't be done, keep the calls that work and say plainly what can't be done.`);
+          if (again && canTry(again.calls)) {
+            const second = await this.tryOut(again.calls, text, now);
+            if (betterTry(tried.outcomes, second.outcomes)) {
+              calls = again.calls; reply = again.reply; tried = second;
+              notes.push("Part of the first try failed, so the AI was shown the result and fixed it.");
+            }
+          }
+        }
+        const preview = previewOf(text, calls, this.state, tried.state);
+        if (preview) {
+          this.pendingApply = { calls, text, reply, via: via === "llm" ? "llm" : "rules", preview };
+          this.pendingAsk = { question: preview, options: ["Apply", "Cancel"], original: text };
+        }
+      } catch (e) { notes.push(`The trial run failed (${(e as Error).message}); running normally.`); tried = null; }
+    }
+    if (ask) {
+      this.pendingAsk = { question: String(ask.args.question), options: (ask.args.options as string[]) ?? [], original: asked ? asked.original : text };
+    }
     this.lastThinking = thinking;
     this.lastVia = via;
     this.lastReply = reply.trim();
-    const model = this.llm.status.modelLabel ?? this.llm.status.model ?? "AI";
+    const model = this.llm.lastBy || (this.llm.status.modelLabel ?? this.llm.status.model ?? "AI");
     this.lastTrace = [
       `Request: ${text}`,
-      `Decision source: ${via === "llm" ? model : "Built-in rules"}`,
+      `Decision source: ${via === "llm" ? model : via === "rules" ? "Built-in rules" : "OpenRouter unavailable"}`,
     ];
     const memory = this.llm.chatHistory.slice(-16);
     if (JSON.stringify(memory) !== storedMemory) {
@@ -642,40 +1027,114 @@ export class Engine {
         ? "Persistent AI memory synced to the relay."
         : "Persistent AI memory is saved locally and will sync when the relay is available.");
     }
+    for (const f of this.llm.lastRepairs) this.lastTrace.push(`Corrected: ${f}.`);
+    this.lastTrace.push(...notes);
+    if (this.llm.lastSelfChecked) this.lastTrace.push("Self-check: the reply claimed a change without a call, so the AI was asked again and fixed it.");
     const out: Reply[] = [];
+    const down = this.llm.lastError.replace(/\s+/g, " ").trim();
+    if (down) this.lastTrace.push(`AI unavailable: ${down}`);
+    if (this.pendingAsk) {
+      this.lastTrace.push(`Action: ${this.pendingApply ? "Preview a large change" : TRACE_ACTIONS.ask_user}`, "Nothing changes until you answer.");
+      this.lastReply = this.pendingAsk.question;
+      if (this.pendingApply) this.noteOutcome(`[Nothing changed yet. The student was asked: ${this.pendingAsk.question}]`);
+      return [{ tone: "info", text: this.pendingAsk.question }];
+    }
     if (!calls.length) {
       this.lastTrace.push("No action tool was selected; no changes were made.");
+      if (down) {
+        out.push({ tone: "warn", text: `${down}; nothing was changed. Check Settings → Connections and retry when AI is available.` });
+        return out;
+      }
       // never let a model's "Done, I updated…" stand when nothing actually ran
       if (this.llm.lastUnusable) {
-        out.push({ tone: "warn", text: "The AI model gave an unusable answer, so nothing was changed. Try again. If it keeps happening, pick one specific model in Settings → Connections instead of the random free router." });
+        this.recordLesson("Always reply with valid JSON {\"calls\":[...],\"reply\":\"...\"} without prose narration.");
+        out.push({ tone: "warn", text: "I couldn't read the AI's answer, so nothing changed. Tap Retry, or send it in smaller pieces (one change per message)." });
         return out;
       }
       if (via === "llm" && (this.llm.lastRejected > 0 || CLAIMS_CHANGE.test(reply))) {
+        this.lastReply = ""; // "Done" must not stand next to "Nothing was changed"
+        this.noteOutcome("[What actually happened: nothing was changed.]");
+        if (this.llm.lastRejected > 0) this.recordLesson(`Emit valid tool argument types (${this.llm.lastRejected} call(s) failed schema validation).`);
         out.push({ tone: "warn", text: `Nothing was changed. ${this.llm.lastRejected > 0
           ? "The AI tried a change the app couldn't read."
           : "The AI answered without making a change."} Try again, or say it more directly (e.g. “AIME only on weekends”, “no studying on Sundays”, “school ends at 2:45 on Mondays”).` });
         return out;
       }
-      out.push({ tone: "info", text: reply || "I didn't catch a change in that. Try “I have a banquet at 7 tonight”, “what's my grade in bio?”, or “start a focus session for AIME”." });
+      const when = via === "llm" ? null : this.answerWhen(text, now);
+      out.push({ tone: "info", text: reply || when || "I didn't catch a change in that. Try “I have a banquet at 7 tonight”, “what's my grade in bio?”, or “start a focus session for AIME”." });
       return out;
+    }
+    // Apply removals, then pins, then moves/additions so re-planning preserves what the student kept.
+    const todo = inOrder(calls.filter((c) => c.tool !== "undo_last"));
+    if (todo.length < calls.length) {
+      const byHand = !this.canUndoAI;
+      const label = this.undoLastAI();
+      if (label && !byHand) this.recordLesson(`Avoid repeating undone action (${label}) unless explicitly requested.`);
+      this.lastTrace.push(`Action: ${TRACE_ACTIONS.undo_last}`);
+      out.push(label ? { tone: "ok", text: `Undid: ${label}.` }
+        : { tone: "warn", text: "There's nothing to undo. The last 10 changes can be undone, until the page reloads." });
+      if (!todo.length) return out;
     }
     // Snapshot before the first change so the whole AI turn can be undone as one step.
     const before = structuredClone(this.state);
-    for (const c of calls) {
+    const results: Reply[] = [];
+    for (const c of todo) {
       this.lastTrace.push(`Action: ${TRACE_ACTIONS[c.tool]}`);
       const result = await this.apply(c, text, now);
       this.lastTrace.push(`Outcome: ${result.text}`);
+      if (result.tone === "ok") {
+        const did = `${TRACE_ACTIONS[c.tool]}: ${result.text.split(/(?<=\.)\s/)[0]}`;
+        this.store.update((s) => { s.decisions = recordDecision(s.decisions, c, did, text, fmtDate(now)); });
+      }
       out.push(result);
+      results.push(result);
     }
-    if (calls.length) {
-      this.undoSnapshot = { state: before, label: calls.map((c) => TRACE_ACTIONS[c.tool]).join(", ") };
-      this.lastTrace.push("Undo is available for this change.");
+    this.pushUndo(before, todo.map((c) => TRACE_ACTIONS[c.tool]).join(", "),
+      { device: this.llm.lastOnDevice ? [...new Set(todo.map((c) => c.tool))] : undefined });
+    this.lastTrace.push("Undo is available for this change.");
+    if (down) out.unshift({ tone: "info", text: this.llm.lastOnDevice
+      ? `${down} OpenRouter couldn't answer, so ${this.llm.lastBy} handled the request; check the result.`
+      : `${down} I used the built-in rules instead; check the result.` });
+    if (via === "llm" && this.llm.lastRejected > 0) {
+      this.recordLesson(`Ensure valid JSON tool arguments (${this.llm.lastRejected} call(s) were rejected).`);
+      out.push({ tone: "warn", text: `${this.llm.lastRejected} requested change${this.llm.lastRejected > 1 ? "s" : ""} couldn't be applied (check the Activity trace).` });
     }
-    // the model's own words only when something it asked for actually worked
-    if (reply && via === "llm" && (out.some((o) => o.tone !== "warn") || !CLAIMS_CHANGE.test(reply))) {
-      out.unshift({ tone: "info", text: reply });
+    // only claims that a call that WORKED backs up may stand
+    // (a warning that still put blocks on the calendar, e.g. "went to the next free time", counts as done)
+    const worked = todo.filter((_, i) => !failed(results[i])).map((c) => c.tool);
+    const unbacked = reply && via === "llm" ? ungroundedClaims(reply, worked) : [];
+    const invented = reply && via === "llm" && !unbacked.length ? inventedTimes(reply, results, text, this.state, now) : [];
+    if (invented.length) this.lastTrace.push(`The AI's reply named ${invented.join(" and ")}, which nothing is set to; its reply was hidden.`);
+    const showReply = reply && via === "llm" && !unbacked.length && !invented.length && (out.some((o) => o.tone !== "warn") || !CLAIMS_CHANGE.test(reply));
+    if (unbacked.length) {
+      this.lastTrace.push(`The AI's reply said it ${unbacked.join(" and ")}, but nothing did that; its reply was hidden.`);
+      out.push({ tone: "warn", text: `Not done: the AI said it ${unbacked.join(" and ")}, but it didn't. Say that part again and I'll do it.` });
     }
+    // the chat history shows the model what REALLY happened, so a false "done" can't teach it
+    const facts = out.map((o) => `${failed(o) ? "(not done) " : ""}${o.text}`).join(" ");
+    this.noteOutcome(`${showReply ? `${reply}\n` : ""}[What actually happened: ${facts}]`);
+    if (showReply) out.unshift({ tone: "info", text: reply });
+    else this.lastReply = ""; // the page shows lastReply, so a hidden reply must not stay there
     return out;
+  }
+
+  /** Put what really happened into the chat history the model sees next time. */
+  private noteOutcome(text: string): void {
+    const last = this.llm.chatHistory[this.llm.chatHistory.length - 1];
+    if (last?.role !== "assistant") return;
+    last.content = text.slice(0, 3000);
+    this.store.update((s) => { s.ai_memory = this.llm.chatHistory.slice(-16); });
+  }
+
+  /** "what time is the dentist?" needs no model. */
+  private answerWhen(text: string, now: Date): string | null {
+    const m = expandSlang(text, this.state.ai_notes).toLowerCase().match(/^(?:what time|when)(?:'s| is| are| do i have| does)? (?:my |the )?(.+?)(?: start| again)?\??$/);
+    const found = m ? this.lookUp(m[1].replace(/\b(today|tonight|tomorrow|on \w+day|this week)\b/g, " ").trim(), parseDate(m[1], now), null, now) : [];
+    if (!found.length) return null;
+    return found.slice(0, 3).map((f) => {
+      const [s, e, t] = f.type === "event" ? [f.event.start, f.event.end, f.event.title] : [f.run[0].start, f.run[f.run.length - 1].end, f.run[0].title];
+      return `${t}: ${dayLabel(s.slice(0, 10))} ${hm12(s)}–${hm12(e)}`;
+    }).join("; ") + ".";
   }
 
   async clearChatMemory(): Promise<boolean> {
@@ -683,6 +1142,151 @@ export class Engine {
     this.store.update((st) => { st.ai_memory = []; });
     await this.store.flush();
     return this.store.status === "synced";
+  }
+
+  /** Record a self-improvement lesson for the AI pipeline from undos or rejected calls. */
+  recordLesson(text: string): void {
+    const clean = text.trim().slice(0, 200);
+    if (!clean) return;
+    this.store.update((st) => {
+      st.ai_notes = addNote(st.ai_notes, { kind: "lesson", text: clean, date: fmtDate(this.clock()), source: "auto" });
+    });
+  }
+
+  private overlapNote(list: string[]): string {
+    return list.length ? ` Heads up: it overlaps ${list.slice(0, 3).join(", ")}; you asked for that time, so I kept it.` : "";
+  }
+
+  private chatAddBlock(a: Record<string, unknown>, now: Date): Reply {
+    const st = this.state, what = String(a.what).trim().slice(0, 80), start = String(a.start), end = String(a.end);
+    const kind = a.kind === "busy" || a.kind === "event" ? a.kind : "study";
+    const dates = [...new Set(a.dates as string[])].sort().filter((d) => parseLocal(`${d}T${end}`) > now);
+    if (!dates.length) return { tone: "warn", text: "That time has already passed, so nothing was added." };
+    if (isPianoItem({ title: what })) return { tone: "info", text: "Piano isn't planned here, so I left it out." };
+    const checks = dates.map((d) => checkRange(st, d, start, end));
+    const bad = checks.find((x) => x.error);
+    if (bad) return { tone: "warn", text: `${bad.error} Nothing was added.` };
+    const work = describeWork(st, what);
+    const title = kind === "study" ? work.title : what.replace(/^\w/, (x) => x.toUpperCase()) || "Busy";
+    const dup = (d: string) => kind === "study"
+      ? st.blocks.some((b) => b.locked && b.status === "planned" && b.title === title && b.start === `${d}T${start}` && b.end === `${d}T${end}`)
+      : st.events.some((e) => e.title === title && e.start === `${d}T${start}` && e.end === `${d}T${end}`);
+    const fresh = dates.filter((d) => !dup(d));
+    if (!fresh.length) return { tone: "info", text: `${title} is already on your calendar at that time.` };
+    const made = fresh.map((d) => ({ id: uid(), ...spanOf(d, start, end), updated_at: Date.now() }));
+    this.store.update((s) => {
+      for (const { date, ...when } of made) {
+        if (kind === "study") s.blocks.push({ ...when, date, quiet: false, locked: true, status: "planned", ...work });
+        else s.events.push({ ...when, title, kind: kind === "event" ? "event" : "blackout" });
+      }
+      this.replanInto(s, now);
+    });
+    this.lastTouched = made.map((x) => x.id);
+    const on = fresh.length === 1 ? dayLabel(fresh[0]) : fresh.map(dayLabel).join(", ");
+    const skipped = (a.dates as string[]).length > dates.length ? " Days that have passed were skipped." : "";
+    return { tone: "ok", text: `Added ${title}, ${hm12(`${fresh[0]}T${start}`)}–${hm12(`${fresh[0]}T${end}`)} on ${on}.${this.overlapNote([...new Set(checks.flatMap((x) => x.overlaps))])}${skipped}` };
+  }
+
+  /** What the last calendar change in chat touched, for "it" and "that". */
+  private lastTouched: string[] = [];
+
+  /** "it" / "that" / "the name": the item last changed, or the one the last answer was about. */
+  private justMentioned(now: Date): Found | null {
+    const st = this.state;
+    const event = st.events.find((e) => this.lastTouched.includes(e.id) && !e.deleted_at && parseLocal(e.end) > now);
+    const run = st.blocks.filter((b) => this.lastTouched.includes(b.id) && b.status === "planned" && parseLocal(b.end) > now).sort((x, y) => x.start.localeCompare(y.start));
+    if (run.length) return { type: "block", run };
+    if (event) return { type: "event", event };
+    // ids can change in a re-plan (and after a reload): fall back on what the last answer named
+    const said = [...this.llm.chatHistory].reverse().find((m) => m.role === "assistant")?.content.toLowerCase() ?? "";
+    if (!said) return null;
+    const hits = [...st.blocks.filter((b) => b.status === "planned" && parseLocal(b.end) > now), ...st.events.filter((e) => !e.deleted_at && parseLocal(e.end) > now)]
+      .filter((x) => x.title.length > 2 && said.includes(x.title.toLowerCase()))
+      .sort((x, y) => y.title.length - x.title.length || x.start.localeCompare(y.start));
+    const hit = hits[0];
+    return !hit ? null : "kind" in hit && (hit.kind === "event" || hit.kind === "blackout") ? { type: "event", event: hit as CalEvent } : { type: "block", run: [hit as Block] };
+  }
+
+  private lookUp(target: string, date: string | null, at: string | null, now: Date): Found[] {
+    if (!at && /^\s*(?:it|that|this|its? name|the name|that (?:one|block)|this (?:one|block)|the (?:last|same) one)?\s*$/i.test(target)) {
+      const hit = this.justMentioned(now);
+      if (hit && (!date || (hit.type === "event" ? hit.event.start : hit.run[0].start).startsWith(date))) return [hit];
+    }
+    return findOnCalendar(this.state, target, date, at, now);
+  }
+
+  private chatShiftDay(a: Record<string, unknown>, now: Date): Reply {
+    const start = typeof a.start === "string" && a.start ? a.start : null, shift = a.shift_minutes == null ? null : Number(a.shift_minutes);
+    const date = typeof a.date === "string" && a.date ? a.date : fmtDate(now);
+    if (date < fmtDate(now)) return { tone: "warn", text: "That day has passed, so nothing was moved." };
+    if (start && parseLocal(`${date}T${start}`) <= now) return { tone: "warn", text: `${hm12(`${date}T${start}`)} has already passed, so nothing was moved.` };
+    const p = shiftPlan(this.state, date, { start, shift, override: a.override === true }, now);
+    if (p.blocked) return { tone: "warn", text: `Nothing was moved: ${p.blocked} would run past your ${a.override === true ? "day (midnight)" : `sleep time (${hm12(`${date}T${this.state.rules.sleep_cutoff}`)})`}. ${a.override === true ? "Remove something first." : "Say “override” to allow it, or remove something first."}` };
+    if (!p.moves.length) return { tone: "warn", text: `There are no study blocks left on ${dayLabel(date)} to move.` };
+    const changed = p.moves.filter((m) => this.state.blocks.find((b) => b.id === m.id)!.start !== m.start);
+    if (!changed.length) return { tone: "info", text: `${dayLabel(date)} already looks like that.` };
+    const was = new Map(p.moves.map((m) => [m.id, { ...this.state.blocks.find((b) => b.id === m.id)! }]));
+    const stamp = Date.now();
+    const next = p.moves.map((m) => ({ ...was.get(m.id)!, start: m.start, end: m.end, locked: true, updated_at: stamp }));
+    this.store.update((s) => {
+      s.blocks = [...s.blocks.filter((b) => !was.has(b.id)), ...structuredClone(next)];
+      // a later start means free time before it: without this the planner would fill the gap again
+      s.events = s.events.filter((e) => !(e.title === LATE_START && e.start.startsWith(date)));
+      const old = [...was.values()].map((b) => b.start).sort()[0];
+      const open = fmtLocal(studyWindow(s.rules, parseLocal(`${date}T00:00`))[0]), from = open < old ? open : old;
+      if (next[0].start > from && next[0].start > old) s.events.push({ id: uid(), title: LATE_START, kind: "blackout", start: from, end: next[0].start, updated_at: stamp });
+      this.replanInto(s, now);
+    });
+    this.lastTouched = next.map((b) => b.id);
+    const lines = next.slice(0, 6).map((b) => `${b.title} ${hm12(b.start)}–${hm12(b.end)} (was ${hm12(was.get(b.id)!.start)})`);
+    return { tone: "ok", text: `Moved ${dayLabel(date)}, only that day: ${lines.join("; ")}${next.length > 6 ? `; and ${next.length - 6} more` : ""}.` };
+  }
+
+  private chatEditBlock(a: Record<string, unknown>, now: Date): Reply {
+    const st = this.state, str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null), num = (v: unknown) => (v == null ? null : Number(v));
+    const target = String(a.target ?? "");
+    const date = str(a.date), at = str(a.at);
+    const found = this.lookUp(target, date, at, now);
+    const where = `${date ? ` on ${dayLabel(date)}` : ""}${at ? ` at ${hm12(`2026-01-01T${at}`)}` : ""}`;
+    if (!found.length) return { tone: "warn", text: `I couldn't find “${target}”${where} on your calendar, so nothing was changed.` };
+    const hit: Found = found[0];
+    const cur = hit.type === "event" ? hit.event : { start: hit.run[0].start, end: hit.run[hit.run.length - 1].end, study: hit.run.reduce((m, b) => m + minutesOf(b), 0) };
+    const name = hit.type === "event" ? hit.event.title : hit.run[0].title;
+    if (cur.start.slice(0, 10) !== cur.end.slice(0, 10)) return { tone: "warn", text: `${name} lasts more than a day. Edit it from the Week page.` };
+    const edit = { date: str(a.to_date), start: str(a.start), end: str(a.end), minutes: num(a.minutes), addMinutes: num(a.add_minutes), shiftMinutes: num(a.shift_minutes) };
+    const when = applyTimeEdit(cur, edit);
+    if ("error" in when) return { tone: "warn", text: `${when.error} Nothing was changed.` };
+    if (parseLocal(`${when.date}T${when.end}`) <= now) return { tone: "warn", text: "That time has already passed, so nothing was changed." };
+    const title = str(a.title)?.slice(0, 80) ?? null;
+    const goal = str(a.goal) ? st.buckets.find((b) => b.key === resolveBucket(String(a.goal), st.buckets)) : undefined;
+    if (title && isPianoItem({ title })) return { tone: "info", text: "Piano isn't planned here, so nothing was changed." };
+    const ids = new Set(hit.type === "event" ? [hit.event.id] : hit.run.map((b) => b.id));
+    const check = checkRange(st, when.date, when.start, when.end, ids);
+    if (check.error) return { tone: "warn", text: `${check.error} Nothing was changed.` };
+    const span = spanOf(when.date, when.start, when.end), stamp = Date.now();
+    const timed = span.start !== cur.start || span.end !== cur.end;
+    if (!timed && !title && !goal) return { tone: "info", text: `${name} is already like that.` };
+    if (hit.type === "event") {
+      const id = hit.event.id, { date: _d, ...w } = span;
+      this.store.update((s) => { const e = s.events.find((x) => x.id === id); if (e) Object.assign(e, w, title ? { title } : {}, { updated_at: stamp }); this.replanInto(s, now); });
+    } else {
+      // same length: the sitting moves as it is (breaks included); a new length makes it one block
+      const run = hit.run, resized = !!(edit.minutes || edit.addMinutes || edit.end);
+      const shift = parseLocal(span.start).getTime() - parseLocal(cur.start).getTime();
+      const next: Block[] = (resized ? run.slice(0, 1) : run).map((b) => {
+        const t = resized ? span : { start: fmtLocal(new Date(parseLocal(b.start).getTime() + shift)), end: fmtLocal(new Date(parseLocal(b.end).getTime() + shift)), date: span.date };
+        const n: Block = { ...b, ...t, locked: true, updated_at: stamp };
+        if (goal) { delete n.task_id; delete n.habit; Object.assign(n, { kind: "bucket", bucket: goal.key, title: goal.name, load: goal.load }); }
+        if (title) n.title = title;
+        return n;
+      });
+      this.store.update((s) => { s.blocks = [...s.blocks.filter((b) => !ids.has(b.id)), ...structuredClone(next)]; this.replanInto(s, now); });
+    }
+    this.lastTouched = [...ids];
+    const bits = [title ? `renamed to “${title}”` : "", goal ? `now for ${goal.name}` : "",
+      timed ? `now ${dayLabel(when.date)} ${hm12(span.start)}–${hm12(span.end)} (was ${dayLabel(cur.start.slice(0, 10))} ${hm12(cur.start)}–${hm12(cur.end)})` : ""].filter(Boolean);
+    const others = found.length > 1 && !date && !at ? ` That was the next one of ${found.length}; name a day or time for another.` : "";
+    return { tone: "ok", text: `Changed ${name}: ${bits.join(", ")}.${timed ? this.overlapNote(check.overlaps) : ""}${others}` };
   }
 
   async apply(c: ToolCall, original: string, now: Date): Promise<Reply> {
@@ -725,7 +1329,10 @@ export class Engine {
       }
       case "add_event": {
         if (isPianoItem({ title: String(a.title) })) return { tone: "info", text: "Ignored the Piano event as requested; it won't affect your study plan." };
-        const end = a.end ?? fmtLocal(new Date(parseLocal(`${a.date}T${a.start}`).getTime() + 2 * 3600000)).slice(11);
+        let end = a.end ?? fmtLocal(new Date(parseLocal(`${a.date}T${a.start}`).getTime() + 2 * 3600000)).slice(11);
+        // an event that would run past midnight (or has its end before its start) ends at 23:59 that day
+        if (end <= a.start) end = "23:59";
+        const clash = this.overlapNote(checkRange(st, a.date, a.start, end).overlaps);
         const start = parseLocal(`${a.date}T${a.start}`);
         const prepCut = new Date(start.getTime() - st.rules.event_prep_min * 60000);
         const horizon = addDays(startOfDay(start), 2);
@@ -735,12 +1342,16 @@ export class Engine {
           for (const t of s.tasks) {
             if (t.status !== "open" || !t.due_at) continue;
             const due = parseLocal(t.due_at);
-            if (due < horizon && due > now) { t.preclear_by = fmtLocal(prepCut); pre++; }
+            // only work due after the event starts moves to before it (something due earlier
+            // already has an earlier deadline), and an earlier pre-clear time is kept
+            if (due < horizon && due > prepCut && prepCut > now && !(t.preclear_by && t.preclear_by < fmtLocal(prepCut))) {
+              t.preclear_by = fmtLocal(prepCut); pre++;
+            }
           }
           this.replanInto(s, now);
         });
         const risk = this.state.meta.at_risk.length;
-        return { tone: risk ? "warn" : "ok", text: `Added ${a.title} (${a.start}–${end}). ${pre ? `Moved ${pre} assignment${pre > 1 ? "s" : ""} due soon to before it.` : ""}${risk ? ` ${risk} item${risk > 1 ? "s are" : " is"} at risk; check Today.` : ""}`.trim() };
+        return { tone: risk ? "warn" : "ok", text: `Added ${a.title} (${a.start}–${end}).${clash} ${pre ? `Moved ${pre} assignment${pre > 1 ? "s" : ""} due soon to before it.` : ""}${risk ? ` ${risk} item${risk > 1 ? "s are" : " is"} at risk; check Today.` : ""}`.trim() };
       }
       case "preclear_task": {
         const t = findTask(a.task_query);
@@ -760,7 +1371,9 @@ export class Engine {
       case "set_bucket_target": {
         const key = resolveBucket(String(a.bucket), st.buckets) ?? String(a.bucket).toUpperCase();
         if (!st.buckets.some((b) => b.key === key)) return { tone: "warn", text: `There's no goal called ${a.bucket}.` };
-        this.store.update((s) => { s.buckets.find((b) => b.key === key)!.target_hours = Number(a.hours); this.replanInto(s, now); });
+        const hrs = Number(a.hours);
+        if (!Number.isFinite(hrs) || hrs < 0 || hrs > 80) return { tone: "warn", text: `“${a.hours}” isn't a usable number of hours per week, so nothing was changed.` };
+        this.store.update((s) => { s.buckets.find((b) => b.key === key)!.target_hours = hrs; this.replanInto(s, now); });
         return { tone: "ok", text: `${key} is now ${a.hours} h/week.` };
       }
       case "days_off": {
@@ -779,24 +1392,140 @@ export class Engine {
         const fmt = (d: string) => new Date(`${d}T12:00`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
         return { tone: "ok", text: `No school on ${dates.map(fmt).join(", ")}${away ? `, and no study (${title})` : ""}. Your weekly routine is unchanged; the plan was rebuilt.` };
       }
+      case "block_time": {
+        const title = String(a.title).trim().slice(0, 60), start = String(a.start), end = String(a.end);
+        const dates = [...new Set(a.dates as unknown as string[])].filter((d) => d >= fmtDate(now)).sort();
+        if (!dates.length) return { tone: "warn", text: "Those dates have already passed, so nothing was changed." };
+        this.store.update((s) => {
+          for (const d of dates) {
+            const times = { start: `${d}T${start}`, end: `${d}T${end}`, updated_at: Date.now() };
+            const old = s.events.find((e) => !e.deleted_at && e.kind === "blackout" && e.title.toLowerCase() === title.toLowerCase() && e.start.startsWith(d));
+            if (old) Object.assign(old, times); else s.events.push({ id: uid(), title, kind: "blackout", ...times });
+            // pinned blocks that now sit inside protected time are re-planned
+            for (const b of s.blocks) if (b.status === "planned" && b.locked && b.date === d && b.start < times.end && b.end > times.start) b.locked = false;
+          }
+          this.replanInto(s, now);
+        });
+        const when = dates.length === 1 ? dayLabel(dates[0]) : `${dates.length} days (${dayLabel(dates[0])} to ${dayLabel(dates[dates.length - 1])})`;
+        return { tone: "ok", text: `${title} is protected ${hm12(`${dates[0]}T${start}`)}–${hm12(`${dates[0]}T${end}`)} on ${when}. Study is planned around it.` };
+      }
+      case "set_due": {
+        const t = findTask(String(a.task_query));
+        if (!t) return { tone: "warn", text: `I couldn't find an open assignment matching “${a.task_query}”.` };
+        const due = `${a.date}T${typeof a.time === "string" ? a.time : "23:59"}`;
+        this.store.update((s) => {
+          const x = s.tasks.find((y) => y.id === t.id)!;
+          x.due_at = due; x.due_override = due; x.updated_at = Date.now(); delete x.preclear_by;
+          this.replanInto(s, now);
+        });
+        return { tone: "ok", text: `${t.title} is now due ${dayLabel(String(a.date))} at ${hm12(due)}. The plan was rebuilt around it.` };
+      }
+      case "set_workload": {
+        const date = typeof a.date === "string" ? a.date : null;
+        const level = String(a.level ?? "");
+        const usual = st.rules.daily_study_min ?? ADJUST[st.momentum?.mode ?? "steady"].dailyCap ?? 150;
+        const cur = date ? studyCap(st.rules, date, usual) : usual;
+        const asked = Number(a.daily_minutes);
+        const next = level === "normal" && !asked ? null
+          : Math.max(30, Math.min(360, asked || (level === "lighter" ? Math.round((cur * 0.6) / 5) * 5 : cur + 60)));
+        const span = (s: State) => s.blocks.filter((b) => b.status === "planned" && (date ? b.date === date : b.date < fmtDate(addDays(startOfDay(now), 7))))
+          .reduce((sum, b) => sum + (parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000, 0);
+        const beforeMin = span(st);
+        this.store.update((s) => {
+          const caps = Object.fromEntries(Object.entries(s.rules.day_caps ?? {}).filter(([d]) => d >= fmtDate(now)));
+          if (date) { if (next == null) delete caps[date]; else caps[date] = next; }
+          else if (next == null) delete s.rules.daily_study_min; else s.rules.daily_study_min = next;
+          s.rules.day_caps = caps;
+          this.replanInto(s, now);
+        });
+        const after = span(this.state);
+        const dur = (n: number) => (n < 60 ? `${n} min` : `${Math.floor(n / 60)}h${n % 60 ? ` ${n % 60}m` : ""}`);
+        const where = date ? dayLabel(date) : "each day";
+        const head = next == null ? `Back to the usual study budget ${date ? `on ${where}` : "every day"}.` : `Study budget ${date ? `on ${where}` : "per day"} is now ${dur(next)}.`;
+        let note = "";
+        if (next != null && next < cur && after > next) {
+          const stays = [...new Set(this.state.blocks.filter((b) => b.status === "planned" && (date ? b.date === date : false)).map((b) => b.title))].slice(0, 3);
+          note = stays.length ? ` Still on it because it's due soon or pinned: ${stays.join("; ")}. Say “move … to tomorrow” to push one anyway.`
+            : " Homework due soon and pinned blocks can still go over.";
+        }
+        return { tone: "ok", text: `${head} Planned ${date ? "that day" : "next 7 days"}: ${dur(beforeMin)} → ${dur(after)}.${note}` };
+      }
+      case "focus_day": {
+        const key = resolveBucket(String(a.bucket), st.buckets);
+        const bucket = st.buckets.find((b) => b.key === key && b.key !== SCHOOL);
+        if (!bucket) return { tone: "warn", text: `There's no goal called ${a.bucket}.` };
+        const date = String(a.date);
+        if (date < fmtDate(now)) return { tone: "warn", text: "That day has passed, so nothing was changed." };
+        const { block_min: len, break_min: brk, min_block_min: min } = st.rules;
+        const mine = (b: Block) => b.date === date && b.kind === "bucket" && b.bucket === bucket.key && (b.locked || b.status === "done");
+        const have = st.blocks.filter(mine).reduce((s, b) => s + (parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000, 0);
+        let need = Math.max(0, Math.min(3 * len, Math.max(60, studyCap(st.rules, date))) - have);
+        const pad = brk * 60000;
+        const busy = st.blocks.filter((b) => b.date === date && (b.locked || b.status === "done"))
+          .map((b) => [new Date(parseLocal(b.start).getTime() - pad), new Date(parseLocal(b.end).getTime() + pad)] as [Date, Date]);
+        const added: Block[] = [];
+        for (const iv of freeIntervals(st.rules, parseLocal(`${date}T00:00`), st.events, busy, now)) {
+          let from = iv.s.getTime();
+          while (need >= min) {
+            const dur = Math.min(len, need, Math.floor((iv.e.getTime() - from) / 60000));
+            if (dur < min) break;
+            const s0 = new Date(from), e0 = new Date(from + dur * 60000);
+            added.push({ id: uid(), date, start: fmtLocal(s0), end: fmtLocal(e0), kind: "bucket", bucket: bucket.key, title: bucket.name,
+              load: bucket.load, quiet: false, locked: true, status: "planned" });
+            need -= dur; from = e0.getTime() + pad;
+          }
+        }
+        if (!added.length) return have ? { tone: "ok", text: `${dayLabel(date)} already has ${Math.round(have)} min of ${bucket.name} pinned.` }
+          : { tone: "warn", text: `There's no free time left on ${dayLabel(date)} for ${bucket.name}, so nothing was changed.` };
+        this.store.update((s) => { s.blocks.push(...added.map((b) => ({ ...b }))); this.replanInto(s, now); });
+        return { tone: "ok", text: `${dayLabel(date)} is a ${bucket.key} day: ${added.length} pinned block${added.length > 1 ? "s" : ""}, ${hm12(added[0].start)}–${hm12(added[added.length - 1].end)}.` };
+      }
       case "set_goal_days": {
         const key = resolveBucket(String(a.bucket), st.buckets);
         if (!key || key === SCHOOL) return { tone: "warn", text: `There's no goal called ${a.bucket}.` };
-        const days = [...new Set((a.days as unknown as number[]).map(Number))].sort((x, y) => x - y);
+        const hasDays = Array.isArray(c.args.days);
+        const days = hasDays ? [...new Set((c.args.days as number[]).map(Number))].sort((x, y) => x - y) : null;
+        const hasWindows = Array.isArray(c.args.windows);
+        const windows = hasWindows
+          ? [...new Set((c.args.windows as string[]).map((w) => String(w) as "morning" | "afternoon" | "evening"))]
+          : null;
+        const inWin = (start: string, wins: ("morning" | "afternoon" | "evening")[]) => {
+          const h = parseLocal(start).getHours();
+          return wins.some((w) => (w === "morning" ? h < 12 : w === "afternoon" ? h >= 12 && h < 17 : h >= 17));
+        };
         this.store.update((s) => {
-          const g = { ...(s.rules.goal_days ?? {}) };
-          if (days.length && days.length < 7) g[key] = days; else delete g[key];
-          s.rules.goal_days = g;
+          if (days !== null) {
+            const g = { ...(s.rules.goal_days ?? {}) };
+            if (days.length && days.length < 7) g[key] = days; else delete g[key];
+            s.rules.goal_days = g;
+          }
+          if (windows !== null) {
+            const gw = { ...(s.rules.goal_windows ?? {}) };
+            if (windows.length && windows.length < 3) gw[key] = windows; else delete gw[key];
+            s.rules.goal_windows = gw;
+            if (windows.length && windows.length < 3) {
+              for (const b of s.blocks) {
+                if (b.kind === "bucket" && b.bucket === key && b.status === "planned" && parseLocal(b.end) > now && !inWin(b.start, windows)) {
+                  b.locked = false;
+                }
+              }
+            }
+          }
           this.replanInto(s, now);
         });
         const names = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-        return { tone: "ok", text: days.length && days.length < 7
-          ? `${key} now goes only on ${days.map((d) => names[d]).join(", ")}. The week was re-planned.`
-          : `${key} can go on any day again. The week was re-planned.` };
+        const parts: string[] = [];
+        if (days !== null) parts.push(days.length && days.length < 7 ? `days: ${days.map((d) => names[d]).join(", ")}` : "any day");
+        if (windows !== null) parts.push(windows.length && windows.length < 3 ? `windows: ${windows.join(", ")}` : "any time of day");
+        return { tone: "ok", text: `${key} updated (${parts.join("; ")}). The week was re-planned.` };
       }
       case "set_schedule": {
         const patch = validateSchedulePatch(c.args);
         if (!patch) return { tone: "warn", text: "I couldn't apply those routine settings. Check the times, days and limits, then try again." };
+        // naming one weekday changes that day only; an empty object clears the overrides
+        if (patch.school_end_by_day && Object.keys(patch.school_end_by_day).length) {
+          patch.school_end_by_day = { ...st.rules.school_end_by_day, ...patch.school_end_by_day };
+        }
         const next = { ...st.rules, ...patch };
         const schoolEnds = next.school_days.map((day) => next.school_end_by_day?.[String(day)] ?? next.school_end);
         if (schoolEnds.some((end) => end <= next.school_start)) {
@@ -813,20 +1542,29 @@ export class Engine {
           `${key.replace(/_/g, " ")}: ${Array.isArray(value) ? value.join(", ") : JSON.stringify(value)}`).join("; ");
         return { tone: "ok", text: `Updated your routine (${changes}) and rebuilt the study plan around it.` };
       }
+      case "add_block": return this.chatAddBlock(c.args, now);
+      case "edit_block": return this.chatEditBlock(c.args, now);
+      case "shift_day": return this.chatShiftDay(c.args, now);
       case "move_block": {
+        if (typeof a.start === "string" && a.start)
+          return this.chatEditBlock({ target: a.target, date: a.from_date ?? null, to_date: a.to_date, start: a.start }, now);
         const { key, task } = resolveTarget(String(a.target), st.buckets, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
         if (!key && !task) return { tone: "warn", text: `I couldn't match “${a.target}” to a task or weekly goal, so nothing was changed.` };
         const fromDate = typeof a.from_date === "string" ? a.from_date : null;
-        const source = st.blocks
-          .filter((b) => b.status === "planned" && parseLocal(b.start) > now
-            && (fromDate == null || b.date === fromDate)
-            && (key ? b.kind === "bucket" && b.bucket === key : b.task_id === task!.id))
-          .sort((a, b) => a.start.localeCompare(b.start))[0];
+        const matchesBlock = (b: Block) => b.status === "planned"
+          && (fromDate == null || b.date === fromDate)
+          && (key ? b.kind === "bucket" && b.bucket === key : b.task_id === task!.id);
+        const source = (
+          st.blocks.filter((b) => matchesBlock(b) && parseLocal(b.end) > now)
+            .sort((a, b) => a.start.localeCompare(b.start))[0]
+          ?? (fromDate != null ? st.blocks.filter(matchesBlock).sort((a, b) => a.start.localeCompare(b.start))[0] : undefined)
+        );
         if (!source) return { tone: "warn", text: `I couldn't find a planned ${key ?? task!.title} block${fromDate ? ` on ${fromDate}` : ""} in the calendar, so nothing was changed.` };
         const fromDay = source.date;
         const ranges: Record<string, [string, string]> = { morning: ["06:00", "12:00"], afternoon: ["12:00", "18:30"], evening: ["18:30", "23:59"] };
         const [ws, we] = ranges[a.window as string] ?? ranges.afternoon;
         const day = parseLocal(`${a.to_date}T00:00`);
+        if (!(day.getTime() > 0) || String(a.to_date) < fmtDate(now)) return { tone: "warn", text: `${a.to_date} has already passed (or isn't a date), so nothing was moved.` };
         // the whole sitting moves: same subject, back to back (only breaks between) on that day
         const same = (b: Block) => b.status === "planned" && b.date === source.date && (key ? b.kind === "bucket" && b.bucket === key : b.task_id === task!.id);
         const run: Block[] = [source];
@@ -840,13 +1578,12 @@ export class Engine {
         const busy = st.blocks.filter((b) => !ids.has(b.id) && b.date === a.to_date && (b.locked || b.status === "done"))
           .map((b) => [parseLocal(b.start), parseLocal(b.end)] as [Date, Date]);
         const len = Math.round((parseLocal(run[run.length - 1].end).getTime() - t0) / 60000);
-        const slot = freeIntervals(st.rules, day, st.events, busy, now).find((iv) => {
-          const s = Math.max(iv.s.getHours() * 60 + iv.s.getMinutes(), hm(ws));
-          const e = Math.min(iv.e.getHours() * 60 + iv.e.getMinutes(), hm(we));
-          return e - s >= len;
-        });
+        // minutes from that day's midnight (a free stretch can end at 24:00, which getHours() reads as 0)
+        const ofDay = (d: Date) => Math.round((d.getTime() - day.getTime()) / 60000);
+        const slot = freeIntervals(st.rules, day, st.events, busy, now).find((iv) =>
+          Math.min(ofDay(iv.e), hm(we)) - Math.max(ofDay(iv.s), hm(ws)) >= len);
         if (!slot) return { tone: "warn", text: `No free ${len}-minute slot that ${a.window ?? "afternoon"} on ${a.to_date}.` };
-        const sMin = Math.max(slot.s.getHours() * 60 + slot.s.getMinutes(), hm(ws));
+        const sMin = Math.max(ofDay(slot.s), hm(ws));
         const s0 = new Date(day.getTime() + sMin * 60000), e0 = new Date(s0.getTime() + len * 60000);
         let moved = false;
         void e0;
@@ -864,6 +1601,91 @@ export class Engine {
         if (!moved) return { tone: "warn", text: `That calendar block changed before I could move it; nothing was changed.` };
         const what = run.length > 1 ? `${source.title} (${run.length} blocks, ${hm12(fmtLocal(s0))}–${hm12(fmtLocal(new Date(s0.getTime() + len * 60000)))})` : source.title;
         return { tone: "ok", text: `Moved ${what} from ${fromDay} to ${a.to_date} at ${hm12(fmtLocal(s0))}.` };
+      }
+      case "set_habit": {
+        const title = String(a.title).trim();
+        const habits = st.rules.habits ?? [];
+        const low = title.toLowerCase();
+        const fuzzy = habits.filter((x) => x.title.toLowerCase().includes(low) || low.includes(x.title.toLowerCase()));
+        const old = habits.find((x) => x.title.toLowerCase() === low) ?? (fuzzy.length === 1 && c.args.remove === true ? fuzzy[0] : undefined)
+          ?? (fuzzy.length === 1 && fuzzy[0].title.toLowerCase().startsWith(low) && low.length >= fuzzy[0].title.length * 0.6 ? fuzzy[0] : undefined);
+        if (c.args.remove === true) {
+          if (!old) return { tone: "warn", text: `There's no routine called “${title}”, so nothing changed.` };
+          this.store.update((s) => {
+            s.rules.habits = (s.rules.habits ?? []).filter((x) => x.id !== old.id);
+            s.blocks = s.blocks.filter((b) => !(b.habit === old.id && b.status === "planned"));
+            this.replanInto(s, now);
+          });
+          return { tone: "ok", text: `Stopped ${old.title}.` };
+        }
+        const minutes = Math.round(Number(c.args.minutes));
+        const days = (c.args.days as number[] | null) ?? [];
+        const bucket = typeof a.bucket === "string" && a.bucket.trim() ? a.bucket.trim().toUpperCase()
+          : /\b(act|vocab|sat)\b/i.test(title) ? "ACT" : /\baime|amc\b/i.test(title) ? "AIME" : undefined;
+        const start = typeof a.start === "string" && /^\d{2}:\d{2}$/.test(a.start) ? a.start : undefined;
+        const habit = { id: old?.id ?? `habit-${uid()}`, title: old && title.length < old.title.length ? old.title : title, minutes, ...(days.length ? { days } : {}), ...(bucket ? { bucket } : {}), ...(start ? { start } : {}) };
+        // a one-off task for the same routine (made before routines existed) would double it up
+        const words = (habit.title.toLowerCase().match(/[a-z]{4,}/g) ?? []).filter((w) => !["session", "daily", "every", "minutes", "practice"].includes(w));
+        const generic = new Set(["session", "daily", "every", "minutes", "practice", "routine", "habit", "study", "block", "with", "day", "min", "mins"]);
+        const dupes = words.length ? st.tasks.filter((t) => {
+          if (t.status !== "open" || t.source === "canvas") return false;
+          const tw: string[] = t.title.toLowerCase().match(/[a-z]+/g) ?? [];
+          return words.every((w) => tw.includes(w)) && tw.every((w) => words.includes(w) || generic.has(w) || w.length <= 3);
+        }) : [];
+        this.store.update((s) => {
+          s.rules.habits = [...(s.rules.habits ?? []).filter((x) => x.id !== habit.id), habit];
+          const gone = new Set(dupes.map((t) => t.id));
+          s.tasks = s.tasks.filter((t) => !gone.has(t.id));
+          s.blocks = s.blocks.filter((b) => !(b.status === "planned" && ((b.task_id && gone.has(b.task_id)) || b.habit === habit.id)));
+          this.replanInto(s, now);
+        });
+        const names = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+        const when = days.length ? days.map((d) => names[d]).join(", ") : "every day";
+        const placed = start ? this.state.blocks.filter((b) => b.habit === habit.id && b.status === "planned") : [];
+        const atTime = start ? placed.filter((b) => b.start.slice(11, 16) === start).length : 0;
+        const timeNote = start ? ` at ${hm12(`2000-01-01T${start}`)}${atTime < placed.length ? ` (${placed.length - atTime} day${placed.length - atTime > 1 ? "s" : ""} had no room then, so it went to the nearest free time)` : ""}` : "";
+        return { tone: "ok", text: `${habit.title}: ${minutes} min ${when}${timeNote}, one block each day.${dupes.length ? ` Replaced the one-off task “${dupes[0].title}”${dupes.length > 1 ? ` and ${dupes.length - 1} more` : ""}.` : ""}` };
+      }
+      case "ask_user":
+        return { tone: "info", text: String(a.question) };
+      case "prioritize": {
+        const ranked = rankTasks(st, now, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
+        if (!ranked.length) return { tone: "info", text: "You have no open tasks, so there's nothing to rank." };
+        const n = Number(c.args.limit) || 5;
+        this.lastMatrix = { kind: "tasks", ranked: ranked.slice(0, 12) };
+        const lines = ranked.slice(0, n).map((r, i) => `${i + 1}. ${r.task.course ? `${r.task.course}: ` : ""}${r.task.title} — ${QUADRANT[r.quadrant].label}, ${EFFORT_IMPACT[r.kind].toLowerCase()} (${shortDueText(r.task.due_at, now)}, ${Math.max(0, (r.task.human_minutes ?? r.task.estimated_minutes) - r.task.logged_minutes)}m)`);
+        return { tone: "info", text: `By the priority matrix (urgent × important, then effort × impact):\n${lines.join("\n")}` };
+      }
+      case "decision_matrix": {
+        const crit = Array.isArray(c.args.criteria) ? (c.args.criteria as DecisionCriterion[]).filter((x) => x && typeof x.name === "string") : [];
+        const opts = Array.isArray(c.args.options) ? (c.args.options as unknown[]).map(String) : [];
+        const scores = Array.isArray(c.args.scores) ? (c.args.scores as unknown[]).map((r) => (Array.isArray(r) ? r.map(Number) : [])) : [];
+        const res = decide(opts, crit, scores);
+        if (!res) return { tone: "warn", text: "I couldn't build that decision matrix (I need at least 2 options and 1 criterion)." };
+        this.lastMatrix = { kind: "decision", question: String(c.args.question ?? ""), criteria: crit, result: res };
+        return { tone: "info", text: `${a.question ? `${a.question}\n` : ""}${decisionText(res)}` };
+      }
+      case "remember": {
+        const kind = a.kind as "profile" | "lesson" | "slang";
+        if (c.args.forget === true) {
+          const r = removeNote(st.ai_notes, String(a.term || a.text));
+          if (!r.removed.length) return { tone: "info", text: `I had nothing saved about “${a.term || a.text}”.` };
+          this.store.update((s) => { s.ai_notes = r.notes; });
+          return { tone: "ok", text: `Forgot: ${r.removed.map((n) => n.text).join("; ")}.` };
+        }
+        if (!addNote([], { kind, text: String(a.text), term: String(a.term ?? "x"), source: "model" }).length)
+          return { tone: "info", text: "That's only about a particular day, so I used it now and didn't save it as a lasting note." };
+        this.store.update((s) => {
+          s.ai_notes = addNote(s.ai_notes, { kind, text: String(a.text), term: kind === "slang" ? String(a.term).trim() : undefined,
+            meaning: kind === "slang" ? String(a.meaning).trim() : undefined, source: "model", date: fmtDate(now) });
+        });
+        return { tone: "ok", text: kind === "slang" ? `Got it: “${a.term}” means ${a.meaning}.` : kind === "lesson" ? `Lesson saved: ${a.text}` : `Remembered: ${a.text}` };
+      }
+      case "plan_work": {
+        const items = (c.args.items as { what: string; minutes?: unknown }[]).map((x) => ({ what: x.what, minutes: x.minutes == null ? null : Number(x.minutes) }));
+        const r = await this.planWork(items, (a.date as string) ?? null, (a.window as string) ?? null, now);
+        if (!r.lines.length) return { tone: "warn", text: `I couldn't find free time for that in the next 7 days.${r.notes.length ? ` ${r.notes.join(". ")}.` : ""}` };
+        return { tone: r.notes.length ? "warn" : "ok", text: `On your calendar:\n${r.lines.join("\n")}${r.notes.length ? `\n${r.notes.join(". ")}.` : ""}` };
       }
       case "schedule_task": {
         const t = findTask(String(a.task_query));
@@ -902,21 +1724,43 @@ export class Engine {
       }
       case "remove_block": {
         const { key, task } = resolveTarget(String(a.target), st.buckets, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
-        if (!key && !task) return { tone: "warn", text: `I couldn't match “${a.target}” to a task or weekly goal, so nothing was removed.` };
         const date = typeof a.date === "string" ? a.date : null;
+        // a clock time, or a name of the student's own, picks out one exact block (or event)
+        const pronoun = /^\s*(it|that|this)\s*$/i.test(String(a.target));
+        const exact = this.lookUp(String(a.target), date, typeof a.at === "string" ? a.at : null, now)[0];
+        if (exact && (pronoun || typeof a.at === "string" || exact.type === "event" || customTitle(exact.run[0], st.buckets) !== null || (!key && !task))) {
+          const gone = exact.type === "event" ? [exact.event] : exact.run;
+          const ids = new Set(gone.map((x) => x.id));
+          this.store.update((s) => {
+            if (exact.type === "event") s.events = s.events.filter((e) => !ids.has(e.id));
+            else {
+              s.blocks = s.blocks.filter((b) => !ids.has(b.id));
+              for (const b of exact.run) s.events.push({ id: uid(), title: "Removed block", kind: "blackout", start: b.start, end: b.end });
+              keepOff(s, exact.run, fmtDate(now));
+            }
+            this.replanInto(s, now);
+          });
+          return { tone: "ok", text: `Removed ${gone[0].title} at ${hm12(gone[0].start)} on ${dayLabel(gone[0].start.slice(0, 10))}. The rest re-planned around it.` };
+        }
+        if (!key && !task) return { tone: "warn", text: `I couldn't match “${a.target}” to anything on your calendar, so nothing was removed.` };
         const hit = (b: Block) => b.status === "planned" && parseLocal(b.end) > now
           && (date == null || b.date === date)
           && (key ? b.kind === "bucket" && b.bucket === key : b.task_id === task!.id);
         const doomed = st.blocks.filter(hit).sort((x, y) => x.start.localeCompare(y.start));
         if (!doomed.length) return { tone: "warn", text: `There's no upcoming ${key ?? task!.title} block${date ? ` on ${date}` : ""} to remove.` };
         const target = doomed[0];
+        // "remove my AIME on Tuesday" means that day's AIME, not just its first block
+        const gone = date ? doomed : [target];
+        const ids = new Set(gone.map((b) => b.id));
         this.store.update((s) => {
-          s.blocks = s.blocks.filter((b) => b.id !== target.id);
-          // blackout the freed slot so the planner doesn't immediately put the same work back there
-          s.events.push({ id: uid(), title: "Removed block", kind: "blackout", start: target.start, end: target.end });
+          s.blocks = s.blocks.filter((b) => !ids.has(b.id));
+          // blackout the freed slots so the planner doesn't immediately put the same work back there
+          for (const b of gone) s.events.push({ id: uid(), title: "Removed block", kind: "blackout", start: b.start, end: b.end });
+          keepOff(s, gone, fmtDate(now), date && key ? key : null);
           this.replanInto(s, now);
         });
-        return { tone: "ok", text: `Removed the ${key ?? task!.title} block at ${hm12(target.start)} on ${target.date}. The rest re-planned around it.` };
+        const what = gone.length > 1 ? `${gone.length} ${key ?? task!.title} blocks` : `the ${key ?? task!.title} block at ${hm12(target.start)}`;
+        return { tone: "ok", text: `Removed ${what} on ${dayLabel(target.date)}. The rest re-planned around it.` };
       }
       case "add_exam": {
         const course = String(a.course).trim();
@@ -938,6 +1782,22 @@ export class Engine {
         const detail = [weight != null ? `${weight}% of your grade` : null, units.length ? units.join(", ") : null]
           .filter(Boolean).join(" · ");
         return { tone: "ok", text: `Added ${course} exam on ${date} at ${hm12(`${date}T${start}`)}${detail ? ` (${detail})` : ""}. Work in that course now lands before it.` };
+      }
+      case "save_goal": {
+        const text = String(a.text).trim();
+        const kind = a.kind === "note" ? "note" as const : "goal" as const;
+        const by = typeof a.by === "string" ? a.by : undefined;
+        if ((st.goals ?? []).some((g) => g.text.toLowerCase() === text.toLowerCase())) return { tone: "info", text: `Already saved: “${text}”.` };
+        this.store.update((s) => { s.goals = [...(s.goals ?? []), { id: uid(), text, kind, ...(by ? { by } : {}), added: fmtDate(now) }].slice(-40); });
+        return { tone: "ok", text: `Saved ${kind === "note" ? "that preference" : "your goal"}: “${text}”${by ? ` (by ${by})` : ""}. Planning answers will work toward it.` };
+      }
+      case "remove_goal": {
+        const words = String(a.text).toLowerCase().match(/[a-z0-9]+/g) ?? [];
+        const score = (t: string) => words.filter((w) => w.length > 2 && t.toLowerCase().includes(w)).length;
+        const best = [...(st.goals ?? [])].sort((x, y) => score(y.text) - score(x.text))[0];
+        if (!best || !score(best.text)) return { tone: "warn", text: `I couldn't find a saved goal matching “${a.text}”, so nothing was removed.` };
+        this.store.update((s) => { s.goals = (s.goals ?? []).filter((g) => g.id !== best.id); });
+        return { tone: "ok", text: `Removed the saved goal “${best.text}”.` };
       }
       case "set_weekly_focus": {
         const focus = String(a.focus).trim();
@@ -971,7 +1831,7 @@ export class Engine {
       }
       case "explain_plan": {
         const date = typeof a.date === "string" ? a.date : fmtDate(now);
-        const dayBlocks = st.blocks.filter((b) => b.date === date && b.status !== "done").slice(0, 6);
+        const dayBlocks = st.blocks.filter((b) => b.date === date && b.status !== "done").sort((x, y) => x.start.localeCompare(y.start)).slice(0, 6);
         const risk = st.meta.at_risk.length;
         const focus = st.rules.weekly_focus;
         const parts: string[] = [];
@@ -1035,6 +1895,163 @@ export class Engine {
         const m = Number(a.mood);
         return { tone: "info", text: m <= 2 ? "Thanks for telling me. I lightened today: shorter blocks, more breaks. Deadlines are still covered."
           : m >= 4 ? "Love that. I'll keep the plan moving." : "Got it, keeping things steady." };
+      }
+      case "delete_task": {
+        const task = findTask(String(a.task_query));
+        if (!task) return { tone: "warn", text: `I couldn't find a task matching “${a.task_query}”.` };
+        this.store.update((s) => {
+          s.tasks = s.tasks.filter((t) => t.id !== task.id);
+          s.blocks = s.blocks.filter((b) => b.task_id !== task.id);
+          this.replanInto(s, now);
+        });
+        return { tone: "ok", text: `Deleted “${task.title}” and updated your schedule.` };
+      }
+      case "delete_event": {
+        const q = String(a.title).toLowerCase().trim();
+        const dateFilter = typeof a.date === "string" ? a.date : null;
+        const matches = st.events.filter((e) =>
+          e.title.toLowerCase().includes(q) && (!dateFilter || e.start.startsWith(dateFilter)));
+        if (!matches.length) return { tone: "warn", text: `No event matching “${a.title}” found.` };
+        const ids = new Set(matches.map((e) => e.id));
+        this.store.update((s) => {
+          s.events = s.events.filter((e) => !ids.has(e.id));
+          this.replanInto(s, now);
+        });
+        return { tone: "ok", text: `Removed ${matches.length} event${matches.length > 1 ? "s" : ""} (“${matches[0].title}”) and replanned.` };
+      }
+      case "edit_task": {
+        const said = String(a.task_query), pronoun = /^\s*(it|that|this|the (?:name|block|one))\s*$/i.test(said);
+        const task = pronoun ? undefined : findTask(said);
+        if (!task) {
+          // "change the name" often means the block on the calendar, not an assignment
+          if (typeof a.title === "string" && a.title.trim() && this.lookUp(said, null, null, now).length) return this.chatEditBlock({ target: said, title: a.title }, now);
+          return { tone: "warn", text: `I couldn't find “${a.task_query}” in your tasks or on your calendar.` };
+        }
+        this.store.update((s) => {
+          const t = s.tasks.find((x) => x.id === task.id);
+          if (!t) return;
+          if (typeof a.title === "string" && a.title.trim()) t.title = a.title.trim();
+          if (typeof a.course === "string" && a.course.trim()) t.course = a.course.trim();
+          if (typeof a.category === "string") {
+            t.category = a.category as Task["category"];
+            t.task_type = ({ homework: "HW", quiz: "Quiz", test: "Exam", lab: "Lab", project: "Project" } as const)[t.category];
+          }
+          if (typeof a.first_step === "string") t.first_step = a.first_step.trim();
+          this.replanInto(s, now);
+        });
+        return { tone: "ok", text: `Updated “${a.title ? String(a.title).trim() : task.title}”.` };
+      }
+      case "triage_inbox": {
+        const act = String(a.action);
+        if (act === "approve_all") {
+          // accepts only: email goes out from the Inbox page's own buttons, never from chat
+          const n = st.inbox.filter((i) => i.status === "new").length;
+          const waiting = st.drafts.filter((d) => d.status === "draft" || d.status === "failed").length;
+          this.store.update((s) => { for (const i of s.inbox) if (i.status === "new") i.status = "accepted"; });
+          return { tone: n ? "ok" : "info", text: `Accepted ${n} inbox item${n === 1 ? "" : "s"}.${waiting ? ` ${waiting} draft${waiting === 1 ? " is" : "s are"} still waiting; press Send in the Inbox to send.` : ""}` };
+        }
+        const q = typeof a.query === "string" ? a.query.toLowerCase().trim() : "";
+        const targets = st.inbox.filter((i) => i.status === "new" && (!q || `${i.subject} ${i.from} ${i.text}`.toLowerCase().includes(q)));
+        if (!targets.length) return { tone: "info", text: "No matching new inbox items." };
+        this.store.update((s) => {
+          for (const item of targets) {
+            const it = s.inbox.find((x) => x.id === item.id);
+            if (!it) continue;
+            it.status = act === "dismiss" ? "dismissed" : "accepted";
+            if (act === "to_task") {
+              s.tasks.push({
+                id: `inbox-${uid()}`,
+                source: "manual",
+                course: it.source === "discord" ? "Club" : "Inbox",
+                title: it.subject || it.text.slice(0, 60),
+                category: "homework",
+                task_type: "HW",
+                cognitive_load: 3,
+                llm_minutes: 30,
+                estimated_minutes: 30,
+                confidence: 0.7,
+                recommended_45m_blocks: [30],
+                est_source: "heuristic",
+                logged_minutes: 0,
+                status: "open",
+              });
+            }
+          }
+          if (act === "to_task") this.replanInto(s, now);
+        });
+        return { tone: "ok", text: `Updated ${targets.length} inbox item${targets.length > 1 ? "s" : ""} (${act}).` };
+      }
+      case "break_down_goal": {
+        const goalText = String(a.goal).trim();
+        const course = typeof a.course === "string" && a.course.trim() ? a.course.trim() : "Long-Term Goal";
+        const steps = (c.args.steps as Array<{ title: string; due_date: string; minutes?: number; description?: string }>) ?? [];
+        const created: Task[] = [];
+        this.store.update((s) => {
+          const goals = s.goals ?? [];
+          if (!goals.some((g) => g.text.toLowerCase() === goalText.toLowerCase())) {
+            goals.push({ id: `goal-${uid()}`, text: goalText, kind: "goal", added: fmtDate(now) });
+            s.goals = goals;
+          }
+          for (const step of steps) {
+            const mins = Math.max(15, Math.min(240, Math.round((Number(step.minutes) || 45) / 5) * 5));
+            const t: Task = {
+              id: `milestone-${uid()}`,
+              source: "manual",
+              course,
+              title: step.title.trim(),
+              description: step.description?.trim() || `Milestone for: ${goalText}`,
+              category: "project",
+              task_type: "Project",
+              due_at: `${step.due_date}T23:59`,
+              cognitive_load: 3,
+              llm_minutes: mins,
+              estimated_minutes: mins,
+              confidence: 0.85,
+              recommended_45m_blocks: [mins],
+              est_source: "llm",
+              logged_minutes: 0,
+              status: "open",
+            };
+            s.tasks.push(t);
+            created.push(t);
+          }
+          this.replanInto(s, now);
+        });
+        return { tone: "ok", text: `Saved goal “${goalText}” and broke it into ${created.length} scheduled milestone${created.length === 1 ? "" : "s"}.` };
+      }
+      case "configure_ai": {
+        if (c.args.clear_memory) await this.clearChatMemory();
+        const cfgPayload: Record<string, unknown> = {};
+        const needsExisting = typeof a.add_fallback === "string" || typeof a.remove_fallback === "string";
+        let currentFallbacks: string[] = [];
+        if (needsExisting) {
+          try {
+            const cur = await api<{ local_llm_fallbacks?: string }>(" /api/integrations/config".trim());
+            currentFallbacks = String(cur.local_llm_fallbacks ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+          } catch { /* ignore if offline */ }
+        }
+        if (typeof a.model === "string" && a.model.trim()) cfgPayload.local_llm_model = a.model.trim();
+        if (Array.isArray(c.args.fallbacks)) {
+          cfgPayload.local_llm_fallbacks = (c.args.fallbacks as string[]).map((x) => String(x).trim()).filter(Boolean).join(", ");
+        } else if (needsExisting) {
+          if (typeof a.add_fallback === "string" && a.add_fallback.trim()) {
+            const m = a.add_fallback.trim();
+            if (!currentFallbacks.includes(m)) currentFallbacks.push(m);
+          }
+          if (typeof a.remove_fallback === "string" && a.remove_fallback.trim()) {
+            const q = a.remove_fallback.trim().toLowerCase();
+            currentFallbacks = currentFallbacks.filter((m) => !m.toLowerCase().includes(q));
+          }
+          cfgPayload.local_llm_fallbacks = currentFallbacks.join(", ");
+        }
+        if (typeof a.auto_route === "string") cfgPayload.local_llm_auto_route = a.auto_route;
+        if (c.args.context_length != null) cfgPayload.local_llm_ctx = Number(c.args.context_length);
+
+        if (Object.keys(cfgPayload).length > 0) {
+          await api("/api/integrations/config", cfgPayload);
+          await (this.llm as unknown as { refreshNative?: () => Promise<void> }).refreshNative?.();
+        }
+        return { tone: "ok", text: "Updated Relay AI configuration." };
       }
     }
     return { tone: "warn", text: "Unknown command." };

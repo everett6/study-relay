@@ -116,7 +116,7 @@ it("an echoed request from a weak model is reported, not shown as the answer", a
   const out = await engine.run("no school this week");
   expect(out).toHaveLength(1);
   expect(out[0].tone).toBe("warn");
-  expect(out[0].text).toMatch(/unusable answer/);
+  expect(out[0].text).toMatch(/couldn't read the AI's answer/);
 });
 
 it("never plans new work on top of a block that is under way", () => {
@@ -146,8 +146,8 @@ describe("which block a target means", () => {
     expect(resolveTarget("english teacher email", buckets, tasks).key).toBeNull();
   });
   it("a short goal name means the goal", () => {
-    expect(resolveTarget("SELF", buckets, tasks).key).toBe("SELF");
-    expect(resolveTarget("self-improvement block", buckets, tasks).key).toBe("SELF");
+    expect(resolveTarget("PHYSICS", buckets, tasks).key).toBe("PHYSICS");
+    expect(resolveTarget("physics block", buckets, tasks).key).toBe("PHYSICS");
     expect(resolveTarget("AIME", buckets, tasks).key).toBe("AIME");
   });
 });

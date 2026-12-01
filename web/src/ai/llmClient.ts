@@ -3,12 +3,18 @@
 // transformers.js (onnxruntime-web); the MLC builds run through WebLLM. Every call has a
 // deterministic fallback, so the app works the same without WebGPU.
 
+import { TRACKS, trackLine } from "../core/tracks";
+import { matrixLine, rankTasks } from "../core/matrix";
 import type { AIMemoryMessage, Task, State } from "../core/types";
+import { expandSlang, memoryText, repairCalls, ungroundedClaims } from "./memory";
 import { SCHOOL } from "../core/types";
 import { addDays, fmtDate, fmtLocal, parseLocal, startOfDay } from "../core/time";
-import { fixedSpans, isPianoItem } from "../core/schedule";
+import { customTitle, fixedSpans, freeIntervals, isPianoItem } from "../core/schedule";
 import { subjectFocus, type Focus } from "../core/grades";
-import { heuristicEstimate, workSignals, matchTasks, ruleParse, TOOL_SPECS, validateCalls, type Estimate, type ToolCall, type ToolName } from "./heuristics";
+import { isQuestion, isSmallModel, shapeHint, smallPlan } from "./smallModel";
+import { aheadLines, BUDGETS, decisionLines, estimateTokens, patternLines, fitContext, fitHistory, goalLines, isPlanningRequest, progressDigest, trendLines, vectorScore, type Depth, type Fitted, type Section } from "./context";
+import { BREAKDOWN_SCHEMA, checkSteps, templateSteps, type WorkStep } from "./breakdown";
+import { heuristicEstimate, intendedTools, workSignals, matchTasks, ruleParse, TOOL_SPECS, validateCalls, splitClauses, type Estimate, type ToolCall, type ToolName } from "./heuristics";
 
 export type Backend = "native" | "transformers" | "webllm";
 export interface ModelInfo {
@@ -19,6 +25,17 @@ export interface ModelInfo {
   /** has a reasoning ("thinking") mode that can be switched on */
   thinks?: boolean;
   note?: string;
+  /** relay choices: the OpenRouter model asked for, and a different one for planning questions */
+  relayModel?: string;
+  planModel?: string;
+  /** a browser model that takes simple changes on this device before the relay is asked */
+  deviceModel?: string;
+}
+
+/** What the last relay request used, as reported by the model provider. */
+export interface Usage {
+  model: string; prompt_tokens: number; completion_tokens: number; reasoning_tokens: number; cached_tokens: number;
+  cost: number; context_window: number;
 }
 
 // Benchmarked models first (see study-relay/bench). The rest are WebLLM prebuilt builds.
@@ -36,8 +53,27 @@ export const MODELS: ModelInfo[] = [
   { id: "Hermes-3-Llama-3.2-3B-q4f16_1-MLC", label: "Hermes 3 3B (tool use)", size: "≈2.3 GB", backend: "webllm", vram: 2260, group: "Bigger & smarter" },
   { id: "Phi-3.5-mini-instruct-q4f16_1-MLC", label: "Phi-3.5 mini 3.8B", size: "≈2.4 GB", backend: "webllm", vram: 3670, group: "Bigger & smarter" },
   { id: "Qwen2.5-7B-Instruct-q4f16_1-MLC", label: "Qwen2.5 7B", size: "≈4.7 GB", backend: "webllm", vram: 5110, group: "Bigger & smarter", note: "needs a 6 GB+ GPU" },
-  { id: "native", label: "Relay AI (gpt-6-luna or local LFM)", size: "no download", backend: "native", vram: 0, group: "Through your relay", note: "set it up in Settings → Connections" },
+  { id: "native", label: "Relay AI (your relay's default)", size: "no download", backend: "native", vram: 0, group: "Through your relay", note: "set it up in Settings → Connections" },
+  { id: "relay:auto", label: "Auto (Luna, Haiku, device fallback)", size: "paid", backend: "native", vram: 0, group: "Through your relay",
+    note: "Every chat goes to OpenRouter first: GPT-6 Luna for quick requests, Claude Haiku 5.5 for planning. Local rules/LFM3 are used only if the relay request fails.",
+    relayModel: "openai/gpt-6-luna", planModel: "anthropic/claude-haiku-5.5", deviceModel: "onnx-community/LFM3-1.7B-ONNX" },
+  { id: "relay:haiku", label: "Claude Haiku 5.5", size: "paid", backend: "native", vram: 0, group: "Through your relay", note: "needs OpenRouter credit", relayModel: "anthropic/claude-haiku-5.5" },
+  { id: "relay:luna", label: "GPT-6 Luna", size: "paid", backend: "native", vram: 0, group: "Through your relay", note: "needs OpenRouter credit", relayModel: "openai/gpt-6-luna" },
 ];
+
+/** Set once the student has picked a mode that downloads an on-device model. */
+export const DEVICE_OK = "llm_device_ok";
+/** Until when (ms) Auto skips paid models because OpenRouter refused payment. */
+export const PAID_OFF = "llm_paid_off";
+/** Change types whose on-device answers the student undid; the relay takes those from then on. */
+export const DEVICE_DISTRUST = "llm_device_distrust";
+const PAID_PAUSE_MS = 30 * 60_000;
+const readStore = (key: string): string | null => { try { return localStorage.getItem(key); } catch { return null; } };
+const writeStore = (key: string, value: string | null): void => {
+  try { if (value == null) localStorage.removeItem(key); else localStorage.setItem(key, value); } catch { /* ignore */ }
+};
+const clockTime = (ms: number): string => new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+export interface DeviceStatus { state: "off" | "loading" | "ready" | "unavailable"; text: string }
 
 /** Token budget for prompts; also sizes the WebLLM KV cache. */
 export const CONTEXT_TOKENS = 2048;
@@ -156,7 +192,7 @@ export function parseJSONReply(txt: string): unknown {
   return null;
 }
 
-const shortDue = (iso: string | undefined, now: Date): string => {
+export const shortDue = (iso: string | undefined, now: Date): string => {
   if (!iso) return "no due date";
   const d = parseLocal(iso);
   const days = Math.round((startOfDay(d).getTime() - startOfDay(now).getTime()) / 86400000);
@@ -166,40 +202,111 @@ const shortDue = (iso: string | undefined, now: Date): string => {
 
 /** Today's and tomorrow's plan, each item tagged so the model knows what it may move:
  *  FIXED (school, meals, sleep, events), KEPT (pinned by the student), movable (placed by the planner). */
-export function planLines(state: State, now: Date, days = 7): string {
+/** The plan, day by day. With `full`, only those days list every item; the rest are one short line. */
+export function planLines(state: State, now: Date, days = 7, full?: Set<string>): string {
   const out: string[] = [];
   const pianoTaskIds = new Set(state.tasks.filter(isPianoItem).map((t) => t.id));
   for (let i = 0; i < days; i++) {
     const day = addDays(startOfDay(now), i);
     const date = fmtDate(day);
     const items: [string, string][] = [];
-    for (const f of fixedSpans(state.rules, day, state.events)) {
-      if (f.e <= now || f.kind === "buffer") continue;
+    const fixed = dedupeFixed(fixedSpans(state.rules, day, state.events).filter((f) => f.e > now && f.kind !== "buffer")
+      .map((f) => ({ s: f.s, e: f.e, title: f.title.replace(/ \(hard cutoff\)/, "") })));
+    for (const f of fixed) {
       const a = fmtLocal(f.s).slice(11), z = fmtLocal(f.e).slice(11);
-      items.push([a, `${a}-${z} ${f.title.replace(/ \(hard cutoff\)/, "")} FIXED`]);
+      items.push([a, `${a}-${z} ${f.title} FIXED`]);
     }
+    let studyMin = 0;
+    const busy: [Date, Date][] = [];
     for (const b of state.blocks) {
       if (b.date !== date || parseLocal(b.end) <= now || isPianoItem(b) || (b.task_id && pianoTaskIds.has(b.task_id))) continue;
-      const name = b.kind === "bucket" ? `${b.bucket} goal` : (b.title.split(": ").slice(1).join(": ") || b.title).slice(0, 44);
+      const own = customTitle(b, state.buckets);
+      const name = own ? `"${own.slice(0, 40)}"${b.bucket === SCHOOL ? "" : ` (${b.bucket})`}` : b.kind === "bucket" ? `${b.bucket} goal` : (b.title.split(": ").slice(1).join(": ") || b.title).slice(0, 44);
       const tag = b.status === "done" ? "done" : b.locked ? "KEPT" : "movable";
       items.push([b.start.slice(11), `${b.start.slice(11)}-${b.end.slice(11)} ${name} ${tag}`]);
+      const s = parseLocal(b.start), e = parseLocal(b.end);
+      busy.push([s, e]);
+      if (b.status !== "done") studyMin += Math.max(0, (e.getTime() - Math.max(s.getTime(), now.getTime())) / 60000);
     }
     items.sort((a, b) => a[0].localeCompare(b[0]));
-    out.push(`${i === 0 ? "Today" : i === 1 ? "Tomorrow" : date}: ${items.map((x) => x[1]).join(" | ") || "(free)"}`);
+    const gaps = freeIntervals(state.rules, day, state.events, busy, now);
+    const freeMin = gaps.reduce((n, iv) => n + (iv.e.getTime() - iv.s.getTime()) / 60000, 0);
+    const named = gaps.filter((iv) => iv.e.getTime() - iv.s.getTime() >= 20 * 60000);
+    const free = named.length ? `: ${named.slice(0, 5).map((iv) => `${fmtLocal(iv.s).slice(11)}-${fmtLocal(iv.e).slice(11)}`).join(", ")}` : "";
+    const label = i === 0 ? "Today" : i === 1 ? "Tomorrow" : date;
+    const sum = `[${hm(studyMin)} study left, ~${hm(freeMin)} open${free}]`;
+    if (full && !full.has(date)) {
+      const goals = new Map<string, number>();
+      for (const b of state.blocks) if (b.date === date && b.status === "planned" && !b.deleted_at && !isPianoItem(b)) {
+        const k = b.bucket === SCHOOL ? "homework" : b.bucket;
+        goals.set(k, (goals.get(k) ?? 0) + (parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000);
+      }
+      out.push(`${label} ${dayName(day)} ${sum}: ${[...goals].map(([k, m]) => `${k} ${hm(m)}`).join(", ") || "(no study)"}`);
+      continue;
+    }
+    out.push(`${label} ${dayName(day)} ${sum}: ${items.map((x) => x[1]).join(" | ") || "(free)"}`);
   }
   return out.join("\n");
 }
 
-/** Context compression: the few tasks this message is about, plus the ones due soonest. */
+const hm = (min: number): string => { const m = Math.round(min); return m >= 60 ? `${Math.floor(m / 60)}h${m % 60 ? `${m % 60}m` : ""}` : `${m}m`; };
+const dayName = (d: Date): string => d.toLocaleDateString("en-US", { weekday: "short" });
+
+/** The same fixed item entered twice (three "Spanish Class" events, "Lunch" inside "Lunch Break",
+ *  a routine saved under two spellings) is shown once: duplicates waste context and confuse the model. */
+export function dedupeFixed<T extends { s: Date; e: Date; title: string }>(list: T[]): T[] {
+  const key = (t: string) => t.toLowerCase().replace(/[^a-z0-9 ]/g, "").trim();
+  const first = (t: string) => key(t).split(/\s+/)[0] ?? "";
+  const kept: T[] = [];
+  for (const f of [...list].sort((a, b) => a.s.getTime() - b.s.getTime() || (b.e.getTime() - b.s.getTime()) - (a.e.getTime() - a.s.getTime()))) {
+    const twin = kept.find((k) => first(k.title) === first(f.title) && first(f.title).length >= 3 && k.s <= f.s && k.e >= f.e
+      || (k.s.getTime() === f.s.getTime() && k.e.getTime() === f.e.getTime() && (key(k.title).startsWith(key(f.title)) || key(f.title).startsWith(key(k.title)))));
+    if (!twin) kept.push(f);
+    else if (twin.s.getTime() === f.s.getTime() && twin.e.getTime() === f.e.getTime() && f.title.length > twin.title.length) kept[kept.indexOf(twin)] = f;
+  }
+  return kept;
+}
+
+/** What already happened today: finished blocks and planned ones whose time passed without being done. */
+export function todaySoFar(state: State, now: Date): string {
+  const date = fmtDate(now);
+  const past = state.blocks.filter((b) => b.date === date && !b.deleted_at && parseLocal(b.end) <= now && !isPianoItem(b));
+  if (!past.length) return "";
+  const name = (b: State["blocks"][number]) => b.kind === "bucket" ? b.bucket : (b.title.split(": ").slice(1).join(": ") || b.title).slice(0, 40);
+  const done = past.filter((b) => b.status === "done").map(name);
+  const missed = past.filter((b) => b.status !== "done").map((b) => `${b.start.slice(11)} ${name(b)}`);
+  return `Today so far: ${done.length ? `done ${done.join(", ")}` : "nothing marked done yet"}` +
+    `${missed.length ? `; time passed without being marked done: ${missed.join(", ")}` : ""}`;
+}
+
+/** Context compression: vector-retrieved tasks matching this message, plus the ones due soonest. */
 export function relevantTasks(state: State, text: string, now: Date, max = 7): string {
   const open = state.tasks.filter((t) => t.status === "open" && !isPianoItem(t));
   const picked = new Map<string, Task>();
   for (const t of matchTasks(text, open).slice(0, 3)) picked.set(t.id, t);
+  if (text.trim()) {
+    const byVec = [...open]
+      .map((t) => ({ t, sim: vectorScore(text, `${t.course} ${t.title} ${t.description ?? ""}`) }))
+      .filter((x) => x.sim >= 0.12)
+      .sort((a, b) => b.sim - a.sim);
+    for (const { t } of byVec.slice(0, 3)) {
+      if (picked.size >= max) break;
+      picked.set(t.id, t);
+    }
+  }
   for (const t of [...open].sort((a, b) => (a.due_at ?? "9").localeCompare(b.due_at ?? "9"))) {
     if (picked.size >= max) break;
     picked.set(t.id, t);
   }
-  return [...picked.values()].map((t) => `- ${t.course}: ${t.title} · due ${shortDue(t.due_at, now)} · ${t.human_minutes ?? t.estimated_minutes ?? "?"}m`).join("\n");
+  // each line carries its priority-matrix label so the model can reason "do now / quick win / big project"
+  const lab = new Map(rankTasks(state, now, [...picked.values()]).map((r) => [r.task.id, matrixLine(r)]));
+  const asked = new Set(matchTasks(text, open).slice(0, 3).map((t) => t.id));
+  return [...picked.values()].map((t) => {
+    const est = t.human_minutes ?? t.estimated_minutes;
+    const done = t.logged_minutes ? ` (${t.logged_minutes}m done)` : "";
+    const extra = [t.priority && t.priority !== "normal" ? `${t.priority} priority` : "", t.points != null ? `${t.points} pts` : ""].filter(Boolean).join(" · ");
+    return `- ${asked.has(t.id) ? "(asked about) " : ""}${lab.get(t.id) ?? ""} ${t.course}: ${t.title} · due ${shortDue(t.due_at, now)} · ${est ?? "?"}m${done} · load ${t.cognitive_load}/5${extra ? ` · ${extra}` : ""}`;
+  }).join("\n");
 }
 
 /** Longer-term milestones saved from chat; these remain visible to the model outside the Week view. */
@@ -214,40 +321,150 @@ export function longRangeMilestones(state: State, now: Date, max = 12): string {
     .join("\n");
 }
 
+/** The background for one message, as budgeted sections (see context.ts). */
+export function contextSections(state: State, text: string, now: Date, planning: boolean, earlier = ""): Section[] {
+  const bucketSummary = state.buckets.filter((b) => b.key !== SCHOOL).map((b) => `${b.key} ${Math.round(b.logged_minutes / 60 * 10) / 10}/${b.target_hours}h`).join(", ");
+  const dn = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const ends = Object.entries(state.rules.school_end_by_day ?? {}).map(([d, t]) => `${dn[+d]} ${t}`).join(", ");
+  const goalDays = Object.entries(state.rules.goal_days ?? {}).map(([k, ds]) => `${k} ${ds.map((d) => dn[d]).join("/")}`).join("; ");
+  const offDays = (state.rules.no_school_dates ?? []).filter((d) => d >= fmtDate(now)).join(", ");
+  const rulesSummary = `${offDays ? `no school on ${offDays}; ` : ""}school ${state.rules.school_days.map((d) => dn[d]).join("/")} ${state.rules.school_start}-${state.rules.school_end}${ends ? ` (out ${ends})` : ""}, ` +
+    `${state.rules.block_min}m blocks, ${state.rules.break_min}m breaks, dinner ${state.rules.dinner_start} (${state.rules.dinner_min}m), sleep ${state.rules.sleep_cutoff}` +
+    `${state.rules.rest_days?.length ? `, rest days ${state.rules.rest_days.map((d) => dn[d]).join("/")}` : ""}${goalDays ? `, goal days: ${goalDays}` : ""}`;
+  const goals = goalLines(state, planning ? 12 : 6, now);
+  const decisions = decisionLines(state, planning ? 8 : 4);
+  const patterns = patternLines(state, now);
+  const trend = planning ? trendLines(state, now) : "";
+  const tasks = (n: number) => `Open tasks:\n${relevantTasks(state, text, now, n) || "(none)"}`;
+  const plan = (full?: Set<string>) => `Plan (same next 7 days shown in the Week calendar; [study left, open = free study time still unused and exactly when]):\n${planLines(state, now, 7, full)}`;
+  // when space is short: today, tomorrow and the days this message is about stay in full
+  const about = new Set([0, 1].map((i) => fmtDate(addDays(now, i))));
+  for (let i = 2; i < 7; i++) {
+    const d = addDays(now, i);
+    if (text.includes(fmtDate(d)) || new RegExp(`\\b${dayName(d)}(day|s|nesday|r|rs|rsday|urday)?s?\\b`, "i").test(text)) about.add(fmtDate(d));
+  }
+  const milestones = (n: number) => { const m = longRangeMilestones(state, now, n); return m ? `Saved long-range milestones:\n${m}` : ""; };
+  const ahead = (n: number) => { const a = planning ? aheadLines(state, now, n) : ""; return a ? `Further ahead (after this week):\n${a}` : ""; };
+  const open = (state.flags ?? []).filter((f) => f.status !== "dismissed" && !/\bpiano\b/i.test(`${f.course} ${f.title}`));
+  const inbox = (state.inbox ?? []).filter((x) => x.status === "new");
+  const drafts = (state.drafts ?? []).filter((d) => d.status === "draft");
+  return [
+    { name: "Date, rules and weekly hours", keep: Infinity, text: `Now: ${now.toLocaleDateString("en-US", { weekday: "short" })} ${fmtDate(now)} ${now.toTimeString().slice(0, 5)}\n` +
+      `Dates: ${weekLine(now)}\nRules: ${rulesSummary}${bucketSummary ? `\nBuckets: ${bucketSummary}` : ""}` },
+    { name: "What you've learned", keep: Infinity, text: memoryText(state.ai_notes, now) },
+    { name: "Your goals", keep: Infinity, text: goals ? `Student's goals and preferences (work toward these):\n${goals}` : "" },
+    { name: "Today so far", keep: 8.9, text: todaySoFar(state, now) },
+    { name: "Next 7 days", keep: 8, text: plan(), short: () => plan(about) },
+    { name: "Open assignments", keep: 9, text: tasks(planning ? 16 : 6), short: () => tasks(4) },
+    { name: "Milestones", keep: planning ? 7 : 4, text: milestones(planning ? 10 : 4), short: () => milestones(3) },
+    { name: "Further ahead", keep: 6, text: ahead(12), short: () => ahead(6) },
+    { name: "Decisions you made", keep: planning ? 8.5 : 6, text: decisions ? `Lasting changes the student asked for (keep respecting these unless they change their mind):\n${decisions}` : "",
+      short: () => `Lasting changes the student asked for:\n${decisionLines(state, 4)}` },
+    { name: "Last 4 weeks", keep: 5, text: planning ? `Last 4 weeks:\n${progressDigest(state, now)}` : "" },
+    { name: "How you work", keep: 4.9, text: patterns ? `From the student's own sessions (use for suggestions and lengths):\n${patterns}` : "" },
+    { name: "12-week trend", keep: 4.8, text: trend ? `Hours logged per week, last 12 weeks (oldest first):\n${trend}` : "" },
+    { name: "Grades", keep: 3, text: (state.grades ?? []).some((g) => !/\bpiano\b/i.test(g.course)) ? `Grades (weakest first): ${gradeLine(state, now)}` : "" },
+    { name: "Zeros and missing work", keep: 2, text: open.length ? `Zeros/missing: ${open.slice(0, 4).map((f) => `${f.course}: ${f.title} (${f.kind === "zero" ? `0/${f.points}` : "missing"}${f.status === "planned" ? ", make-up planned" : ""})`).join("; ")}` : "" },
+    { name: "Timer and workload", keep: 1, text: [state.timer.state !== "idle" ? `Active timer: ${state.timer.bucket ?? "Study"} ${state.timer.planned_min ? `(${state.timer.planned_min} min planned)` : ""}` : "",
+      state.momentum ? `Current workload mode: ${state.momentum.mode}` : ""].filter(Boolean).join("\n") },
+    { name: "USAAIO", keep: 3.5, text: state.buckets?.some((b) => b.key === "USAAIO") ? trackLine(state, TRACKS[0]) + " The workbooks are in the student's Google Drive folder." : "" },
+    ...TRACKS.slice(1).map((t) => ({ name: `${t.key} sessions`, keep: 3.4, text: state.buckets?.some((b) => b.key === t.key) ? trackLine(state, t) : "" })),
+    { name: "Inbox", keep: 2.5, text: inbox.length || drafts.length ? `Inbox: ${inbox.length} new${inbox.length ? ` (${inbox.slice(0, 3).map((x) => `${x.source}: ${x.subject.slice(0, 50)}`).join("; ")})` : ""}${drafts.length ? `; ${drafts.length} unsent draft${drafts.length === 1 ? "" : "s"}` : ""}` : "" },
+    { name: "Earlier chat", keep: planning ? 4.5 : 0.5, text: earlier },
+  ];
+}
+
 /** Instructions that don't change between messages. They come first and stay byte-identical,
  *  so the model's key/value cache for them is computed once and reused (prefix caching). */
-export function plannerSystem(state: State): string {
-  const specs = (Object.keys(TOOL_SPECS) as ToolName[]).map((k) => `${k}(${TOOL_SPECS[k]})`).join("\n");
-  const goals = state.buckets.filter((b) => b.key !== SCHOOL).map((b) => `${b.key} = ${b.name}`).join("; ");
-  return "You are an organized study-planning and college-planning coach for this high-school junior; follow any correction the student gives about their grade. Turn the message into appropriate tool calls and a genuinely useful answer. " +
+/** Who the assistant is for this student (shared by the planner and the answer prompts). */
+export const COACH = "You are this student's practical study and college coach: " +
+  "the student is a high-school junior aiming for the most selective universities (Ivy League, MIT, Stanford and similar). " +
+  "Hold high standards: grades, competition math (AIME, USAAIO), research and ACT prep all matter, and steady daily work beats cramming. " +
+  "Notice slipping grades, missing work and skipped blocks and say so plainly, then give the next concrete step. " +
+  "Expect effort, but care about the person: keep sleep, meals and rest days protected, praise real progress, and never shame, threaten or compare them to others.";
+
+export function plannerSystem(state: State, text = ""): string {
+  const allKeys = Object.keys(TOOL_SPECS) as ToolName[];
+  let keys = allKeys;
+  if (text.trim()) {
+    const allowed = intendedTools(text);
+    const core: ToolName[] = ["plan_work", "add_block", "edit_block", "shift_day", "move_block", "schedule_task", "remove_block", "delete_event", "explain_plan", "ask_user", "remember"];
+    for (const k of core) allowed.add(k);
+    keys = allKeys.filter((k) => allowed.has(k));
+  }
+  const specs = keys.map((k) => `${k}(${TOOL_SPECS[k]})`).join("\n");
+  const goals = state.buckets.filter((b) => b.key !== SCHOOL).map((b) => `${b.key} = ${b.name} (${b.target_hours} h/week)`).join("; ");
+  return relevantRules(COACH + " Follow any correction the student gives about their grade. Turn the message into appropriate tool calls and a genuinely useful answer. " +
     'Reply with JSON only: {"calls":[{"tool":"name","args":{...}}],"reply":"helpful answer"}.\n' +
     "CRITICAL: You MUST use tool calls to make ANY changes to the schedule. Do not just reply with text saying you'll do something — you must emit the tool call.\n" +
     "CRITICAL: Output the JSON object and nothing else. Never write your reasoning, never restate the question, never list the tasks back. If you are tempted to think out loud, put the finished answer in the reply field instead. A reply that begins with anything other than { is wrong.\n" +
+    "CRITICAL: You have full permission to modify the student's tasks, events, blocks, schedule rules, inbox items, drafts, goals, milestones, and Relay AI routing/model settings (via configure_ai) directly on their behalf.\n" +
+    "USER OVERRIDE PRIORITY (HIGHEST): The student's direct request ALWAYS overrides existing rules, locked blocks, blackouts, rest days, or prior events. If they say they don't have a class/event today, remove it with delete_event. When the student gave an exact time or length, use it even if it overlaps an event, a meal or another block, and say what it overlaps (the app can undo it); do not ask which wins. Ask first only if it would land in school hours or past the sleep cutoff.\n" +
+    "HOW TO READ A REQUEST: pick the right place first.\n" +
+    "1. CALENDAR = timed blocks on specific days (the Week view). A day (today, tonight, tomorrow, Friday, a date) or the words calendar, schedule, block, session, weekly board -> plan_work (study sessions and homework, e.g. items [{\"what\":\"AIME\",\"minutes\":120}]), add_block (an exact time was given), edit_block (change one block or event: time, length, name, goal), shift_day (move a WHOLE day earlier or later), schedule_task, move_block, remove_block, add_event (appointments), block_time (lunch, meals, breaks), clear_day, set_habit (the same thing every day). NEVER call set_schedule for \"do it on the weekly board\" or \"put it on my calendar\" — set_schedule is ONLY for explicit requests to change recurring rules (school hours, weekend start, dinner, sleep, breaks, rest days).\n" +
+    "2. TASKS = assignments and milestones with a due date in the Tasks list, no time of day: add_task, edit_task, set_due, delete_task, mark_done, set_estimate, set_priority.\n" +
+    "3. GOALS = weekly hour targets and standing preferences with no specific day: set_bucket_target (\"6 hours of AIME a week\"), set_goal_days (which weekdays or time of day a goal may use: \"don't start the morning with AIME\" -> bucket AIME, windows [\"afternoon\",\"evening\"]), focus_day.\n" +
+    "4. MEMORY = remember facts or preferences the student explicitly asks you to save, and save_goal for stated long-term goals.\n" +
+    "The difference matters: \"add aime blocks 2 hrs and physics 2hr on the weekly calendar tomorrow\" -> ONE plan_work with items AIME 120 and PHYSICS 120 and tomorrow's date (CALENDAR), never set_bucket_target. \"I want 6 hours of AIME a week\" -> set_bucket_target (GOALS). \"the essay is due Friday\" -> set_due (TASKS).\n" +
+    "5. MATRICES = each open task shows a built-in priority-matrix label like [Do now · Quick win] (urgent x important, effort x impact). " +
+    "Use them: do-now and quick wins first, big projects in long focus blocks, later items last. \"what first / prioritize / use the matrix\" -> prioritize. " +
+    "Any choice the student is weighing (programs, what to study tonight, A or B) -> decision_matrix with honest 0-10 scores; the app does the math.\n" +
+    "6. READ THE CONTEXT: each day in the Plan shows [study left, open: the free gaps]; use those exact gaps. Use it to answer \"can I fit X / am I free\" and say plainly when a day is full instead of cramming more in. " +
+    "\"Today so far\" lists blocks whose time passed without being marked done: when the student asks what to do, mention the ones that matter and offer to move them (move_block or plan_work), never pretend they happened. Lines marked (asked about) are the tasks this message refers to.\n" +
+    "QUESTIONS ARE NOT ORDERS: \"can I fit / am I free / do I have time / is there room\" -> answer from the open time with NO schedule changes, then offer it with ONE ask_user (e.g. \"Add 2 h of AIME on Sunday afternoon?\" answers [\"Yes, add it\",\"No\"]). " +
+    "\"What should I do tonight / today / now\" -> answer from today's Plan line (what is next, what was missed) and the top Do-now task; no calls unless they ask you to change something. Never add a call for a saved preference the student did not bring up in this message.\n" +
+    "EVERY PART of the message needs its own call. Check each part before you answer; if a part can't be done with the tools, say so plainly.\n" +
+    "\"Save this to memory\" / \"remember\" = make the change with the right tool AND call remember (or save_goal). Never only say it.\n" +
+    "THE REPLY describes only what your calls do (the app adds the exact times). Never write done, saved, added, remembered or \"on your calendar\" for anything you made no call for.\n" +
+    "Apply corrections immediately, but do not save AI lessons or slang automatically. Save information only when the student asks you to remember it.\n" +
+    "If the student is frustrated or swears: don't lecture or apologize at length. Fix it, then say in one or two plain lines exactly what changed.\n" +
+    "ASK, DON'T GUESS: if the request is unclear in a way that would change what you do (one-time or every day? which assignment when several match? which day?), reply with ONE ask_user call (a short question plus 2-4 likely answers) and no other calls. Don't ask about what you can decide well yourself (exact times: the planner picks them; block lengths for homework; event duration defaults to 2 hours when only a start is given). When the message includes \"The student answered\", act on the answer and don't ask again.\n" +
+    "- Something done every day or on set weekdays (\"Affecienta vocab 15 min every day\", \"scales Mon/Wed/Fri\") -> set_habit, never add_task or plan_work. Ask how long if no length is given.\n" +
+    "Built-in horizon separation:\n" +
+    "- SHORT-TERM (today/this week schedule, events, rules, inbox/drafts): use move_block, plan_work, schedule_task, add_event, delete_event, delete_task, edit_task, cancel_study, clear_day, set_schedule, days_off, block_time, mark_done, triage_inbox.\n" +
+    "- LONG-TERM (goals, big projects, multi-week roadmaps): use break_down_goal (to save a goal and split it into sequenced milestone tasks), save_goal, remove_goal, set_bucket_target, set_goal_days, add_task.\n" +
     "Rules:\n" +
     "- Dates are YYYY-MM-DD, times 24h HH:MM. For the next 7 days copy dates from the Dates line. For farther horizons derive suggested target dates from Now and the student's stated goal; never present a calculated target as an official deadline.\n" +
     "- Evening words mean PM: \"7 tonight\" = 19:00, \"6:30 tonight\" = 18:30, \"4 to 6pm\" = 16:00-18:00.\n" +
-    "- Usually ONE call. Use multiple calls only when the student asks for multiple changes or explicitly asks to save a roadmap's milestones (up to 8 add_task calls). Never add calls the student didn't ask for.\n" +
+    "- Use as many tool calls as needed (up to 16) to complete everything the student asked for, including multi-day edits, goal breakdowns, or Relay AI configuration.\n" +
     "- After any change the planner re-plans everything else by itself. Only call tools for what the student asked to change.\n" +
     "- FIXED items (school, meals, sleep, events) and due dates never move. KEPT blocks stay where they are.\n" +
     "- \"No school today/tomorrow/this week\", a break, a sick day -> days_off with those dates (copy from the Dates line). A trip or being away -> days_off with away=true. set_schedule school_days is ONLY for a permanent change to the weekly routine.\n" +
+    "- Lunch, meals, breaks or \"don't schedule 5-6\" -> block_time with every date meant (copy from Dates). A one-off outing (dentist, party, game) -> add_event.\n" +
+    "- A deadline moved -> set_due. \"Today is a <goal> day\" -> focus_day. Asking for more or less work -> set_workload (date for \"today\", null for every day). \"Undo that\" -> undo_last.\n" +
     "- A message with several requests -> one call for EACH request (e.g. days_off + add_event + draft_email).\n" +
     "- \"No studying on <day>\" / a day off -> set_schedule rest_days (ALL rest days: current ones from Rules plus the new one). Weekday keys and lists use numbers 1=Mon..7=Sun.\n" +
     "- Limiting a goal to certain days EVERY week (\"AIME on weekends only\", \"always do research on Tuesdays\") -> set_goal_days. A one-time change (\"put USAAIO on Tuesday\", \"do AIME Wednesday instead\") -> move_block for this week only. Changing a goal's hours -> set_bucket_target.\n" +
     "- Use set_schedule for explicit requests to change school days/hours, dismissal overrides, commute, breaks, dinner, sleep cutoff, study windows (weekday, weekend or day-specific), rest days or block lengths. Include only settings the student asked to change; unspecified rules stay as-is.\n" +
     "- Ignore all Piano-related tasks and events: do not schedule, estimate, move, mark done, pre-clear, or change them. They are outside this planner's scope.\n" +
     "- ACT prep is extracurricular, not school coursework. Keep ACT work in the ACT goal; never treat it as a school assignment.\n" +
+    "- A lasting goal or preference the student states (\"my goal is...\", \"remember that...\") -> save_goal; dropping one -> remove_goal.\n" +
+    "- When planning or advising, work from the student's saved goals: say which weekly goal serves each, compare target hours with the last 4 weeks, point out gaps and name the next concrete steps.\n" +
     "- You can help plan from this week through several months or years. Week shows only its next 7 days; saved future milestones stay in Tasks and enter the Week plan as their due dates approach.\n" +
     "- For college guidance, use known student context and give practical, prioritized steps. Ask for important missing details (target year, location, interests/major, affordability) instead of inventing them. Distinguish suggested targets from official deadlines; don't invent school-specific dates or guarantee admission. Don't claim to be the student's actual school counselor or an admissions officer.\n" +
     "- If the student asks for advice or a roadmap, give a detailed, structured reply with useful headings, concrete steps/date ranges, assumptions, and an immediate next step. Use plain text, line breaks and hyphen bullets (no Markdown tables). For simple actions or factual questions, stay concise. Never claim an action succeeded unless its tool call did.\n" +
-    "- Use add_task only when explicitly asked to save/add/track milestones. For college items use course \"College Planning\", a valid YYYY-MM-DD due_date, and label suggested dates as suggested in description; do not present them as official deadlines.\n" +
+    "- Doing or finishing work (\"finish english hw, physics and AIME on Friday\", \"add X, Y and Z to Friday\", \"I need to do A and B tonight\") -> ONE plan_work call with one item per piece of work, even when the student says \"task\". It puts timed blocks on the calendar, chosen from their usual study hours, difficulty and breaks. Never lump several pieces of work into one item, and never ask the student what time.\n" +
+    "- Use add_task only when explicitly asked to save/add/track milestones (college or long-range), never for homework to do on a day. For college items use course \"College Planning\", a valid YYYY-MM-DD due_date, and label suggested dates as suggested in description; do not present them as official deadlines.\n" +
     "- \"keep\", \"don't move\", \"leave X\" -> keep_block X. \"move\" or \"push\" X -> move_block X and nothing else.\n" +
+    "- Times: study at a clock time the student gave -> add_block (keep exactly those times); study with no clock time -> plan_work. Changing something already in the Plan (time, length, name, goal) -> ONE edit_block, never a remove plus an add. Use the Plan to see what they mean: copy its date, and set at when the same thing appears twice that day. If two days fit equally well, ask_user. Before choosing a time yourself, check the Plan for FIXED and KEPT items; if the student's own time overlaps one, do it and say so.\n" +
+    "- Work out amounts from the Plan: \"end AIME at 6\" -> edit_block end; \"swap AIME and physics today\" -> order_blocks; \"start everything 30 min later tonight\" -> ONE shift_day with shift_minutes 30.\n" +
+    "- \"I just woke up\", \"move everything to start at 9:45\", \"push my day back an hour\", \"move the schedule to 10\" -> ONE shift_day for that day. This is never set_schedule: set_schedule changes every future week. override=true only when the student says override or force.\n" +
+    "- \"change the name\", \"call it X\", \"rename it\" about something on the Plan -> edit_block with title. \"it\", \"that\" and \"this block\" mean the item in the last messages.\n" +
+    "- If what they name is already in Open tasks or on the Plan, use that item; never ask what to do with it and never make a copy. \"add X\" for an open task -> plan_work with that task.\n" +
     "- A new appointment or activity -> add_event. \"Keep everything else the same\" needs no extra calls.\n" +
+    "- For an event with a start but no end, use a 2-hour duration; do not ask how long it lasts.\n" +
     "- Practices, banquets, concerts, meetings -> add_event. \"Finish X before TIME\" -> preclear_task. Focus sessions -> timer.\n" +
     "- Questions about grades, assignments or announcements -> ask_canvas.\n" +
     "- A grade goal (\"I want an A in chem\", \"get precalc to 95\") -> set_grade_target with the percent (A=93, A-=90, B+=87).\n" +
     "- Never invent email addresses; use a role like 'counselor'.\n" +
     "SCHEDULE EDITING EXAMPLES:\n" +
     "- \"Move my AIME block to Saturday afternoon\" -> move_block with target=\"AIME\", to_date=Saturday's date, window=\"afternoon\"\n" +
+    "- \"Add AIME 4 to 5:30 tomorrow\" -> add_block with what=\"AIME\", dates=[tomorrow], start=\"16:00\", end=\"17:30\", kind=\"study\"\n" +
+    "- \"Make my research block 30 min longer\" -> edit_block with target=\"RESEARCH\", add_minutes=30\n" +
+    "- \"Move the 4pm AIME block to 5:30\" -> edit_block with target=\"AIME\", at=\"16:00\", start=\"17:30\"\n" +
+    "- \"Start my Saturday at 9:45 instead\" -> shift_day with date=Saturday, start=\"09:45\"\n" +
+    "- \"Rename the research block to Email Mr Mendoza\" -> edit_block with target=\"RESEARCH\", title=\"Email Mr Mendoza\"\n" +
+    "- \"Push dentist to 3pm Friday and call it Orthodontist\" -> edit_block with target=\"dentist\", to_date=Friday, start=\"15:00\", title=\"Orthodontist\"\n" +
     "- \"I have a banquet at 7 tonight\" -> add_event with title=\"Banquet\", date=today, start=\"19:00\", end=\"21:00\"\n" +
     "- \"Cancel study after 8pm\" -> cancel_study with date=today, after=\"20:00\"\n" +
     "- \"Do the physics lab on Saturday morning\" -> schedule_task with task_query=\"physics lab\", date=Saturday, window=\"morning\"\n" +
@@ -259,8 +476,28 @@ export function plannerSystem(state: State): string {
     "- \"Clear my whole Tuesday\" -> clear_day with that date\n" +
     "- \"Make the essay top priority\" / \"this can wait\" -> set_priority with priority high or low\n" +
     "- \"Why is my week like this?\" / \"explain my plan\" -> explain_plan, then answer in the reply\n" +
-    `Goals (use the key): ${goals}\n` +
-    `Tools:\n${specs}`;
+    `Weekly goals and targets (use the key; when asked, list the goals and their hours): ${goals}\n` +
+    `Tools:\n${specs}`, text.trim() ? keys : allKeys);
+}
+
+const TOOL_WORD = new RegExp(`\\b(${Object.keys(TOOL_SPECS).join("|")})\\b`, "g");
+/** Leave out the rules and examples that are only about tools this message isn't offered: fewer
+ *  instructions, more room for the student's own facts. */
+/** A question about which of two things wins, when the message already says the time. School and
+ *  sleep stay protected, and a message that itself asks something gets its question. */
+export const needlessOverlapAsk = (text: string, question: string): boolean =>
+  /\b(overlaps?|conflicts?|clash(es)?|runs? into|collides?|same time|which (one )?(wins|should win))\b/i.test(question)
+  && !/\b(school|class(es)?|sleep|bed(time)?|cutoff|midnight)\b/i.test(question)
+  && /\d|\b(hour|half|noon)\b/i.test(text) && !isQuestion(text.trim().toLowerCase()) && !/The student answered/.test(text);
+
+function relevantRules(prompt: string, keys: ToolName[]): string {
+  const [head, tail] = prompt.split("\nTools:\n");
+  const offered = new Set<string>(keys);
+  return head.split("\n").filter((line) => {
+    if (!line.startsWith("- ")) return true;
+    const named = line.match(TOOL_WORD) ?? [];
+    return !named.length || named.some((t) => offered.has(t));
+  }).join("\n") + `\nTools:\n${tail}`;
 }
 
 /** Output shape for the planner. WebLLM enforces it while decoding (only real tool names can come out). */
@@ -282,7 +519,7 @@ export const ESTIMATE_SCHEMA = {
 export const PLANNER_SCHEMA = {
   type: "object",
   properties: {
-    calls: { type: "array", maxItems: 8, items: { type: "object", properties: {
+    calls: { type: "array", maxItems: 16, items: { type: "object", properties: {
       tool: { type: "string", enum: Object.keys(TOOL_SPECS) }, args: { type: "object" } }, required: ["tool", "args"] } },
     reply: { type: "string" },
   },
@@ -344,6 +581,22 @@ function workerEngine(backend: Backend, onProgress: (p: { progress: number; text
   return { call, terminate };
 }
 
+/** How the relay's current model is shown. The relay runs on a Pi, so a non-cloud model is the home computer's. */
+export function nativeLabel(st: { model?: string; context_window?: number; url?: string; cloud?: boolean; fallback?: boolean; auto_route?: string; pool?: string[] }) {
+  const url = st.url ?? "";
+  const provider = url.includes("openrouter.ai") ? "OpenRouter"
+    : url.includes("openai.com") ? "OpenAI"
+    : url.includes("azure.com") ? "Azure"
+    : st.cloud ? "Cloud"
+    : "This computer";
+  const modelLabel = st.model || "lfm2.5";
+  const poolNote = !st.fallback && st.pool && st.pool.length > 1
+    ? ` (${st.auto_route === "fallback" ? "fallback" : st.auto_route === "pinned" ? "pinned" : "auto"} · ${st.pool.length} models)`
+    : "";
+  const note = st.fallback ? " (home computer is off)" : st.cloud ? poolNote : ` (${Math.round((st.context_window ?? 32768) / 1024)}K ctx)${poolNote}`;
+  return { provider, modelLabel, text: `${provider}: ${modelLabel}${note}` };
+}
+
 export type LLMStatus = { state: "off" | "unsupported" | "loading" | "ready" | "error"; progress: number; text: string; model?: string; modelLabel?: string; provider?: string; reason?: GpuProblem };
 export type GpuProblem = "insecure" | "no-api" | "no-adapter";
 export type GpuCheck = { ok: true } | { ok: false; reason: GpuProblem; text: string };
@@ -368,9 +621,12 @@ export async function checkWebGPU(tries = 3): Promise<GpuCheck> {
 }
 
 export class LLMClient {
-  status: LLMStatus = { state: "off", progress: 0, text: "Smart mode is off. Rules handle commands." };
+  status: LLMStatus = { state: "off", progress: 0, text: "AI is off. Connect to Relay AI to chat." };
   private engine: Engine | null = null;
+  /** the model runs behind the relay (large window) rather than in this browser */
+  private native = false;
   private activeWorker: ReturnType<typeof workerEngine> | null = null;
+  private refreshNative: (() => Promise<void>) | null = null;
   private loadGeneration = 0;
   private onChange: (s: LLMStatus) => void;
   /** Reasoning/thinking enabled by default for Relay AI & thinking-capable models. */
@@ -379,11 +635,21 @@ export class LLMClient {
   lastRaw = "";
   /** How many tool calls the model proposed in its last turn that failed validation. */
   lastRejected = 0;
+  /** The calls the app couldn't read, as the model wrote them. */
+  lastUnread = "";
   /** True when the model's last answer was unusable (no JSON, only narration or an echo). */
   lastUnusable = false;
+  /** Why the model could not be reached for the last message ("" when it answered). */
+  lastError = "";
   /** Last model thinking/reasoning trace (from <think> tags or OpenRouter reasoning). */
   lastThinking = "";
   /** Preserved conversation turns across messages and model switches. */
+  /** what the app corrected in the model's calls this turn (shown in the trace) */
+  lastRepairs: string[] = [];
+  /** the model was asked to back up a claim with calls, and did */
+  lastSelfChecked = false;
+  /** the prompt of the last full model turn, so one follow-up can be asked in the same context */
+  private lastTurn: { system: string; fixed: string; history: AIMemoryMessage[]; purpose: "plan" | "quick"; maxOut: number } | null = null;
   chatHistory: AIMemoryMessage[] = (() => {
     try {
       const raw = sessionStorage.getItem("studyflow_chat_history");
@@ -394,8 +660,41 @@ export class LLMClient {
         : [];
     } catch { return []; }
   })();
+  /** Tokens and cost of the last relay call (null for browser models and rules). */
+  lastUsage: Usage | null = null;
+  /** Why the relay answered with a different model than the one chosen ("" normally). */
+  lastNotice = "";
+  /** The on-device half of Auto mode. */
+  device: DeviceStatus = { state: "off", text: "" };
+  private deviceEngine: Engine | null = null;
+  private deviceWorker: ReturnType<typeof workerEngine> | null = null;
+  /** In Auto mode, what answered the last message ("" otherwise). */
+  lastBy = "";
+  /** True when the last answer came from this device (rules or the small model), not the relay. */
+  lastOnDevice = false;
+  /** Until when (ms) Auto sends requests without a paid model, after OpenRouter refused payment. */
+  get paidPausedUntil(): number {
+    const until = Number(readStore(PAID_OFF) ?? 0);
+    return until > Date.now() ? until : 0;
+  }
+  /** Change types the student undid after an on-device answer. */
+  get distrusted(): string[] {
+    try {
+      const v = JSON.parse(readStore(DEVICE_DISTRUST) ?? "[]") as unknown;
+      return Array.isArray(v) ? v.filter((t): t is string => typeof t === "string") : [];
+    } catch { return []; }
+  }
+  /** The student undid an on-device answer: send these change types to the relay from now on. */
+  distrustDevice(tools: string[]): void {
+    const next = [...new Set([...this.distrusted, ...tools])].slice(-20);
+    writeStore(DEVICE_DISTRUST, next.length ? JSON.stringify(next) : null);
+  }
+  /** Trust the device again for every change type. */
+  resetDeviceTrust(): void { writeStore(DEVICE_DISTRUST, null); }
   /** Prompt size of the last call in tokens (0 if the backend doesn't report it). */
   lastPromptTokens = 0;
+  /** What the last command's prompt was made of. */
+  lastContext: (Fitted & { depth: Depth; history: number }) | null = null;
 
   clearHistory(): void {
     this.chatHistory = [];
@@ -405,15 +704,17 @@ export class LLMClient {
   restoreHistory(memory: AIMemoryMessage[] | undefined): void {
     if (memory === undefined) return;
     this.chatHistory = memory
-      .filter((m) => !!m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+      .filter((m) => !!m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim() !== "")
       .slice(-16)
       .map((m) => ({ role: m.role, content: m.content.slice(0, 3000) }));
     try { sessionStorage.removeItem("studyflow_chat_history"); } catch { /* ignore */ }
   }
 
   private saveHistory(): void {
-    if (this.chatHistory.length > 16) this.chatHistory = this.chatHistory.slice(-16);
-    this.chatHistory = this.chatHistory.map((m) => ({ role: m.role, content: m.content.slice(0, 3000) }));
+    this.chatHistory = this.chatHistory
+      .filter((m) => typeof m.content === "string" && m.content.trim() !== "")
+      .slice(-16)
+      .map((m) => ({ role: m.role, content: m.content.slice(0, 3000) }));
     try { sessionStorage.removeItem("studyflow_chat_history"); } catch { /* ignore */ }
   }
 
@@ -431,13 +732,16 @@ export class LLMClient {
     this.loadGeneration++;
     this.activeWorker?.terminate();
     this.activeWorker = null;
+    this.dropDevice();
     this.engine = null;
+    this.refreshNative = null;
+    this.native = false;
     this.estCache.clear();
-    this.set({ state: "off", progress: 0, model: undefined, modelLabel: undefined, provider: undefined, text: "Model unloaded. Rules handle commands." });
+    this.set({ state: "off", progress: 0, model: undefined, modelLabel: undefined, provider: undefined, text: "Model unloaded. Connect to Relay AI to chat." });
   }
 
   /** Check if the local/cloud Relay AI server (/api/llm/status) is reachable. */
-  static async nativeStatus(token = ""): Promise<{ ok: boolean; model?: string; context_window?: number; url?: string; cloud?: boolean; error?: string }> {
+  static async nativeStatus(token = ""): Promise<{ ok: boolean; model?: string; context_window?: number; url?: string; cloud?: boolean; fallback?: boolean; auto_route?: string; pool?: string[]; quick_model?: string; plan_model?: string; error?: string }> {
     try {
       const headers: Record<string, string> = token ? { "X-Relay-Token": token } : {};
       const r = await fetch("/api/llm/status", { headers });
@@ -449,8 +753,11 @@ export class LLMClient {
   /** Opt-in model load (only call from a user click). Supports switching models cleanly. */
   async load(model: string = MODELS[0].id, opts: { thinking?: boolean; token?: string; prefixCache?: boolean } = {}): Promise<boolean> {
     const generation = ++this.loadGeneration;
+    this.refreshNative = null;
+    this.native = false;
     this.activeWorker?.terminate();
     this.activeWorker = null;
+    this.dropDevice();
     this.engine = null;
     this.estCache.clear();
     try { localStorage.setItem("llm_model", model); } catch { /* ignore */ }
@@ -461,6 +768,7 @@ export class LLMClient {
     }
     const backend = modelInfo.backend;
     if (backend === "native") {
+      writeStore(PAID_OFF, null);
       this.thinking = opts.thinking ?? true;
       this.set({ state: "loading", progress: 0.2, text: "Connecting to Relay AI…", model, modelLabel: undefined, provider: undefined, reason: undefined });
       const st = await LLMClient.nativeStatus(opts.token);
@@ -470,21 +778,28 @@ export class LLMClient {
           text: st.error ? `Relay AI: ${st.error}` : "Relay AI unreachable (check Settings → Connections or Ollama)." });
         return false;
       }
-      const url = st.url ?? "";
-      const provider = url.includes("openrouter.ai") ? "OpenRouter"
-        : url.includes("openai.com") ? "OpenAI"
-        : url.includes("azure.com") ? "Azure"
-        : "Ollama";
-      const modelName = st.model || "lfm2.5";
       if (generation !== this.loadGeneration) return false;
       this.engine = {
         chat: async (request) => {
           const headers: Record<string, string> = { "Content-Type": "application/json" };
           if (opts.token) headers["X-Relay-Token"] = opts.token;
-          const r = await fetch("/api/llm/chat", { method: "POST", headers, body: JSON.stringify(request) });
-          const d = await r.json().catch(() => ({})) as { content?: string; reasoning?: string; error?: string };
+          let chosen = request.purpose === "plan" ? modelInfo.planModel ?? modelInfo.relayModel : modelInfo.relayModel;
+          // Auto: while payment is refused, ask the free default directly instead of a 403 round trip
+          const paused = modelInfo.deviceModel ? this.paidPausedUntil : 0;
+          if (paused) chosen = undefined;
+          const r = await fetch("/api/llm/chat", { method: "POST", headers, body: JSON.stringify(chosen ? { ...request, model: chosen } : request) });
+          const d = await r.json().catch(() => ({})) as { content?: string; reasoning?: string; error?: string; daily_limit?: boolean; model?: string; usage?: Omit<Usage, "model">; notice?: string };
+          this.lastNotice = d.notice ?? "";
+          if (modelInfo.deviceModel && d.notice && /credit|spending limit|payment/i.test(d.notice)) {
+            writeStore(PAID_OFF, String(Date.now() + PAID_PAUSE_MS));
+            this.lastNotice = `${d.notice} Auto uses the free model until ${clockTime(Date.now() + PAID_PAUSE_MS)}, then tries the paid ones again.`;
+          } else if (paused && r.ok) {
+            this.lastNotice = `Paid models were refused recently, so the free model answered. Auto tries them again after ${clockTime(paused)}.`;
+          }
+          if (d.usage) this.lastUsage = { ...d.usage, model: d.model ?? chosen ?? "" };
           if (!r.ok) {
             // 429 means the free tier is throttled, not that the app is broken — say so plainly.
+            if (d.daily_limit && d.error) throw new Error(d.error);
             if (r.status === 429) throw new Error("Rate limited by the model provider. Wait a few seconds and retry, or switch to another model in Settings → Connections.");
             throw new Error(d.error || `HTTP ${r.status}`);
           }
@@ -494,11 +809,18 @@ export class LLMClient {
           return reasoning && content.trim() !== reasoning ? `<think>${reasoning}</think>${content}` : content;
         },
       };
-      this.set({
-        state: "ready", progress: 1, reason: undefined, model,
-        modelLabel: modelName, provider,
-        text: `${provider}: ${modelName}${st.cloud ? "" : ` (${Math.round((st.context_window ?? 32768) / 1024)}K ctx)`}`,
-      });
+      const picked = modelInfo.relayModel
+        ? { provider: "OpenRouter", modelLabel: modelInfo.label, text: `OpenRouter: ${modelInfo.label}` } : nativeLabel(st);
+      this.native = true;
+      this.set({ state: "ready", progress: 1, reason: undefined, model, ...picked });
+      void this.startDevice();
+      // the relay switches between the home model and a cloud stand-in, and each needs its own prompts
+      this.refreshNative = modelInfo.relayModel ? null : async () => {
+        const now = await LLMClient.nativeStatus(opts.token);
+        if (generation !== this.loadGeneration || !now.ok) return;
+        const next = nativeLabel(now);
+        if (next.text !== this.status.text) this.set({ ...this.status, ...next });
+      };
       return true;
     }
     const gpu = await checkWebGPU();
@@ -524,11 +846,7 @@ export class LLMClient {
         if (this.activeWorker === worker) this.activeWorker = null;
         return false;
       }
-      this.engine = { chat: async (request) => {
-        const r = await worker.call({ type: "chat", request });
-        this.lastPromptTokens = Number(r.prompt_tokens) || 0;
-        return String(r.content ?? "");
-      } };
+      this.engine = this.browserEngine(worker, backend);
       const label = modelInfo.label;
       this.set({ state: "ready", progress: 1, reason: undefined, model, modelLabel: label, provider: "WebGPU", text: `${label} is running on your GPU` });
       return true;
@@ -542,6 +860,58 @@ export class LLMClient {
     }
   }
 
+  private browserEngine(worker: ReturnType<typeof workerEngine>, backend: Backend): Engine {
+    return { chat: async (request) => {
+      // the LFM3 runner can't constrain its output to a schema, so the shape is spelled out instead
+      const hint = backend === "transformers" && typeof request.json_schema === "string" ? shapeHint(JSON.parse(request.json_schema)) : "";
+      const messages = request.messages as { role: string; content: string }[];
+      const r = await worker.call({ type: "chat", request: hint
+        ? { ...request, messages: messages.map((m, i) => (i ? m : { ...m, content: m.content + hint })) } : request });
+      this.lastPromptTokens = Number(r.prompt_tokens) || 0;
+      return String(r.content ?? "");
+    } };
+  }
+
+  private dropDevice(): void {
+    this.deviceWorker?.terminate();
+    this.deviceWorker = null;
+    this.deviceEngine = null;
+    this.device = { state: "off", text: "" };
+  }
+
+  private setDevice(device: DeviceStatus): void { this.device = device; this.set({}); }
+
+  /** Load Auto mode's on-device model, only after the student has chosen that mode (it downloads once). */
+  async startDevice(): Promise<void> {
+    const id = MODELS.find((m) => m.id === this.status.model)?.deviceModel;
+    if (!id || !this.ready || this.device.state === "loading" || this.device.state === "ready") return;
+    let agreed = false;
+    try { agreed = localStorage.getItem(DEVICE_OK) === "1"; } catch { /* ignore */ }
+    if (!agreed) return;
+    const generation = this.loadGeneration;
+    this.setDevice({ state: "loading", text: "On-device model: starting…" });
+    const gpu = await checkWebGPU();
+    if (generation !== this.loadGeneration) return;
+    if (!gpu.ok) return this.setDevice({ state: "unavailable", text: `On-device model off, Luna takes simple changes. ${gpu.text}` });
+    const info = MODELS.find((m) => m.id === id)!;
+    const worker = workerEngine(info.backend, (p) => {
+      if (generation === this.loadGeneration) this.setDevice({ state: "loading", text: `On-device model: ${p.text}` });
+    });
+    this.deviceWorker = worker;
+    try {
+      void navigator.storage?.persist?.().catch(() => false);
+      await worker.call({ type: "load", model: id, contextTokens: CONTEXT_TOKENS, prefixCache: true });
+      if (generation !== this.loadGeneration) return worker.terminate();
+      this.deviceEngine = this.browserEngine(worker, info.backend);
+      this.setDevice({ state: "ready", text: `On-device model ready: ${info.label}` });
+    } catch (e) {
+      worker.terminate();
+      if (generation !== this.loadGeneration) return;
+      this.deviceWorker = null;
+      this.setDevice({ state: "unavailable", text: `On-device model couldn't load, Luna takes simple changes: ${String(e).slice(0, 120)}` });
+    }
+  }
+
   /** `cachePrefix`: the leading part of `system` that is the same on every call (reused from the KV cache). */
   private async json(system: string, user: string, maxTokens = 400, cachePrefix = system, schema?: object, history: Array<{ role: "user" | "assistant"; content: string }> = []): Promise<unknown> {
     if (!this.engine) return null;
@@ -551,7 +921,7 @@ export class LLMClient {
       txt = await this.engine.chat({
       messages: [{ role: "system", content: system }, ...history, { role: "user", content: user }],
       temperature: 0.1, max_tokens: this.thinking ? maxTokens + 1024 : maxTokens,
-      response_format: { type: "json_object" }, enable_thinking: this.thinking, cache_prefix: cachePrefix,
+      response_format: { type: "json_object" }, enable_thinking: this.thinking, cache_prefix: cachePrefix, purpose: "quick",
       ...(schema ? { json_schema: JSON.stringify(schema) } : {}),
       });
     } catch (e) {
@@ -566,12 +936,13 @@ export class LLMClient {
 
   /** Same as json() but returns this call's raw text + reasoning (safe against concurrent calls). */
   private async jsonCall(system: string, user: string, maxTokens: number, cachePrefix: string, schema: object | undefined,
-    history: Array<{ role: "user" | "assistant"; content: string }>): Promise<{ value: unknown; raw: string; thinking: string }> {
-    if (!this.engine) return { value: null, raw: "", thinking: "" };
-    const txt = await this.engine.chat({
+    history: Array<{ role: "user" | "assistant"; content: string }>, purpose = "quick",
+    engine = this.engine, think = this.thinking): Promise<{ value: unknown; raw: string; thinking: string }> {
+    if (!engine) return { value: null, raw: "", thinking: "" };
+    const txt = await engine.chat({
       messages: [{ role: "system", content: system }, ...history, { role: "user", content: user }],
-      temperature: 0.1, max_tokens: this.thinking ? maxTokens + 1024 : maxTokens,
-      response_format: { type: "json_object" }, enable_thinking: this.thinking, cache_prefix: cachePrefix,
+      temperature: 0.1, max_tokens: think ? maxTokens + 1024 : maxTokens,
+      response_format: { type: "json_object" }, enable_thinking: think, cache_prefix: cachePrefix, purpose,
       ...(schema ? { json_schema: JSON.stringify(schema) } : {}),
     });
     this.lastRaw = txt;
@@ -585,7 +956,7 @@ export class LLMClient {
     if (!this.engine) return { ok: false, ms: 0, error: "no model loaded" };
     const t0 = performance.now();
     try {
-      await this.engine.chat({ messages: [{ role: "user", content: "Reply with: ok" }], temperature: 0, max_tokens: 64, enable_thinking: false });
+      await this.engine.chat({ messages: [{ role: "user", content: "Reply with: ok" }], temperature: 0, max_tokens: 64, enable_thinking: false, purpose: "quick" });
       return { ok: true, ms: Math.round(performance.now() - t0) };
     } catch (e) {
       return { ok: false, ms: Math.round(performance.now() - t0), error: String((e as Error).message ?? e).slice(0, 200) };
@@ -593,11 +964,41 @@ export class LLMClient {
   }
 
   private estCache = new Map<string, Estimate>();
+  private stepCache = new Map<string, WorkStep[]>();
+
+  /** Break a piece of work into ordered steps with minutes and difficulty, from the Canvas directions
+   *  and what the model knows (a story, a contest, a lab). Falls back to a template offline. */
+  async breakDown(t: Pick<Task, "course" | "title" | "description" | "comments" | "points" | "due_at" | "category">,
+    minutes: number, load: number, minStep = 15): Promise<{ steps: WorkStep[]; by: "model" | "template" }> {
+    const fallback = { steps: templateSteps(`${t.course} ${t.title}`, minutes, load, minStep), by: "template" as const };
+    if (minutes < minStep * 2 || !this.ready || isSmallModel(this.status.modelLabel ?? this.status.model)) return fallback;
+    const key = `${t.course}|${t.title}|${minutes}|${(t.description ?? "").slice(0, 160)}`;
+    const cached = this.stepCache.get(key);
+    if (cached) return { steps: cached, by: "model" };
+    try {
+      const res = await this.jsonCall(
+        "You break a high-school student's assignment into 2-5 ordered work steps they can each do in one sitting. " +
+        'Reply with JSON only: {"steps":[{"step":"<=8 words, starts with a verb, specific to THIS assignment","minutes":int,"load":1-5}]}. ' +
+        "Use the directions and what you know about the material (name the story, chapter, topic or skill). " +
+        "Order them the way the work is really done (read before writing, practice before self-testing). " +
+        `Minutes should add up to about ${minutes}; each step at least ${minStep}. load: 1 = routine, 3 = normal, 5 = hard thinking. ` +
+        "Never invent requirements that aren't implied; if the directions are missing, use the usual steps for this kind of work.",
+        `Course: ${t.course}\nAssignment: ${t.title}\nType: ${t.category}\nPoints: ${t.points ?? "?"}\nDue: ${t.due_at ?? "not set"}` +
+        `\nDirections: ${(t.description ?? "").slice(0, 1500) || "(none)"}` +
+        ((t.comments ?? []).length ? `\nTeacher comments: ${(t.comments ?? []).join(" | ").slice(0, 400)}` : ""),
+        400, "breakdown", BREAKDOWN_SCHEMA, [], "quick", this.engine, false);
+      const steps = checkSteps(res.value, minutes, minStep);
+      if (!steps) return fallback;
+      this.stepCache.set(key, steps);
+      return { steps, by: "model" };
+    } catch { return fallback; }
+  }
 
   /** Task Estimation Matrix entry. Falls back to the heuristic on any problem. */
   async estimate(t: Task, history: Task[] = [], grade?: Focus): Promise<Estimate> {
     const h = heuristicEstimate(t);
-    if (!this.ready) return h;
+    // a small model only echoes the quick guess and flattens the difficulty, so it isn't asked
+    if (!this.ready || isSmallModel(this.status.modelLabel ?? this.status.model)) return h;
     // the student's own corrected times, same course first, as calibration examples
     const past = history.filter((x) => x.id !== t.id && !isPianoItem(x) && x.human_minutes != null)
       .sort((a, b) => Number(b.course === t.course) - Number(a.course === t.course)).slice(0, 4);
@@ -640,60 +1041,95 @@ export class LLMClient {
 
   /** Turn a chat/voice message into tool calls plus a short spoken-style reply.
    *  The AI is the primary parser: every message goes to the model when one is loaded.
-   *  Rules are only a safety net when the model is unavailable, errors, or returns nothing usable. */
+   *  Rules are a fallback when the model is unavailable/errors, with a narrow repair for needless event-duration questions. */
   /** `calls` is what the app runs; `modelCalls` is the model alone. */
-  async command(text: string, state: State, now: Date, opts: { fallback?: boolean } = {}): Promise<{ calls: ToolCall[]; modelCalls: ToolCall[]; reply: string; thinking: string; via: "llm" | "rules" }> {
+  async command(text: string, state: State, now: Date, opts: { fallback?: boolean } = {}): Promise<{ calls: ToolCall[]; modelCalls: ToolCall[]; reply: string; thinking: string; via: "llm" | "rules" | "error" }> {
     const fallback = opts.fallback ?? true;
-    const rules = fallback ? ruleParse(text, now, state.buckets) : [];
+    const rules = fallback ? ruleParse(expandSlang(text, state.ai_notes), now, state.buckets) : [];
+    this.lastError = "";
+    this.lastUnusable = false;
+    this.lastRejected = 0;
+    this.lastUnread = "";
+    this.lastUsage = null;
+    this.lastNotice = "";
+    this.lastContext = null;
+    this.lastBy = "";
+    this.lastOnDevice = false;
+    this.lastRepairs = [];
+    this.lastSelfChecked = false;
+    this.lastTurn = null;
     if (!this.ready) return { calls: rules, modelCalls: [], reply: "", thinking: "", via: "rules" };
+    await this.refreshNative?.();
+    if (isSmallModel(this.status.modelLabel ?? this.status.model)) return this.smallCommand(text, state, now, rules);
+    const planning = isPlanningRequest(text);
+    const auto = !!MODELS.find((m) => m.id === this.status.model)?.deviceModel;
+    // several requests at once, or a long message, need the stronger model even when it isn't planning
+    const complex = !planning && (splitClauses(text).length >= 3 || text.length > 200);
     try {
-      const fixed = plannerSystem(state);
-      const bucketSummary = state.buckets.filter((b) => b.key !== SCHOOL).map((b) => `${b.key} ${Math.round(b.logged_minutes / 60 * 10) / 10}/${b.target_hours}h`).join(", ");
-      const dn = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-      const ends = Object.entries(state.rules.school_end_by_day ?? {}).map(([d, t]) => `${dn[+d]} ${t}`).join(", ");
-      const goalDays = Object.entries(state.rules.goal_days ?? {}).map(([k, ds]) => `${k} ${ds.map((d) => dn[d]).join("/")}`).join("; ");
-      const offDays = (state.rules.no_school_dates ?? []).filter((d) => d >= fmtDate(now)).join(", ");
-      const rulesSummary = `${offDays ? `no school on ${offDays}; ` : ""}school ${state.rules.school_days.map((d) => dn[d]).join("/")} ${state.rules.school_start}-${state.rules.school_end}${ends ? ` (out ${ends})` : ""}, ` +
-        `${state.rules.block_min}m blocks, ${state.rules.break_min}m breaks, dinner ${state.rules.dinner_start} (${state.rules.dinner_min}m), sleep ${state.rules.sleep_cutoff}` +
-        `${state.rules.rest_days?.length ? `, rest days ${state.rules.rest_days.map((d) => dn[d]).join("/")}` : ""}${goalDays ? `, goal days: ${goalDays}` : ""}`;
-      const savedMilestones = longRangeMilestones(state, now);
-      const context = `\n\nBackground (only to look up names, dates and what may move; act ONLY on the student's message):\n` +
-        `Now: ${now.toLocaleDateString("en-US", { weekday: "short" })} ${fmtDate(now)} ${now.toTimeString().slice(0, 5)}\n` +
-        `Dates: ${weekLine(now)}\n` +
-        `Rules: ${rulesSummary}\n` +
-        (bucketSummary ? `Buckets: ${bucketSummary}\n` : "") +
-        `Plan (same next 7 days shown in the Week calendar):\n${planLines(state, now, 7)}\n` +
-        `Open tasks:\n${relevantTasks(state, text, now, 15) || "(none)"}` +
-        (savedMilestones ? `\nSaved long-range milestones:\n${savedMilestones}` : "") +
-        ((state.grades ?? []).some((g) => !/\bpiano\b/i.test(g.course)) ? `\nGrades (weakest first): ${gradeLine(state, now)}` : "") +
-        ((state.flags ?? []).some((f) => f.status !== "dismissed" && !/\bpiano\b/i.test(`${f.course} ${f.title}`))
-          ? `\nZeros/missing: ${(state.flags ?? []).filter((f) => f.status !== "dismissed" && !/\bpiano\b/i.test(`${f.course} ${f.title}`)).slice(0, 4).map((f) => `${f.course}: ${f.title} (${f.kind === "zero" ? `0/${f.points}` : "missing"}${f.status === "planned" ? ", make-up planned" : ""})`).join("; ")}` : "") +
-        // Add current timer state if running
-        (state.timer.state !== "idle" ? `\nActive timer: ${state.timer.bucket ?? "Study"} ${state.timer.planned_min ? `(${state.timer.planned_min} min planned)` : ""}` : "") +
-        // Add momentum mode
-        (state.momentum ? `\nCurrent workload mode: ${state.momentum.mode}` : "");
-      const detailed = /\b(plan|planning|roadmap|timeline|colleges?|applications?|admissions?|career|months?|years?|long[- ]term|explain|compare|financial aid|scholarship|future|guidance|advice|what should|how can)\b/i.test(text);
-      // Send more history for better context (12 turns instead of 6)
-      const historyForModel = this.chatHistory.slice(-12);
-      let res = await this.jsonCall(fixed + context, text, detailed ? 1800 : 900, fixed, PLANNER_SCHEMA, historyForModel);
-      if (res.value == null && !res.raw.trim().startsWith("{")) {
-        // the model thought out loud instead of answering: ask once more, strictly
-        const again = await this.jsonCall(fixed + context, text, detailed ? 1800 : 900, fixed, PLANNER_SCHEMA,
-          [...historyForModel, { role: "user", content: text }, { role: "assistant", content: res.raw.slice(0, 600) },
-            { role: "user", content: 'That was not JSON. Reply now with ONLY the JSON object {"calls":[...],"reply":"..."} for my message above.' }]);
+      const fixed = plannerSystem(state, text);
+      const depth: Depth = planning ? "long" : "quick";
+      const budget = BUDGETS[this.native ? "relay" : "browser"][depth];
+      const history = fitHistory(this.chatHistory, budget.history);
+      const fitted = fitContext(contextSections(state, text, now, planning, history.earlier), budget.context);
+      this.lastContext = { ...fitted, depth, history: history.recent.reduce((n, m) => n + estimateTokens(m.content), 0) };
+      const context = `\n\nBackground (only to look up names, dates and what may move; act ONLY on the student's message):\n${fitted.text}`;
+      const historyForModel = history.recent;
+      const purpose = planning || complex ? "plan" : "quick";
+      const maxOut = planning || complex ? 1800 : 900;
+      this.lastTurn = { system: fixed + context, fixed, history: historyForModel, purpose, maxOut };
+      let res = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, historyForModel, purpose);
+      if (res.value == null) {
+        // the model thought out loud, returned empty, or wrote invalid JSON: ask once more, strictly
+        const rawSnippet = res.raw.trim().slice(0, 600);
+        const retryHistory = rawSnippet
+          ? [...historyForModel, { role: "user" as const, content: text }, { role: "assistant" as const, content: rawSnippet },
+              { role: "user" as const, content: 'That was not valid JSON. Reply now with ONLY the JSON object {"calls":[...],"reply":"..."} for my message above.' }]
+          : historyForModel;
+        const again = await this.jsonCall(fixed + context, rawSnippet ? text : `${text}\n\nReply with ONLY a valid JSON object {"calls":[...],"reply":"..."}.`,
+          maxOut, fixed, PLANNER_SCHEMA, retryHistory, purpose);
         if (again.value != null) res = again;
+      } else {
+        const v0 = res.value as { calls?: unknown; reply?: unknown };
+        const r0 = typeof v0?.reply === "string" ? v0.reply : "";
+        if (Array.isArray(v0?.calls) && v0.calls.length === 0 && !isQuestion(text.trim().toLowerCase()) &&
+          /\b(done|added|moved|scheduled|removed|deleted|updated|cleared|saved|approved|sent|set|changed)\b/i.test(r0)) {
+          const retryHistory = [...historyForModel,
+            { role: "user" as const, content: text },
+            { role: "assistant" as const, content: JSON.stringify(v0).slice(0, 600) },
+            { role: "user" as const, content: 'Your reply claimed a change, but "calls" was []. Emit the actual tool calls in {"calls":[...],"reply":"..."} now.' }];
+          const again = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, retryHistory, purpose);
+          if (again.value != null && Array.isArray((again.value as { calls?: unknown }).calls) && (again.value as { calls: unknown[] }).calls.length > 0) {
+            res = again;
+          }
+        }
+      }
+      // Auto: when the quick model's answer can't be used, the stronger one gets one try
+      const unusable = (r: typeof res) => {
+        const v = r.value as { calls?: unknown } | null;
+        return v == null || (Array.isArray(v.calls) && v.calls.length > 0 && !validateCalls(v.calls).length);
+      };
+      let escalated = false;
+      if (auto && purpose === "quick" && !this.lastNotice && !this.paidPausedUntil && unusable(res)) {
+        const strong = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, historyForModel, "plan");
+        if (!unusable(strong)) { res = strong; escalated = true; }
       }
       this.lastUnusable = false;
+      if (auto) {
+        const used = (this.lastUsage as Usage | null)?.model ?? "";
+        const name = MODELS.find((m) => m.relayModel && !m.planModel && used.startsWith(m.relayModel))?.label ?? used;
+        this.lastBy = `${name}${escalated ? " (Luna's answer didn't work)" : complex ? " (several requests at once)" : ""}`;
+      }
       const j = res.value as { calls?: unknown; reply?: unknown } | null;
       const proposed = Array.isArray(j?.calls) ? j.calls.length : 0;
       let raw = validateCalls(j?.calls ?? []);
       this.lastRejected = Math.max(0, proposed - raw.length);
+      this.lastUnread = this.lastRejected && Array.isArray(j?.calls) ? JSON.stringify(j.calls).slice(0, 600) : "";
       if (!raw.length) raw = validateCalls(salvageCalls(res.raw));
       let reply = typeof j?.reply === "string" ? j.reply.slice(0, 6000) : "";
       if (!reply && res.raw) {
         // The model ignored "JSON only" and wrote prose. That prose is still the answer —
         // salvage it instead of showing the student a canned "I didn't catch that".
-        const cleaned = res.raw.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+        const cleaned = res.raw.replace(/<think>[\s\S]*?(?:<\/think>|$)/g, "").trim();
         if (cleaned && !cleaned.startsWith("{")) reply = salvageProse(cleaned);
         // an echo of the request or leftover narration is not an answer
         if (/^(?:the (?:student|user)|we (?:need|have)|let me|i need to|(?:ok(?:ay)?|so),? )/i.test(reply) || reply.includes(`"${text}"`)) {
@@ -703,17 +1139,128 @@ export class LLMClient {
       }
       // The model is the only parser. Rules are used ONLY when no model is loaded or the call throws —
       // never merged into a model turn, so what the AI decided is exactly what runs.
-      const modelCalls = raw.slice(0, 8);
-      const calls = modelCalls;
-      this.chatHistory.push({ role: "user", content: text });
-      if (reply || calls.length) {
-        this.chatHistory.push({ role: "assistant", content: (reply || calls.map((c) => c.tool).join(", ")).slice(0, 3000) });
+      let modelCalls = raw.slice(0, 16);
+      // a weekly-hours goal used for a session on a day belongs on the calendar
+      const rep = repairCalls(text, modelCalls, now, state);
+      modelCalls = rep.calls;
+      this.lastRepairs = rep.fixed;
+      const durationQuestion = modelCalls.length === 1 && modelCalls[0].tool === "ask_user"
+        && /(?:how long|duration|what time.*end|when.*end|end time)/i.test(String(modelCalls[0].args.question ?? ""));
+      if (durationQuestion && rules.length === 1 && rules[0].tool === "add_event" && rules[0].args.end == null) {
+        modelCalls = rules;
+        reply = "";
+        this.lastRepairs.push("used the documented 2-hour default for a clearly timed event");
       }
-      this.saveHistory();
-      return { calls, modelCalls, reply, thinking: res.thinking, via: reply || modelCalls.length ? "llm" : "rules" };
+      // the reply says something was done that no call does: ask once for the missing calls
+      const missing = ungroundedClaims(reply, modelCalls.map((c) => c.tool));
+      if (missing.length && !modelCalls.some((c) => c.tool === "ask_user")) {
+        const checkHistory = [...historyForModel, { role: "user" as const, content: text },
+          { role: "assistant" as const, content: JSON.stringify({ calls: modelCalls, reply }).slice(0, 1500) },
+          { role: "user" as const, content: `Your reply says you ${missing.join(" and ")}, but none of your calls does that. Reply again with the complete JSON {"calls":[...],"reply":"..."} for my message above: include the calls that really do every part (for example remember, set_goal_days, plan_work, set_habit, block_time), and say plainly if a part can't be done.` }];
+        const again = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, checkHistory, purpose);
+        const v = again.value as { calls?: unknown; reply?: unknown } | null;
+        const calls2 = repairCalls(text, validateCalls(v?.calls ?? []).slice(0, 16), now, state).calls;
+        const reply2 = typeof v?.reply === "string" ? v.reply.slice(0, 6000) : "";
+        if (calls2.length && ungroundedClaims(reply2, calls2.map((c) => c.tool)).length < missing.length) {
+          modelCalls = calls2;
+          reply = reply2;
+          this.lastSelfChecked = true;
+        }
+      }
+      const calls = modelCalls;
+      if (reply || calls.length) {
+        this.chatHistory.push(
+          { role: "user", content: text },
+          { role: "assistant", content: (reply || calls.map((c) => c.tool).join(", ")).slice(0, 3000) },
+        );
+        this.saveHistory();
+      }
+      if (!reply && !modelCalls.length) {
+        this.lastUnusable = true;
+      }
+      return { calls, modelCalls, reply, thinking: res.thinking, via: reply || modelCalls.length || this.lastUnusable ? "llm" : "rules" };
     } catch (e) {
-      return { calls: rules, modelCalls: [], reply: rules.length ? "" : `AI error: ${String((e as Error).message ?? e).slice(0, 200)}`, thinking: "", via: "rules" };
+      this.lastError = String((e as Error).message ?? e).slice(0, 240);
+      if (auto) {
+        const local = await this.deviceCommand(text, state, now);
+        if (local) return local;
+      }
+      return { calls: rules, modelCalls: [], reply: "", thinking: "", via: "rules" };
     }
+  }
+
+  /** One follow-up for the same message: the model sees what its calls really did and may fix them. */
+  async repair(text: string, state: State, now: Date, tried: { calls: ToolCall[]; reply: string }, note: string): Promise<{ calls: ToolCall[]; reply: string } | null> {
+    const turn = this.lastTurn;
+    if (!turn || !this.ready) return null;
+    this.lastTurn = null; // at most one
+    try {
+      const res = await this.jsonCall(turn.system, text, turn.maxOut, turn.fixed, PLANNER_SCHEMA, [...turn.history,
+        { role: "user", content: text }, { role: "assistant", content: JSON.stringify(tried).slice(0, 1500) },
+        { role: "user", content: note }], turn.purpose);
+      const v = res.value as { calls?: unknown; reply?: unknown } | null;
+      if (!v) return null;
+      const calls = repairCalls(text, validateCalls(v.calls ?? []).slice(0, 16), now, state).calls;
+      return { calls, reply: typeof v.reply === "string" ? v.reply.slice(0, 6000) : "" };
+    } catch { return null; }
+  }
+
+  /** After OpenRouter fails, use the on-device model only if it can safely handle every part. */
+  private async deviceCommand(text: string, state: State, now: Date):
+    Promise<{ calls: ToolCall[]; modelCalls: ToolCall[]; reply: string; thinking: string; via: "llm" } | null> {
+    const parts = splitClauses(text).length;
+    const distrusted = new Set(this.distrusted);
+    const trusted = (calls: ToolCall[]) => !calls.some((c) => distrusted.has(c.tool));
+    const open = state.tasks.filter((t) => t.status === "open" && !isPianoItem(t));
+    const found = (c: ToolCall) => typeof c.args.task_query !== "string" || matchTasks(c.args.task_query, open).length > 0;
+    if (!this.deviceEngine) return null;
+    try {
+      const plan = await smallPlan(async (system, user, schema, max) =>
+        (await this.jsonCall(system, user, max, system, schema, [], "quick", this.deviceEngine, false)).value, text, state, now);
+      if (!plan.rejected && plan.calls.length >= parts && trusted(plan.calls) && plan.calls.every(found)) {
+        const calls = plan.calls.slice(0, 8);
+        this.lastBy = "LFM3 on this device (OpenRouter backup)";
+        this.lastOnDevice = true;
+        this.chatHistory.push({ role: "user", content: text }, { role: "assistant", content: calls.map((c) => c.tool).join(", ") });
+        this.saveHistory();
+        return { calls, modelCalls: calls, reply: "", thinking: "", via: "llm" };
+      }
+    } catch { /* no local answer; report the relay error */ }
+    return null;
+  }
+
+  /** Small models get help: the built-in rules take what they fully understand (instant and exact),
+   *  and the model takes the rest through two short constrained steps (see smallModel.ts). */
+  private async smallCommand(text: string, state: State, now: Date, rules: ToolCall[]):
+    Promise<{ calls: ToolCall[]; modelCalls: ToolCall[]; reply: string; thinking: string; via: "llm" | "rules" }> {
+    const done = (calls: ToolCall[], reply: string, via: "llm" | "rules") => {
+      this.chatHistory.push({ role: "user", content: text },
+        { role: "assistant", content: (reply || calls.map((c) => c.tool).join(", ") || "no change").slice(0, 3000) });
+      this.saveHistory();
+      return { calls, modelCalls: via === "llm" ? calls : [], reply, thinking: "", via };
+    };
+    // every part of the message was understood by a rule: no need to ask the model
+    if (rules.length && (rules.length >= splitClauses(text).length || rules.some((c) => c.tool === "plan_work"))) return done(rules, "", "rules");
+    const think = this.thinking;
+    this.thinking = false;
+    try {
+      const plan = await smallPlan(async (system, user, schema, max) =>
+        (await this.jsonCall(system, user, max, system, schema, [])).value, text, state, now);
+      this.lastRejected = plan.rejected;
+      if (plan.calls.length) return done(plan.calls.slice(0, 8), "", "llm");
+      if (rules.length) return done(rules, "", "rules");
+      if (plan.question) {
+        const j = (await this.jsonCall(
+          COACH + " Answer in at most 4 short sentences using only this plan. " +
+          `Never claim you changed anything. Reply as JSON {"reply":"..."}.\nStudent's goals:\n${goalLines(state, 6) || "(none saved)"}\nPlan:\n${planLines(state, now, 3).slice(0, 2500)}`,
+          text, 300, "small-answer", { type: "object", properties: { reply: { type: "string" } }, required: ["reply"] }, [])).value as { reply?: unknown } | null;
+        return done([], typeof j?.reply === "string" ? j.reply.slice(0, 1200) : "", "llm");
+      }
+      return done([], "", "llm");
+    } catch (e) {
+      this.lastError = String((e as Error).message ?? e).slice(0, 240);
+      return { calls: rules, modelCalls: [], reply: "", thinking: "", via: "rules" };
+    } finally { this.thinking = think; }
   }
 
   /** Free-form answer grounded on data (e.g. Canvas results). Returns "" without the model. */

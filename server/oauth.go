@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,30 +21,15 @@ import (
 // Standard MCP OAuth 2.1 + PKCE (S256) + Dynamic Client Registration (RFC 7591 / 8414 / 9728)
 // so Google Gemini web chat and other OAuth-only MCP clients can connect cleanly.
 
-type oauthClient struct {
-	ClientID     string
-	RedirectURIs []string
-}
-
 type oauthCode struct {
-	ClientID    string
 	RedirectURI string
 	Challenge   string
-	Method      string
 	ExpiresAt   time.Time
 }
 
 type oauthStore struct {
-	mu      sync.Mutex
-	clients map[string]oauthClient
-	codes   map[string]oauthCode
-}
-
-func newOAuthStore() *oauthStore {
-	return &oauthStore{
-		clients: map[string]oauthClient{},
-		codes:   map[string]oauthCode{},
-	}
+	mu    sync.Mutex
+	codes map[string]oauthCode
 }
 
 func externalBaseURL(r *http.Request) string {
@@ -61,10 +47,37 @@ func externalBaseURL(r *http.Request) string {
 func (s *Server) signOAuthToken(kind string, ttl time.Duration) string {
 	exp := time.Now().Add(ttl).Unix()
 	msg := fmt.Sprintf("%s.%d", kind, exp)
+	return msg + "." + s.oauthSig(msg)
+}
+
+func (s *Server) oauthSig(msg string) string {
 	mac := hmac.New(sha256.New, []byte(s.cfg.Token))
 	_, _ = mac.Write([]byte(msg))
-	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return msg + "." + sig
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// oauthClientID carries the registered redirect URIs itself, signed, so nothing is stored
+// and registrations survive restarts.
+func (s *Server) oauthClientID(redirectURIs []string) string {
+	raw, _ := json.Marshal(redirectURIs)
+	msg := "mcp-" + base64.RawURLEncoding.EncodeToString(raw)
+	return msg + "." + s.oauthSig(msg)
+}
+
+// oauthRedirectOK reports whether clientID was registered here with exactly this redirect URI.
+func (s *Server) oauthRedirectOK(clientID, redirectURI string) bool {
+	msg, sig, ok := strings.Cut(clientID, ".")
+	if !ok || !strings.HasPrefix(msg, "mcp-") || subtle.ConstantTimeCompare([]byte(sig), []byte(s.oauthSig(msg))) != 1 {
+		return false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(msg, "mcp-"))
+	var uris []string
+	return err == nil && json.Unmarshal(raw, &uris) == nil && slices.Contains(uris, redirectURI)
+}
+
+func validRedirectURI(uri string) bool {
+	u, err := url.Parse(uri)
+	return err == nil && u.Host != "" && u.Fragment == "" && (u.Scheme == "https" || u.Scheme == "http" && loopbackHost(u.Host))
 }
 
 func (s *Server) verifyOAuthToken(tok, wantKind string) bool {
@@ -80,20 +93,7 @@ func (s *Server) verifyOAuthToken(tok, wantKind string) bool {
 		return false
 	}
 	msg := parts[0] + "." + parts[1]
-	mac := hmac.New(sha256.New, []byte(s.cfg.Token))
-	_, _ = mac.Write([]byte(msg))
-	wantSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return subtle.ConstantTimeCompare([]byte(parts[2]), []byte(wantSig)) == 1
-}
-
-func (s *Server) verifyTokenOrOAuth(got string) bool {
-	if s.cfg.Token == "" {
-		return true
-	}
-	if subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1 {
-		return true
-	}
-	return s.verifyOAuthToken(got, "oat")
+	return subtle.ConstantTimeCompare([]byte(parts[2]), []byte(s.oauthSig(msg))) == 1
 }
 
 func (s *Server) oauthProtectedResourceHTTP(w http.ResponseWriter, r *http.Request) {
@@ -116,6 +116,7 @@ func (s *Server) oauthServerMetadataHTTP(w http.ResponseWriter, r *http.Request)
 		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none", "client_secret_post"},
+		"scopes_supported":                      []string{"mcp:tools", "mcp:resources", "mcp:prompts"},
 	})
 }
 
@@ -128,10 +129,13 @@ func (s *Server) oauthRegisterHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "redirect_uris required")
 		return
 	}
-	cid := "mcp-" + s.newID()
-	s.oauth.mu.Lock()
-	s.oauth.clients[cid] = oauthClient{ClientID: cid, RedirectURIs: in.RedirectURIs}
-	s.oauth.mu.Unlock()
+	for _, uri := range in.RedirectURIs {
+		if !validRedirectURI(uri) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri"})
+			return
+		}
+	}
+	cid := s.oauthClientID(in.RedirectURIs)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"client_id":                  cid,
 		"client_name":                in.ClientName,
@@ -151,6 +155,10 @@ func (s *Server) renderOAuthAuthorizePage(w http.ResponseWriter, status int, cli
 		fields = `<input type="text" name="username" placeholder="Username" autocomplete="username" required autofocus>
 <input type="password" name="password" placeholder="Password" autocomplete="current-password" required>`
 	}
+	host := redirectURI
+	if u, err := url.Parse(redirectURI); err == nil {
+		host = u.Host
+	}
 	errHTML := ""
 	if errMsg != "" {
 		errHTML = fmt.Sprintf(`<p style="color:#b91c1c;background:#fee2e2;padding:10px 12px;border-radius:10px;font-size:14px;margin:0 0 12px">%s</p>`, html.EscapeString(errMsg))
@@ -161,7 +169,7 @@ func (s *Server) renderOAuthAuthorizePage(w http.ResponseWriter, status int, cli
 .card{background:#fff;padding:24px;border-radius:18px;box-shadow:0 8px 28px rgba(40,30,90,.08)}
 input{width:100%%;box-sizing:border-box;padding:10px 12px;margin:8px 0;border:1px solid #ccc;border-radius:10px;font-size:15px}
 button{width:100%%;margin-top:8px;padding:11px;border:0;border-radius:12px;background:#7c5cff;color:#fff;font-weight:700;font-size:15px;cursor:pointer}</style></head>
-<body><div class="card"><h2>Authorize Study Flow</h2><p>%s</p>%s
+<body><div class="card"><h2>Authorize Study Flow</h2><p>%s</p><p>You will be sent back to <b>%s</b>. Stop here if you don't know it.</p>%s
 <form method="POST" action="/oauth/authorize">
 <input type="hidden" name="client_id" value="%s">
 <input type="hidden" name="redirect_uri" value="%s">
@@ -170,63 +178,70 @@ button{width:100%%;margin-top:8px;padding:11px;border:0;border-radius:12px;backg
 <input type="hidden" name="code_challenge_method" value="%s">
 %s
 <button type="submit">Sign in &amp; Approve access</button></form></div></body></html>`,
-		html.EscapeString(subtitle), errHTML,
+		html.EscapeString(subtitle), html.EscapeString(host), errHTML,
 		html.EscapeString(clientID), html.EscapeString(redirectURI), html.EscapeString(state),
 		html.EscapeString(challenge), html.EscapeString(method), fields)
 	_, _ = io.WriteString(w, page)
 }
 
 func (s *Server) oauthAuthorizeHTTP(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	clientID := q.Get("client_id")
-	redirectURI := q.Get("redirect_uri")
-	state := q.Get("state")
-	challenge := q.Get("code_challenge")
-	method := q.Get("code_challenge_method")
-
+	if err := r.ParseForm(); err != nil {
+		httpError(w, http.StatusBadRequest, "bad form")
+		return
+	}
+	clientID := r.FormValue("client_id")
+	redirectURI := r.FormValue("redirect_uri")
+	state := r.FormValue("state")
+	challenge := r.FormValue("code_challenge")
+	method := r.FormValue("code_challenge_method")
+	if !s.oauthRedirectOK(clientID, redirectURI) {
+		httpError(w, http.StatusBadRequest, "unknown client or redirect address; remove this connection and add it again")
+		return
+	}
+	if challenge == "" || method != "S256" {
+		httpError(w, http.StatusBadRequest, "PKCE with S256 is required")
+		return
+	}
 	if r.Method == http.MethodGet {
 		s.renderOAuthAuthorizePage(w, http.StatusOK, clientID, redirectURI, state, challenge, method, "")
 		return
 	}
 
-	if err := r.ParseForm(); err != nil {
-		httpError(w, http.StatusBadRequest, "bad form")
-		return
-	}
-	clientID = r.FormValue("client_id")
-	redirectURI = r.FormValue("redirect_uri")
-	state = r.FormValue("state")
-	challenge = r.FormValue("code_challenge")
-	method = r.FormValue("code_challenge_method")
-
 	useLogin := s.cfg.RelayUser != "" && s.cfg.RelayPass != ""
 	tok := strings.TrimSpace(r.FormValue("relay_token"))
-	tokenOK := s.cfg.Token == "" || (tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.Token)) == 1)
-	if useLogin {
-		user := strings.TrimSpace(r.FormValue("username"))
-		pass := r.FormValue("password")
-		uOK := subtle.ConstantTimeCompare([]byte(user), []byte(s.cfg.RelayUser)) == 1
-		pOK := subtle.ConstantTimeCompare([]byte(pass), []byte(s.cfg.RelayPass)) == 1
-		if !(uOK && pOK) && !(tok != "" && tokenOK) {
-			s.renderOAuthAuthorizePage(w, http.StatusUnauthorized, clientID, redirectURI, state, challenge, method, "Invalid username or password.")
-			return
+	ok, wait := s.login.try(s.clock(), func() bool {
+		tokenOK := tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.cfg.Token)) == 1
+		if useLogin {
+			return tokenOK || s.passwordOK(r.FormValue("username"), r.FormValue("password"))
 		}
-	} else if !tokenOK {
-		s.renderOAuthAuthorizePage(w, http.StatusUnauthorized, clientID, redirectURI, state, challenge, method, "Invalid relay token.")
+		return tokenOK || s.cfg.Token == ""
+	})
+	if !ok {
+		status, msg := http.StatusUnauthorized, "Invalid relay token."
+		if useLogin {
+			msg = "Invalid username or password."
+		}
+		if wait {
+			status, msg = http.StatusTooManyRequests, tooManyTries
+		}
+		s.renderOAuthAuthorizePage(w, status, clientID, redirectURI, state, challenge, method, msg)
 		return
 	}
 	u, err := url.Parse(redirectURI)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+	if err != nil {
 		httpError(w, http.StatusBadRequest, "invalid redirect_uri")
 		return
 	}
 	code := "code-" + s.newID() + s.newID()
 	s.oauth.mu.Lock()
+	for k, c := range s.oauth.codes {
+		if time.Now().After(c.ExpiresAt) {
+			delete(s.oauth.codes, k)
+		}
+	}
 	s.oauth.codes[code] = oauthCode{
-		ClientID:    clientID,
 		RedirectURI: redirectURI,
 		Challenge:   challenge,
-		Method:      method,
 		ExpiresAt:   time.Now().Add(5 * time.Minute),
 	}
 	s.oauth.mu.Unlock()
@@ -241,16 +256,33 @@ func (s *Server) oauthAuthorizeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) oauthTokenHTTP(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		httpError(w, http.StatusBadRequest, "bad form")
-		return
+	var grant, code, redirectURI, verifier, rt string
+	if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+		var in struct {
+			GrantType    string `json:"grant_type"`
+			Code         string `json:"code"`
+			RedirectURI  string `json:"redirect_uri"`
+			CodeVerifier string `json:"code_verifier"`
+			RefreshToken string `json:"refresh_token"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in); err != nil {
+			httpError(w, http.StatusBadRequest, "bad json")
+			return
+		}
+		grant, code, redirectURI, verifier, rt = in.GrantType, in.Code, in.RedirectURI, in.CodeVerifier, in.RefreshToken
+	} else {
+		if err := r.ParseForm(); err != nil {
+			httpError(w, http.StatusBadRequest, "bad form")
+			return
+		}
+		grant = r.FormValue("grant_type")
+		code = r.FormValue("code")
+		redirectURI = r.FormValue("redirect_uri")
+		verifier = r.FormValue("code_verifier")
+		rt = r.FormValue("refresh_token")
 	}
-	grant := r.FormValue("grant_type")
 	switch grant {
 	case "authorization_code":
-		code := r.FormValue("code")
-		redirectURI := r.FormValue("redirect_uri")
-		verifier := r.FormValue("code_verifier")
 
 		s.oauth.mu.Lock()
 		c, ok := s.oauth.codes[code]
@@ -263,24 +295,17 @@ func (s *Server) oauthTokenHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
 		}
-		if c.RedirectURI != "" && redirectURI != "" && c.RedirectURI != redirectURI {
+		if c.RedirectURI != redirectURI {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
 		}
-		if c.Challenge != "" {
-			if c.Method != "" && c.Method != "S256" {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
-				return
-			}
-			sum := sha256.Sum256([]byte(verifier))
-			got := base64.RawURLEncoding.EncodeToString(sum[:])
-			if subtle.ConstantTimeCompare([]byte(got), []byte(c.Challenge)) != 1 {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
-				return
-			}
+		sum := sha256.Sum256([]byte(verifier))
+		got := base64.RawURLEncoding.EncodeToString(sum[:])
+		if subtle.ConstantTimeCompare([]byte(got), []byte(c.Challenge)) != 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			return
 		}
 	case "refresh_token":
-		rt := r.FormValue("refresh_token")
 		if !s.verifyOAuthToken(rt, "ort") {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
@@ -295,5 +320,6 @@ func (s *Server) oauthTokenHTTP(w http.ResponseWriter, r *http.Request) {
 		"refresh_token": s.signOAuthToken("ort", 90*24*time.Hour),
 		"token_type":    "Bearer",
 		"expires_in":    30 * 24 * 3600,
+		"scope":         "mcp:tools mcp:resources mcp:prompts",
 	})
 }

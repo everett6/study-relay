@@ -2,39 +2,60 @@ import "./styles.css";
 import type { Block, InboxItem, State, Task } from "./core/types";
 import { SCHOOL } from "./core/types";
 import { addDays, fmtDate, fmtLocal, hm12, minutesBetween, parseLocal, startOfDay } from "./core/time";
-import { fixedSpans, REVIEW } from "./core/schedule";
+import { cushion, customTitle, fixedSpans, isPianoItem, REVIEW } from "./core/schedule";
 import { DEFAULT_TARGET, subjectFocus, type FocusLevel } from "./core/grades";
 import { Store, api, httpTransport } from "./core/store";
 import { fetchGrades, mergeTasks, proxyFetcher, syncCanvas, syncICS } from "./core/canvas";
-import { LLMClient, MODELS, checkWebGPU, type LLMStatus } from "./ai/llmClient";
+import { DEVICE_OK, LLMClient, MODELS, checkWebGPU, contextSections, type LLMStatus } from "./ai/llmClient";
+import { BUDGETS, MCP_SAID, fitContext, goalPace, trendLines, type Depth } from "./ai/context";
 import { rankOpenRouterFreeModels, type OpenRouterFreeModel } from "./ai/openRouterModels";
 import { TASK_TYPE } from "./ai/heuristics";
 import { CfCScheduler } from "./ai/cfcScheduler";
 import { MODE_COPY, recentRecord } from "./ai/momentum";
-import { Engine, uid, type Reply } from "./app/engine";
+import { Engine, TRACE_ACTIONS, uid, type Reply } from "./app/engine";
+import { EFFORT_IMPACT, QUADRANT, rankTasks, type Quadrant, type TaskRank } from "./core/matrix";
+import { checkRange, hmAdd } from "./app/blocks";
 import { Voice, speechSupported } from "./app/voice";
 import { extractItems, fileFromClipboard, readImage, type Found } from "./app/screenshot";
 import { ICON, confetti, confirmSheet, h, ring, sheet, svg, toast } from "./app/dom";
+import { TRACKS, currentDay, dayLink, doneDays, driveFolderUrl, phaseOf, roadmapUrl, setDone, trackFor, type Track, type TrackDay } from "./core/tracks";
 
-type View = "today" | "week" | "tasks" | "inbox";
+type View = "today" | "week" | "board" | "tasks" | "inbox";
 
 const store = new Store(httpTransport());
 let llmStatus: LLMStatus;
 let relayModelName = "";
+let relayFallbackActive = false;
 let modelSheetRefresh: (() => void) | null = null;
 const llm = new LLMClient((s) => { llmStatus = s; renderModelChip(); modelSheetRefresh?.(); });
 llmStatus = llm.status;
 const engine = new Engine(store, llm);
 const voice = new Voice();
 let view: View = (location.hash.slice(1) as View) || "today";
-if (!["today", "week", "tasks", "inbox"].includes(view)) view = "today";
+if (!["today", "week", "board", "tasks", "inbox"].includes(view)) view = "today";
 let lastView: View | null = null;
+let lastRenderedRevision = -1;
 let integrations: Record<string, unknown> = {};
 
-const COLORS: Record<string, string> = { AIME: "violet", USAAIO: "blue", RESEARCH: "green", ACT: "orange", PHYSICS: "pink", SELF: "teal", [SCHOOL]: "teal" };
+const COLORS: Record<string, string> = { AIME: "violet", USAAIO: "blue", RESEARCH: "green", ACT: "orange", PHYSICS: "pink", [SCHOOL]: "teal" };
 const color = (b: Pick<Block, "bucket">) => COLORS[b.bucket] ?? "teal";
 const mins = (b: Block) => Math.round((parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000);
 const now = () => engine.clock();
+let askInFlight = false;
+
+function updateAskPrompts() {
+  const prompts = document.getElementById("ask-prompts");
+  const input = document.getElementById("ask") as HTMLInputElement | null;
+  if (prompts && input) prompts.hidden = input.value.trim().length > 0;
+}
+
+function setAskPrompt(prompt: string) {
+  const input = document.getElementById("ask") as HTMLInputElement | null;
+  if (!input) return;
+  input.value = prompt;
+  updateAskPrompts();
+  input.focus();
+}
 
 // ------------------------------------------------------------------ shell
 const app = document.getElementById("app")!;
@@ -43,50 +64,143 @@ app.append(
     h("div", { class: "hello" }, h("div", { class: "greet", id: "greet" }), h("div", { class: "date", id: "date" })),
     h("div", { class: "top-actions" },
       h("span", { class: "sync-dot", id: "sync", title: "Sync status" }),
+      h("button", { class: "icon-btn", id: "music-btn", "aria-label": "Focus Music (Spotify)", title: "Focus Music (Spotify)", onclick: () => toggleSpotifyDock() }, svg(ICON.music)),
       h("button", { class: "chip model", id: "model-chip", onclick: openModelSheet }),
       h("button", { class: "icon-btn", "aria-label": "Settings", onclick: openSettings }, svg(ICON.gear)))),
   h("nav", { class: "tabs", "aria-label": "Views" },
-    ...([["today", "Today", ICON.sun], ["week", "Week", ICON.week], ["tasks", "Tasks", ICON.tasks], ["inbox", "Inbox", ICON.inbox]] as const)
+    ...([["today", "Today", ICON.sun], ["week", "Week", ICON.week], ["board", "Board", ICON.board], ["tasks", "Tasks", ICON.tasks], ["inbox", "Inbox", ICON.inbox]] as const)
       .map(([k, label, ico]) => h("button", { class: "tab", type: "button", "data-view": k, "aria-label": label, onclick: () => go(k) }, svg(ico), h("span", null, label),
         k === "inbox" ? h("b", { class: "badge", id: "inbox-badge" }) : null))),
   h("main", { id: "view", tabindex: "-1" }),
   h("div", { class: "dock" },
     h("div", { id: "thinking-box", hidden: true, role: "status", "aria-live": "polite" }),
+    h("div", { id: "attach-box", hidden: true }),
+    h("div", { class: "ask-prompts", id: "ask-prompts", "aria-label": "Try asking" },
+      ...["What's due this week?", "What should I work on next?", "Help me plan my week"]
+        .map((prompt) => h("button", {
+          type: "button",
+          class: "ask-prompt",
+          onclick: () => setAskPrompt(prompt),
+        }, prompt))),
     h("form", { class: "ask", onsubmit: (e: Event) => { e.preventDefault(); void ask(); } },
-      h("button", { type: "button", class: "icon-btn", "aria-label": "Add a screenshot", title: "Screenshot (or paste one anywhere)", onclick: pickImage }, svg(ICON.camera)),
-      h("input", { id: "ask", placeholder: "Ask or tell me anything… “banquet at 7 tonight”", autocomplete: "off", "aria-label": "Message" }),
+      h("button", { type: "button", class: "icon-btn", "aria-label": "Attach an image", title: "Attach an image (or paste / drag one in)", onclick: pickImage }, svg(ICON.camera)),
+      h("input", { id: "ask", placeholder: "Ask your coach or tell it what to change…", autocomplete: "off", "aria-label": "Message", oninput: updateAskPrompts }),
       h("button", { type: "button", class: "icon-btn mic", "aria-label": "Voice mode", title: "Talk to it", onclick: openVoice }, svg(ICON.mic)),
       h("button", { type: "submit", class: "icon-btn send", "aria-label": "Send" }, svg(ICON.send)))),
+  h("div", { id: "spotify-dock", class: "spotify-dock card", hidden: true, "aria-label": "Focus Music" }),
   h("div", { id: "toasts", "aria-live": "polite" }),
   h("div", { id: "overlay" }),
   h("input", { type: "file", id: "file", accept: "image/*", hidden: true, onchange: (e: Event) => {
-    const f = (e.target as HTMLInputElement).files?.[0]; if (f) void handleImage(f); (e.target as HTMLInputElement).value = "";
+    const f = (e.target as HTMLInputElement).files?.[0]; if (f) attachImage(f); (e.target as HTMLInputElement).value = "";
   } }),
 );
 
+const SPOTIFY_PRESETS: readonly [string, string][] = [
+  ["Lofi", "https://open.spotify.com/playlist/37i9dQZF1DWWQRwui0ExPn"],
+  ["Deep Focus", "https://open.spotify.com/playlist/37i9dQZF1DWZeKCadgRdKQ"],
+  ["Classical", "https://open.spotify.com/playlist/37i9dQZF1DX8NTLI22lK6Q"],
+  ["Ambient", "https://open.spotify.com/playlist/37i9dQZF1DX3Ogo9pFvBkY"],
+];
+
+function toSpotifyEmbed(raw: string): string | null {
+  const s = raw.trim();
+  const uri = /^spotify:(playlist|album|track|artist|episode|show):([A-Za-z0-9]+)/i.exec(s);
+  if (uri) return `https://open.spotify.com/embed/${uri[1].toLowerCase()}/${uri[2]}?utm_source=generator&theme=0`;
+  const url = /open\.spotify\.com\/(?:intl-[a-z-]+\/)?(playlist|album|track|artist|episode|show)\/([A-Za-z0-9]+)/i.exec(s);
+  if (url) return `https://open.spotify.com/embed/${url[1].toLowerCase()}/${url[2]}?utm_source=generator&theme=0`;
+  return null;
+}
+
+let spotifyReady = false;
+function initSpotifyDock() {
+  if (spotifyReady) return;
+  spotifyReady = true;
+  const dock = document.getElementById("spotify-dock")!;
+  const saved = localStorage.getItem("relay_spotify_url") || SPOTIFY_PRESETS[0][1];
+  const frame = h("iframe", {
+    title: "Spotify Focus Player",
+    src: toSpotifyEmbed(saved) ?? toSpotifyEmbed(SPOTIFY_PRESETS[0][1])!,
+    allow: "autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture",
+    loading: "lazy",
+  }) as HTMLIFrameElement;
+  const urlIn = h("input", { type: "url", placeholder: "Paste Spotify playlist or track link…", value: saved }) as HTMLInputElement;
+  const loadUrl = (raw: string) => {
+    const embed = toSpotifyEmbed(raw);
+    if (!embed) { toast("Paste a valid Spotify playlist, album, or track link.", "warn"); return; }
+    urlIn.value = raw.trim();
+    localStorage.setItem("relay_spotify_url", raw.trim());
+    frame.src = embed;
+    document.getElementById("music-btn")?.classList.add("on");
+  };
+  dock.replaceChildren(
+    h("div", { class: "spotify-head" },
+      h("b", null, "Focus Music"),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => toggleSpotifyDock(false) }, "Hide")),
+    h("div", { class: "chips spotify-presets" },
+      ...SPOTIFY_PRESETS.map(([name, url]) =>
+        h("button", { type: "button", class: "chip", onclick: () => loadUrl(url) }, name))),
+    h("form", { class: "spotify-form", onsubmit: (e: Event) => { e.preventDefault(); loadUrl(urlIn.value); } },
+      urlIn,
+      h("button", { type: "submit", class: "btn ghost sm" }, "Play")),
+    frame);
+}
+
+function toggleSpotifyDock(force?: boolean) {
+  initSpotifyDock();
+  const dock = document.getElementById("spotify-dock")!;
+  const show = force !== undefined ? force : Boolean(dock.hidden);
+  dock.hidden = !show;
+  document.getElementById("music-btn")?.classList.toggle("on", show || Boolean(localStorage.getItem("relay_spotify_url")));
+}
+
+// the Back button and links to #week / #tasks / #inbox switch tabs too
+addEventListener("hashchange", () => {
+  const v = location.hash.slice(1) as View;
+  if (["today", "week", "board", "tasks", "inbox"].includes(v) && v !== view) { view = v; render(); }
+});
 function go(v: View) { view = v; location.hash = v; render(); (document.getElementById("view") as HTMLElement).focus({ preventScroll: true }); scrollTo({ top: 0 }); }
 
 // ------------------------------------------------------------------ render
 let renderQueued = false;
+const deferredBlurEls = new WeakSet<Element>();
+
+function renderChrome() {
+  const s = store.state;
+  const t = now();
+  const hr = t.getHours();
+  document.getElementById("greet")!.textContent = hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening";
+  document.getElementById("date")!.textContent = t.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
+  const dot = document.getElementById("sync")!;
+  dot.className = `sync-dot ${store.status}`;
+  dot.title = store.status === "synced" ? "Synced with relay" : store.status === "offline" ? `Offline: changes are saved and will sync (${store.lastError})` : store.status === "error" ? `The relay refused the last save: ${store.lastError}` : "Syncing…";
+  const newCount = s.inbox.filter((i) => i.status === "new").length + s.drafts.filter((d) => d.status === "draft" || d.status === "failed").length;
+  const badge = document.getElementById("inbox-badge")!;
+  badge.textContent = newCount ? String(newCount) : "";
+  badge.hidden = !newCount;
+  for (const b of document.querySelectorAll<HTMLElement>(".tab")) { b.classList.toggle("on", b.dataset.view === view); if (b.dataset.view === view) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); }
+  renderModelChip();
+  renderFocus();
+  if (store.offline && !offlineAsked) askOffline();
+}
+
+let offlineAsked = false;
+function askOffline(): void {
+  offlineAsked = true;
+  const pick = (use: boolean) => { store.settleOffline(use); close(); };
+  const close = sheet("Changes that never reached the relay", h("div", { class: "stack" },
+    h("p", { class: "muted" }, "This device has changes made offline, and the relay changed too. Which copy do you want to keep? Closing this asks again next time."),
+    h("div", { class: "row end" },
+      h("button", { class: "btn ghost", onclick: () => pick(false) }, "Keep the relay's"),
+      h("button", { class: "btn primary", onclick: () => pick(true) }, "Use this device's"))));
+}
+
 function render() {
   if (renderQueued) return;
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
     const main = document.getElementById("view")!;
-    const active = document.activeElement;
-    if (active && main.contains(active) && /INPUT|TEXTAREA|SELECT/.test(active.tagName) && lastView === view) {
-      active.addEventListener("blur", () => render(), { once: true });
-      return; // don't yank the field out from under the user
-    }
-    const s = store.state;
-    const t = now();
-    const hr = t.getHours();
-    document.getElementById("greet")!.textContent = hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening";
-    document.getElementById("date")!.textContent = t.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
-    const dot = document.getElementById("sync")!;
-    dot.className = `sync-dot ${store.status}`;
-    dot.title = store.status === "synced" ? "Synced with relay" : store.status === "offline" ? `Offline: changes are saved and will sync (${store.lastError})` : "Syncing…";
+    renderChrome();
     if (/\b401\b|bad relay token/.test(store.lastError)) {
       main.replaceChildren();
       if (!tokenHintShown) {
@@ -95,18 +209,38 @@ function render() {
       }
       return;
     }
-    const newCount = s.inbox.filter((i) => i.status === "new").length + s.drafts.filter((d) => d.status === "draft").length;
-    const badge = document.getElementById("inbox-badge")!;
-    badge.textContent = newCount ? String(newCount) : "";
-    badge.hidden = !newCount;
-    for (const b of document.querySelectorAll<HTMLElement>(".tab")) { b.classList.toggle("on", b.dataset.view === view); if (b.dataset.view === view) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current"); }
-    const body = view === "today" ? Today(s) : view === "week" ? Week(s) : view === "tasks" ? Tasks(s) : Inbox(s);
-    const wrap = h("div", { class: `page ${lastView !== view ? "enter" : ""}` }, body);
+    const active = document.activeElement;
+    if (active && main.contains(active) && /INPUT|TEXTAREA|SELECT/.test(active.tagName) && (active as HTMLInputElement).type !== "checkbox" && lastView === view) {
+      if (!deferredBlurEls.has(active)) {
+        deferredBlurEls.add(active);
+        active.addEventListener("blur", () => render(), { once: true });
+      }
+      return; // don't yank the field out from under the user
+    }
+    const s = store.state;
+    const sameView = lastView === view;
+    const prevScrollY = sameView ? window.scrollY : 0;
+    const body = view === "today" ? Today(s) : view === "week" ? Week(s) : view === "board" ? Board(s) : view === "tasks" ? Tasks(s) : Inbox(s);
+    const wrap = h("div", { class: `page ${!sameView ? "enter" : ""}` }, body);
     main.replaceChildren(wrap);
     lastView = view;
-    renderModelChip();
-    renderFocus();
+    lastRenderedRevision = store.revision;
+    if (sameView && prevScrollY > 0 && window.scrollY !== prevScrollY) {
+      window.scrollTo({ top: prevScrollY });
+    }
   });
+}
+
+function relayPoolSummary(): { mode: "auto" | "fallback" | "pinned"; pool: string[]; short: string; detail: string } {
+  const rawMode = String(integrations.local_llm_auto_route ?? "");
+  const mode: "auto" | "fallback" | "pinned" = rawMode === "fallback" || rawMode === "pinned" ? rawMode : "auto";
+  const pool = String(integrations.local_llm_fallbacks ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (mode === "pinned" || !pool.length) return { mode, pool, short: "", detail: "" };
+  const short = mode === "auto" ? `Auto (+${pool.length})` : `Fallback (+${pool.length})`;
+  const detail = mode === "auto"
+    ? `Auto-route pool (+${pool.length}): ${pool.join(", ")}`
+    : `Fallback pool (+${pool.length}): ${pool.join(", ")}`;
+  return { mode, pool, short, detail };
 }
 
 function modelDisplayName(id?: string, label?: string): string {
@@ -131,13 +265,20 @@ function renderModelChip() {
   const { state: st } = llmStatus;
   const requestedModel = llmStatus.model ?? localStorage.getItem("llm_model") ?? undefined;
   const name = modelDisplayName(requestedModel, llmStatus.modelLabel);
+  const isRelayDefault = requestedModel === "native";
+  const routing = isRelayDefault ? relayPoolSummary() : null;
   const conn = st === "ready" && aiConn ? (aiConn.ok ? "online" : "offline") : "";
   c.className = `chip model ${st} ${conn}`;
+  const routingTip = routing?.detail ? ` · ${routing.detail}` : "";
+  const fallbackTip = isRelayDefault && relayFallbackActive ? " · Cloud fallback active" : "";
   c.title = `${llmStatus.provider ? `${llmStatus.provider} · ` : ""}${name} · ${llmStatus.text}` +
+    routingTip + fallbackTip +
     (aiConn ? (aiConn.ok ? ` · connected (${(aiConn.ms / 1000).toFixed(1)}s round-trip)` : ` · NOT connecting: ${aiConn.error}`) : "");
-  c.setAttribute("aria-label", `AI model: ${name}. ${llmStatus.text}. Click to switch models.`);
+  c.setAttribute("aria-label", `AI model: ${name}${routing?.short ? ` (${routing.short})` : ""}. ${llmStatus.text}. Click to switch models.`);
   const dotColor = conn === "online" ? "#22c55e" : conn === "offline" ? "#ef4444" : st === "loading" || (st === "ready" && !aiConn) ? "#f59e0b" : "#9ca3af";
-  const stateText = st === "ready" ? "Active" : st === "loading" ? `Loading ${Math.round(llmStatus.progress * 100)}%`
+  const readyLabel = isRelayDefault && relayFallbackActive ? "Cloud fallback"
+    : routing?.short ? routing.short : "Active";
+  const stateText = st === "ready" ? readyLabel : st === "loading" ? `Loading ${Math.round(llmStatus.progress * 100)}%`
     : st === "unsupported" ? "Unavailable" : st === "error" ? "Load failed" : "Off";
   c.replaceChildren(
     h("span", { style: `display:inline-block;width:8px;height:8px;border-radius:50%;background:${dotColor};margin-right:4px` }),
@@ -166,12 +307,46 @@ function winsTodayCount(s: State, today: string): number {
   return doneBlocks + doneSteps + doneSess;
 }
 
-async function generateFirstStep(t: Task): Promise<string> {
-  const clean = t.title.replace(/^[^:]+:\s*/, "");
-  if (/essay|paper|draft|writing/i.test(clean)) return `Open the doc for "${clean}" and write 3 rough bullet points.`;
-  if (/lab|report/i.test(clean)) return `Create the doc/header for "${clean}" and paste your data table.`;
-  if (/read|chapter|notes/i.test(clean)) return `Open "${clean}", skim the headings, and write 2 quick lines.`;
-  return `Open "${clean}" and complete just problem #1 (or the first 2 minutes).`;
+/** Break the task into ordered steps (the model reads the assignment's directions; a template
+ *  when it can't), save them, and show the first one not done yet. */
+async function breakDownTask(t: Task): Promise<void> {
+  const left = Math.max(15, (t.human_minutes ?? t.estimated_minutes) - t.logged_minutes);
+  const { steps } = await llm.breakDown(t, left, t.cognitive_load, store.state.rules.min_block_min);
+  store.update((st) => {
+    const tk = st.tasks.find((x) => x.id === t.id);
+    if (!tk) return;
+    tk.steps = [...(tk.steps ?? []).filter((x) => x.done), ...steps];
+    const next = tk.steps.find((x) => !x.done);
+    tk.first_step = next ? `${next.title} (${next.minutes} min)` : undefined;
+    tk.first_step_done = false;
+  });
+}
+
+/** Tick the shown step; the next step (if any) takes its place. */
+let lastTick = { id: "", at: 0 };
+function tickStep(taskId: string): boolean {
+  let finished = false;
+  store.update((st) => {
+    const tk = st.tasks.find((x) => x.id === taskId);
+    if (!tk) return;
+    // a double-click's second click lands on the next step's box; ignore it (the update still redraws the box)
+    if (lastTick.id === taskId && Date.now() - lastTick.at < 500) return;
+    lastTick = { id: taskId, at: Date.now() };
+    const step = tk.steps?.find((x) => !x.done && tk.first_step?.startsWith(x.title));
+    if (!step || tk.first_step_done) { tk.first_step_done = !tk.first_step_done; finished = !!tk.first_step_done; return; }
+    step.done = true;
+    finished = true;
+    const next = tk.steps!.find((x) => !x.done);
+    if (next) tk.first_step = `${next.title} (${next.minutes} min)`;
+    else tk.first_step_done = true;
+  });
+  return finished;
+}
+
+function StepList(t: Task) {
+  if (!t.steps?.length || t.steps.length < 2) return null;
+  return h("ol", { class: "steps muted small" }, t.steps.map((x) =>
+    h("li", { class: x.done ? "done" : "" }, `${x.title} · ${x.minutes} min`)));
 }
 
 function Today(s: State) {
@@ -202,7 +377,9 @@ function Today(s: State) {
     }
   }
   for (const f of fixed) if (f.e > t && f.kind !== "break")
-    items.push({ at: fmtLocal(f.s), node: h("li", { class: `fixed ${f.kind}` }, h("time", null, hm12(fmtLocal(f.s))), h("span", null, fixedLabel(f.kind, f.title))) });
+    items.push({ at: fmtLocal(f.s), node: h("li", { class: `fixed ${f.kind}` },
+      // an all-day event (a trip, skiing) has no start time worth showing
+      h("time", null, f.e.getTime() - f.s.getTime() >= 23 * 3600e3 ? "All day" : hm12(fmtLocal(f.s))), h("span", null, fixedLabel(f.kind, f.title))) });
   items.sort((a, b) => a.at.localeCompare(b.at));
   const goals = s.buckets.filter((b) => b.key !== SCHOOL && b.target_hours > 0);
   const missedToday = blocks.filter((b) => b.status === "missed").length;
@@ -235,22 +412,14 @@ function Today(s: State) {
           h("div", { class: "now-only-time" }, `${remM}m`)),
         linkedTask?.first_step ? h("label", { class: `first-step ${linkedTask.first_step_done ? "done" : ""}` },
           h("input", { type: "checkbox", checked: !!linkedTask.first_step_done, onchange: () => {
-            store.update((st) => {
-              const tk = st.tasks.find((x) => x.id === linkedTask.id);
-              if (tk) tk.first_step_done = !tk.first_step_done;
-            });
-            if (!linkedTask.first_step_done) { navigator.vibrate?.([30, 40, 60]); confetti(); }
+            if (tickStep(linkedTask.id)) { navigator.vibrate?.([30, 40, 60]); confetti(); }
           } }),
           h("span", null, linkedTask.first_step)) : null,
         h("div", { class: "row center wrap" },
           h("button", { class: "btn primary big", onclick: () => engine.timerStart({ blockId: next.id, minutes: 5 }) }, svg(ICON.play), "Start 5-Min Micro-Start"),
           h("button", { class: "btn ghost big", onclick: async () => {
             if (!linkedTask) { openBlock(next); return; }
-            const stepTxt = await generateFirstStep(linkedTask);
-            store.update((st) => {
-              const tk = st.tasks.find((x) => x.id === linkedTask.id);
-              if (tk) { tk.first_step = stepTxt; tk.first_step_done = false; }
-            });
+            await breakDownTask(linkedTask);
           } }, "Stuck / Break Down"))) :
         h("section", { class: "card now-only" },
           h("h2", null, "Nothing else queued today"),
@@ -277,6 +446,7 @@ function Today(s: State) {
       h("div", { class: "next-meta" }, h("span", { class: "pill" }, live ? "Now" : `Up next · ${relTime(parseLocal(next.start), t)}`),
         h("span", { class: "muted" }, `${hm12(next.start)} – ${hm12(next.end)} · ${mins(next)} min`)),
       h("h2", null, next.title),
+      (() => { const t = next.kind === "bucket" ? trackFor(next.bucket) : undefined; return t ? TrackSession(s, t) : null; })(),
       h("div", { class: "row" },
         h("button", { class: "btn primary big", onclick: () => engine.timerStart({ blockId: next.id }) }, svg(ICON.play), "Start focus"),
         h("button", { class: "btn ghost", onclick: () => openBlock(next) }, "Change"))) :
@@ -289,6 +459,7 @@ function Today(s: State) {
       h("div", { class: "card-head" }, h("h3", null, "Rest of today"),
         h("div", { class: "row" },
           h("span", { class: "muted" }, left ? `${fmtMins(left)} of work left` : "All done"),
+          addBlockButton("btn sm"),
           h("button", { class: "btn ghost sm", onclick: openDailyReview }, "Daily review"))),
       items.length ? h("ol", { class: "timeline" }, items.map((x) => x.node)) : h("p", { class: "muted" }, "Nothing left on today's plan.")),
     goals.length ? h("section", { class: "card", style: "--i:4" },
@@ -300,15 +471,88 @@ function Today(s: State) {
           h("div", { class: "bar", role: "img", "aria-label": `${Math.round(f * 100)}% of goal` }, h("i", { style: `width:${Math.round(f * 100)}%` })),
           h("small", null, `${(b.logged_minutes / 60).toFixed(1).replace(/\.0$/, "")}/${b.target_hours}h`));
       }))) : null,
+    ...TRACKS.filter((t) => s.buckets.some((b) => b.key === t.key)).map((t, i) => TrackCard(s, t, 5 + i)),
   ];
 }
 
-const BUCKET_SHORT: Record<string, string> = { RESEARCH: "Research", PHYSICS: "Physics", SELF: "Self-Improve", [SCHOOL]: "School" };
+// ---------------------------------------------------------------- built-in session tracks (USAAIO, Physics, AIME)
+const extLink = (url: string, label: string, cls = "btn ghost sm") =>
+  h("a", { class: cls, href: url, target: "_blank", rel: "noopener noreferrer" }, label);
+
+function markDay(t: Track, day: number, done: boolean): void {
+  store.update((st) => setDone(st, t, day, done));
+  if (done) {
+    navigator.vibrate?.([30, 40, 60]); confetti();
+    toast(`${t.key} ${t.unit} ${day} done. ${day < t.days.length ? `${t.unit} ${day + 1} is next.` : `All ${t.days.length} finished!`}`, "ok");
+  }
+}
+
+/** Links for one session: its workbook (or folder), plus the folder when the first is a file. */
+function trackLinks(t: Track, d: TrackDay) {
+  const link = dayLink(t, d), folder = driveFolderUrl(t);
+  return [link ? extLink(link.url, link.label) : null,
+    link && folder && link.label !== "Open Drive folder" ? extLink(folder, "Drive folder") : null];
+}
+
+/** The track's next session, shown inside a block of that goal. */
+function TrackSession(s: State, t: Track) {
+  const d = currentDay(s, t);
+  if (!d) return h("p", { class: "muted" }, `All ${t.days.length} ${t.key} ${t.unit.toLowerCase()}s are done. Use this block for past papers and review.`);
+  return h("div", { class: "usaaio-session" },
+    h("div", { class: "usaaio-day" }, h("b", null, `${t.unit} ${d.day} · ${d.theme}`), d.mock ? h("span", { class: "pill" }, "Timed") : null),
+    h("p", { class: "small" }, h("b", null, `${t.labels.math}: `), d.math),
+    h("p", { class: "small" }, h("b", null, `${t.labels.lab}: `), d.lab),
+    d.drills?.length ? h("ul", { class: "small usaaio-drills" }, d.drills.map((x) => h("li", null, x))) : null,
+    h("div", { class: "row wrap" }, ...trackLinks(t, d),
+      h("button", { class: "btn ghost sm", onclick: () => markDay(t, d.day, true) }, `${t.unit} ${d.day} done ✓`)));
+}
+
+/** Progress card on Today: where the student is in the track. */
+function TrackCard(s: State, t: Track, i: number) {
+  const done = doneDays(s, t).length, d = currentDay(s, t), n = t.days.length;
+  const f = done / n;
+  return h("section", { class: "card usaaio-card", style: `--i:${i}` },
+    h("div", { class: "card-head" }, h("h3", null, t.name),
+      h("button", { class: "link", onclick: () => openTrack(t) }, `All ${t.unit.toLowerCase()}s`)),
+    h("div", { class: `goal ${t.color}` }, h("span", null, `${t.unit === "Day" ? "Day" : "S"} ${d?.day ?? n}`),
+      h("div", { class: "bar", role: "img", "aria-label": `${done} of ${n} done` }, h("i", { style: `width:${Math.round(f * 100)}%` })),
+      h("small", null, `${done}/${n}`)),
+    d ? h("p", { class: "small" }, h("b", null, d.theme), h("span", { class: "muted" }, ` · ${phaseOf(t, d.day)?.name ?? ""}`)) : h("p", { class: "small" }, "All done."),
+    d ? h("div", { class: "row wrap" }, ...trackLinks(t, d),
+      h("button", { class: "btn ghost sm", onclick: () => markDay(t, d.day, true) }, "Mark done ✓")) : null);
+}
+
+/** Every session of a track with links and done toggles. */
+function openTrack(t: Track): void {
+  const body = h("div", { class: "stack usaaio-list" });
+  const draw = () => {
+    const st = store.state, done = new Set(doneDays(st, t)), cur = currentDay(st, t)?.day;
+    const row = (d: TrackDay) => {
+      const link = dayLink(t, d);
+      return h("li", { class: `usaaio-row ${done.has(d.day) ? "done" : ""} ${d.day === cur ? "current" : ""}` },
+        h("label", { class: "row" },
+          h("input", { type: "checkbox", checked: done.has(d.day), onchange: (e: Event) => { markDay(t, d.day, (e.target as HTMLInputElement).checked); draw(); } }),
+          h("b", null, `${t.unit} ${d.day}`), h("span", null, d.theme), d.mock ? h("span", { class: "pill" }, "Timed") : null),
+        h("p", { class: "small muted" }, `${t.labels.math}: ${d.math}`),
+        h("p", { class: "small muted" }, `${t.labels.lab}: ${d.lab}`),
+        link ? extLink(link.url, link.label, "link small") : null);
+    };
+    const folder = driveFolderUrl(t), roadmap = roadmapUrl(t);
+    body.replaceChildren(
+      ...(folder || roadmap ? [h("div", { class: "row wrap" }, folder ? extLink(folder, "Open Drive folder") : null, roadmap ? extLink(roadmap, "Roadmap doc") : null)] : []),
+      ...t.phases.map((p) => h("div", null, h("h4", null, p.name), h("p", { class: "small muted" }, p.goal),
+        h("ol", { class: "usaaio-days" }, t.days.filter((d) => d.day >= p.days[0] && d.day <= p.days[1]).map(row)))));
+  };
+  draw();
+  sheet(t.title, body, { wide: true });
+}
+
+const BUCKET_SHORT: Record<string, string> = { RESEARCH: "Research", PHYSICS: "Physics", [SCHOOL]: "School" };
 const bucketShort = (k: string) => BUCKET_SHORT[k] ?? k;
 const fmtMins = (m: number) => (m < 60 ? `${m} min` : `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}m` : ""}`);
 /** Short label for small spaces: the bucket name, or the course without "/AP…" plus the assignment. */
 function shortTitle(b: Block, courseOnly = false): string {
-  if (b.kind === "bucket") return b.title.startsWith(REVIEW) ? (courseOnly ? `Review ${b.title.slice(REVIEW.length).split(/[/(]/)[0]}` : b.title) : bucketShort(b.bucket);
+  if (b.kind === "bucket") return b.title.startsWith(REVIEW) ? (courseOnly ? `Review ${b.title.slice(REVIEW.length).split(/[/(]/)[0]}` : b.title) : customTitle(b, store.state.buckets) ?? bucketShort(b.bucket);
   const k = b.title.indexOf(": ");
   if (k < 0) return b.title;
   const course = b.title.slice(0, k).split(/[/(]/)[0].trim();
@@ -347,19 +591,273 @@ function BlockRow(b: Block, isNext = false) {
     b.status === "done" ? h("span", { class: "tick" }, svg(ICON.check)) : null);
 }
 
-function openBlock(b: Block) {
-  const date = h("input", { type: "date", value: b.date });
-  const time = h("input", { type: "time", value: b.start.slice(11), step: "300" });
-  const close = sheet(b.title, h("div", { class: "stack" },
-    h("p", { class: "muted" }, `${new Date(b.date + "T00:00").toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })} · ${hm12(b.start)}–${hm12(b.end)} · ${mins(b)} min`),
-    b.status === "planned" ? h("button", { class: "btn primary big", onclick: () => { close(); engine.timerStart({ blockId: b.id }); } }, svg(ICON.play), "Start focus now") : null,
-    h("div", { class: "field-row" }, h("label", null, "Move to", date), h("label", null, "at", time)),
+function moveBlockWithPrompt(id: string, title: string, date: string, time: string, onMoved?: () => void) {
+  const conflict = engine.previewMoveConflict(id, date, time);
+  if (!conflict) {
+    const err = engine.moveBlock(id, date, time);
+    if (err) toast(err, "warn"); else { onMoved?.(); editToast("Moved and pinned."); }
+    return;
+  }
+  if (conflict.reason === "block must start and end on the same day") {
+    toast(conflict.reason, "warn");
+    return;
+  }
+  const closePrompt = sheet("Override protected time?", h("div", { class: "stack" },
+    h("p", null, `${title} at ${hm12(`${date}T${time}`)} ${conflict.reason}. Override it or shorten the block to fit?`),
     h("div", { class: "row end" },
-      h("button", { class: "btn ghost danger", onclick: () => { close(); engine.removeBlock(b.id); toast("Removed. The plan adjusted around it.", "ok"); } }, svg(ICON.trash), "Skip"),
-      h("button", { class: "btn", onclick: () => {
-        const err = engine.moveBlock(b.id, date.value, time.value);
-        if (err) toast(err, "warn"); else { close(); toast("Moved and pinned.", "ok"); }
-      } }, "Move"))));
+      h("button", { class: "btn ghost", type: "button", onclick: () => closePrompt() }, "Cancel"),
+      conflict.fitMin >= 15
+        ? h("button", { class: "btn", type: "button", onclick: () => {
+            closePrompt();
+            const err = engine.moveBlock(id, date, time, { durationMin: conflict.fitMin });
+            if (err) toast(err, "warn"); else { onMoved?.(); editToast(`Shortened to ${conflict.fitMin} min and pinned.`); }
+          } }, `Shorten to ${conflict.fitMin} min`)
+        : null,
+      h("button", { class: "btn primary", type: "button", onclick: () => {
+        closePrompt();
+        const err = engine.moveBlock(id, date, time);
+        if (err) toast(err, "warn"); else { onMoved?.(); editToast("Moved and pinned (overridden)."); }
+      } }, "Override & move anyway"))));
+}
+
+/** Say what a hand edit did, with a way back. */
+function editToast(text: string) {
+  const id = engine.lastManual;
+  toast(text, "ok", 8000, id ? { label: "Undo", run: () => {
+    const label = engine.undoManual(id);
+    toast(label ? `Undid: ${label}.` : "Something else changed after that; undo it from chat (“undo that”).", label ? "ok" : "warn");
+  } } : undefined);
+}
+
+type SlotKind = "study" | "busy" | "event";
+interface SlotForm { title?: string; kind?: SlotKind; goal?: string; taskId?: string; date: string; start: string; end: string }
+
+/** The one form for adding and editing a block or event. `save` returns an error, or null when done. */
+function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; ignore?: string[]; action: string; save: (v: Required<SlotForm> & { dates: string[] }) => string | null; done: () => void }) {
+  const s = store.state;
+  let kind: SlotKind = init.kind ?? "study";
+  const title = h("input", { value: init.title ?? "", maxlength: "80", placeholder: "Name (optional for study)", "aria-label": "Name" });
+  const open = s.tasks.filter((t) => t.status === "open" && !isPianoItem(t)).sort((a, b) => (a.due_at ?? "9").localeCompare(b.due_at ?? "9"));
+  const what = h("select", { "aria-label": "What it's for" },
+    h("option", { value: "" }, "Just this name"),
+    h("optgroup", { label: "Goals" }, ...s.buckets.filter((b) => b.key !== SCHOOL).map((b) => h("option", { value: `g:${b.key}` }, b.name))),
+    h("optgroup", { label: "Assignments" }, ...open.slice(0, 60).map((t) => h("option", { value: `t:${t.id}` }, `${t.course}: ${t.title}`.slice(0, 70))))) as HTMLSelectElement;
+  what.value = init.taskId ? `t:${init.taskId}` : init.goal && init.goal !== SCHOOL ? `g:${init.goal}` : "";
+  const date = h("input", { type: "date", value: init.date });
+  const start = h("input", { type: "time", value: init.start, step: "300" });
+  const end = h("input", { type: "time", value: init.end, step: "300" });
+  const also = new Set<string>();
+  const alsoRow = h("div", { class: "chips" });
+  const note = h("p", { class: "slot-note small", role: "status", "aria-live": "polite" });
+  const go = h("button", { type: "button", class: "btn primary" }, opts.action);
+  const studyRow = h("label", null, "For", what);
+  const kindRow = h("div", { class: "chips", role: "group", "aria-label": "Type" });
+  const drawKinds = () => {
+    kindRow.replaceChildren(...opts.kinds.map((k) => h("button", { type: "button", class: `chip ${k === kind ? "on" : "off"}`, "aria-pressed": String(k === kind),
+      onclick: () => { kind = k; drawKinds(); check(); } }, { study: "Study", busy: "Busy", event: "Event" }[k])));
+    kindRow.hidden = opts.kinds.length < 2;
+    studyRow.hidden = kind !== "study";
+  };
+  const drawAlso = () => {
+    const d0 = parseLocal(`${date.value || init.date}T00:00`);
+    also.delete(date.value);
+    alsoRow.replaceChildren(...Array.from({ length: 6 }, (_, i) => fmtDate(addDays(d0, i + 1))).map((d) =>
+      h("button", { type: "button", class: `chip ${also.has(d) ? "on" : "off"}`, "aria-pressed": String(also.has(d)), onclick: () => { if (!also.delete(d)) also.add(d); drawAlso(); check(); } },
+        parseLocal(`${d}T00:00`).toLocaleDateString("en-US", { weekday: "short", day: "numeric" }))));
+  };
+  const check = () => {
+    const days = [date.value, ...also];
+    const res = days.map((d) => checkRange(store.state, d, start.value, end.value, new Set(opts.ignore ?? [])));
+    const error = res.find((r) => r.error)?.error ?? null;
+    const hits = [...new Set(res.flatMap((r) => r.overlaps))];
+    note.className = `slot-note small ${error || hits.length ? "warn" : "muted"}`;
+    note.textContent = error ?? (hits.length ? `Overlaps ${hits.slice(0, 3).join(", ")}${hits.length > 3 ? ` and ${hits.length - 3} more` : ""}. You can still save it.` : "That time is free. Everything else re-plans around it.");
+    (go as HTMLButtonElement).disabled = !!error;
+    go.textContent = !error && hits.length ? "Save anyway" : opts.action;
+    return !error;
+  };
+  let len = Math.max(5, minutesBetween(parseLocal(`${init.date}T${init.start}`), parseLocal(`${init.date}T${init.end}`)));
+  // moving the start keeps the length, like any calendar
+  start.addEventListener("input", () => { const e = start.value ? hmAdd(start.value, len) : null; if (e) end.value = e; check(); });
+  end.addEventListener("input", () => { if (start.value && end.value > start.value) len = minutesBetween(parseLocal(`${init.date}T${start.value}`), parseLocal(`${init.date}T${end.value}`)); check(); });
+  date.addEventListener("input", () => { drawAlso(); check(); });
+  go.addEventListener("click", () => {
+    if (!check()) return;
+    const [t, id] = [what.value.slice(0, 1), what.value.slice(2)];
+    const err = opts.save({ title: title.value.trim(), kind, goal: kind === "study" && t === "g" ? id : "", taskId: kind === "study" && t === "t" ? id : "",
+      date: date.value, start: start.value, end: end.value, dates: [date.value, ...also] });
+    if (err) { note.className = "slot-note small warn"; note.textContent = err; return; }
+    opts.done();
+  });
+  drawKinds(); drawAlso(); check();
+  const body = h("div", { class: "stack slot-form" }, kindRow, h("label", null, "Name", title), studyRow,
+    h("div", { class: "field-row three" }, h("label", null, "Date", date), h("label", null, "Start", start), h("label", null, "End", end)),
+    opts.also ? h("div", { class: "stack", style: "gap:6px" }, h("span", { class: "muted small" }, "Also on"), alsoRow) : null, note);
+  return { body, go };
+}
+
+/** Add a block: from the buttons, or with a time picked on the calendar. */
+function openAddBlock(at: Partial<SlotForm> = {}) {
+  const t = now();
+  const date = at.date ?? fmtDate(t);
+  let start = at.start ?? "";
+  if (!start) {
+    const m = date === fmtDate(t) ? Math.ceil((t.getHours() * 60 + t.getMinutes() + 1) / 15) * 15 : 16 * 60;
+    start = hmAdd("00:00", Math.min(m, 23 * 60)) ?? "16:00";
+  }
+  const form: SlotForm = { ...at, date, start, end: at.end ?? hmAdd(start, 60) ?? "23:59" };
+  let label = "block";
+  const f = slotForm(form, { kinds: ["study", "busy", "event"], also: true, action: "Add block",
+    save: (v) => { label = v.title || "block"; return engine.addBlock({ kind: v.kind, title: v.title, goal: v.goal || undefined, taskId: v.taskId || undefined, dates: v.dates, start: v.start, end: v.end }); },
+    done: () => { close(); editToast(`Added ${label}.`); } });
+  const close = sheet("Add a block", h("div", { class: "stack" }, f.body, h("div", { class: "row end" }, f.go)), { focusSelector: "input" });
+}
+
+const addBlockButton = (cls = "btn sm", at?: Partial<SlotForm>) =>
+  h("button", { type: "button", class: cls, onclick: () => openAddBlock(at) }, "+ Add block");
+
+function openEvent(id: string) {
+  const ev = store.state.events.find((x) => x.id === id);
+  if (!ev) { openProtectedBlocks(); return; }
+  const oneDay = ev.start.slice(0, 10) === ev.end.slice(0, 10);
+  const remove = h("button", { class: "btn ghost danger", type: "button", onclick: () => { close(); engine.deleteEvent(ev.id); editToast(`Deleted “${ev.title}” and replanned.`); } }, svg(ICON.trash), "Delete");
+  const all = h("button", { class: "btn ghost", type: "button", onclick: () => { close(); openProtectedBlocks(); } }, "All protected blocks");
+  let body: HTMLElement, go: HTMLElement;
+  if (oneDay) {
+    const f = slotForm({ title: ev.title, kind: ev.kind === "event" ? "event" : "busy", date: ev.start.slice(0, 10), start: ev.start.slice(11), end: ev.end.slice(11) },
+      { kinds: ["busy", "event"], ignore: [ev.id], action: "Save",
+        save: (v) => engine.editEvent(ev.id, { title: v.title, kind: v.kind === "event" ? "event" : "blackout", start: `${v.date}T${v.start}`, end: `${v.date}T${v.end}` }),
+        done: () => { close(); editToast(`Saved “${ev.title}”.`); } });
+    ({ body, go } = f);
+  } else {
+    const title = h("input", { value: ev.title, maxlength: "80" });
+    const from = h("input", { type: "datetime-local", value: ev.start }), to = h("input", { type: "datetime-local", value: ev.end });
+    const note = h("p", { class: "slot-note small warn", role: "status" });
+    go = h("button", { type: "button", class: "btn primary", onclick: () => {
+      const err = engine.editEvent(ev.id, { title: title.value, start: from.value.slice(0, 16), end: to.value.slice(0, 16) });
+      if (err) { note.textContent = err; return; }
+      close(); editToast(`Saved “${ev.title}”.`);
+    } }, "Save");
+    body = h("div", { class: "stack slot-form" }, h("label", null, "Name", title), h("label", null, "From", from), h("label", null, "To", to), note);
+  }
+  const close = sheet(ev.title, h("div", { class: "stack" }, body, h("div", { class: "row end wrap" }, all, remove, go)), { focusSelector: ".sheet-head button" });
+}
+
+function openSpan(f: { s: Date; e: Date; title: string; kind: string }) {
+  const ev = store.state.events.find((x) =>
+    x.title === f.title && parseLocal(x.start).getTime() === f.s.getTime() && parseLocal(x.end).getTime() === f.e.getTime());
+  if (ev) openEvent(ev.id); else openProtectedBlocks();
+}
+
+/** Several blocks drawn as one card: choose which to open. */
+function openRun(run: Block[]) {
+  if (run.length === 1) { openBlock(run[0]); return; }
+  const close = sheet(shortTitle(run[0]), h("div", { class: "stack" },
+    h("p", { class: "muted small" }, `${run.length} blocks with breaks. Pick one to change it.`),
+    ...run.map((b) => h("button", { type: "button", class: "btn ghost run-pick", onclick: () => { close(); openBlock(b); } },
+      `${hm12(b.start)}–${hm12(b.end)}`, h("span", { class: "muted small" }, `${shortTitle(b)}${b.status === "done" ? " · done" : ""}`)))));
+}
+
+function openBlock(b: Block) {
+  let close = () => {};
+  const own = b.kind === "bucket" ? customTitle(b, store.state.buckets) : null;
+  const del = h("button", { type: "button", class: "btn ghost danger", onclick: () => { close(); engine.deleteBlock(b.id); editToast("Deleted block and replanned."); } }, svg(ICON.trash), "Delete");
+  const dup = h("button", { type: "button", class: "btn ghost", onclick: () => { close(); openAddBlock({ title: own ?? (b.task_id ? "" : b.bucket === SCHOOL ? b.title : ""), goal: b.bucket, taskId: b.task_id, date: b.date, start: b.start.slice(11), end: b.end.slice(11) }); } }, "Duplicate");
+  if (b.status !== "planned") {
+    close = sheet(b.title, h("div", { class: "stack" },
+      h("p", { class: "muted" }, `${new Date(b.date + "T00:00").toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })} · ${hm12(b.start)}–${hm12(b.end)} · ${b.status}`),
+      h("div", { class: "row end" }, del)));
+    return;
+  }
+  const tk = b.task_id ? store.state.tasks.find((x) => x.id === b.task_id) : undefined;
+  const f = slotForm({ title: own ?? (b.task_id || b.bucket === SCHOOL || b.title.startsWith(REVIEW) ? b.title : ""), kind: "study", goal: b.bucket, taskId: b.task_id, date: b.date, start: b.start.slice(11), end: b.end.slice(11) },
+    { kinds: ["study"], ignore: [b.id], action: "Save",
+      save: (v) => {
+        const swap = (v.taskId && v.taskId !== b.task_id) || (v.goal && (v.goal !== b.bucket || !!b.task_id));
+        // the old name goes with the old work, unless the student typed a new one
+        const title = swap && v.title === (own ?? b.title) ? undefined : v.title || (own ? store.state.buckets.find((x) => x.key === b.bucket)?.name : undefined);
+        return engine.editBlock(b.id, { title, date: v.date, start: v.start, end: v.end, goal: swap && v.goal ? v.goal : undefined, taskId: swap && v.taskId ? v.taskId : undefined });
+      },
+      done: () => { close(); editToast("Saved and pinned."); } });
+  close = sheet(shortTitle(b), h("div", { class: "stack" },
+    h("button", { type: "button", class: "btn primary big", onclick: () => { close(); engine.timerStart({ blockId: b.id }); } }, svg(ICON.play), "Start focus now"),
+    tk ? StepList(tk) : null,
+    f.body,
+    h("div", { class: "row end wrap" }, del,
+      h("button", { type: "button", class: "btn ghost", title: "Remove and keep this time free", onclick: () => { close(); engine.removeBlock(b.id); editToast("Skipped slot. The plan adjusted around it."); } }, "Skip slot"),
+      b.locked ? h("button", { type: "button", class: "btn ghost", title: "Let the planner move it again", onclick: () => {
+        const err = engine.editBlock(b.id, { pinned: false });
+        if (err) toast(err, "warn"); else { close(); editToast("Unpinned. The planner may move it."); }
+      } }, "Unpin") : null,
+      dup, f.go)), { focusSelector: ".sheet-head button" });
+}
+
+// ------------------------------------------------------------------ Board (the week as tasks, no times)
+interface BoardCard { key: string; title: string; label: string; color: string; planned: number; done: number; steps: string[]; due: boolean; first?: Block; task?: Task }
+
+function Board(s: State) {
+  const t = now();
+  const days = Array.from({ length: 7 }, (_, i) => addDays(startOfDay(t), i));
+  const taskById = new Map(s.tasks.map((x) => [x.id, x]));
+  const work = (x: Task) => x.status === "open" && !isPianoItem(x) && !(x.source === "assistant" && x.course === "College Planning");
+  const cardsFor = (key: string): BoardCard[] => {
+    const cards = new Map<string, BoardCard>();
+    for (const b of s.blocks.filter((x) => x.date === key && x.status !== "missed").sort((a, z) => a.start.localeCompare(z.start))) {
+      const [base, step] = b.title.split(" — ");
+      const task = b.task_id ? taskById.get(b.task_id) : undefined;
+      const k = task?.id ?? `${b.bucket}|${base}`;
+      const c = cards.get(k) ?? { key: k, title: task?.title ?? (b.kind === "bucket" ? shortTitle(b) : base.replace(/^[^:]+:\s*/, "")),
+        label: task?.course ?? (b.kind === "bucket" ? s.buckets.find((x) => x.key === b.bucket)?.name ?? b.bucket : base.split(": ")[0]),
+        color: color(b), planned: 0, done: 0, steps: [], due: false, task };
+      if (b.status === "done") c.done += mins(b); else { c.planned += mins(b); c.first ??= b; }
+      if (step && !c.steps.includes(step)) c.steps.push(step);
+      cards.set(k, c);
+    }
+    // work due this day shows up even when none of it is planned for the day
+    for (const x of s.tasks.filter((x) => work(x) && x.due_at?.slice(0, 10) === key)) {
+      const c = cards.get(x.id);
+      if (c) { c.due = true; continue; }
+      cards.set(x.id, { key: x.id, title: x.title, label: x.course, color: "teal", planned: 0, done: 0, steps: [], due: true, task: x });
+    }
+    return [...cards.values()];
+  };
+  const planned = new Set(s.blocks.filter((b) => b.task_id && b.status === "planned" && parseLocal(b.end) > t).map((b) => b.task_id));
+  const loose = s.tasks.filter((x) => work(x) && !planned.has(x.id) && (x.human_minutes ?? x.estimated_minutes) > x.logged_minutes);
+  const planIt = async (x: Task) => {
+    toast((await engine.planTask(x.id)).slice(0, 160), "ok");
+  };
+  const Card = (c: BoardCard) => {
+    const allDone = c.done > 0 && !c.planned;
+    const open = () => { if (c.first) openBlock(c.first); else go("tasks"); };
+    return h("li", { class: `bcard ${c.color} ${allDone ? "done" : ""}`, tabindex: "0", title: c.title, onclick: open,
+      onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") open(); } },
+      h("small", { class: "bcard-label" }, c.label),
+      h("b", null, c.title),
+      c.steps.length ? h("ul", { class: "bcard-steps" }, c.steps.map((x) => h("li", null, x))) : null,
+      h("div", { class: "bcard-meta" },
+        c.planned ? h("span", null, fmtMins(c.planned)) : null,
+        c.done ? h("span", { class: "ok" }, `${fmtMins(c.done)} done`) : null,
+        c.due ? h("span", { class: "due" }, "Due") : null,
+        !c.planned && !c.done && c.due ? h("span", { class: "muted" }, "not planned this day") : null));
+  };
+  return [
+    h("div", { class: "card-head pad" }, h("h1", null, "This week's tasks"), h("span", { class: "muted" }, "What you're working on each day")),
+    h("div", { class: "board card", style: "--i:0" }, ...days.map((d, i) => {
+      const key = fmtDate(d);
+      const cards = cardsFor(key);
+      const total = cards.reduce((n, c) => n + c.planned + c.done, 0);
+      return h("section", { class: `bcol ${i === 0 ? "today" : ""}`, "aria-label": d.toLocaleDateString("en-US", { weekday: "long" }) },
+        h("div", { class: "bcol-head" },
+          h("b", null, `${d.toLocaleDateString("en-US", { weekday: "short" })} ${d.getDate()}`),
+          h("small", null, total ? fmtMins(total) : "free")),
+        cards.length ? h("ul", { class: "bcards" }, cards.map(Card)) : h("p", { class: "muted small bcol-empty" }, "Nothing planned"));
+    })),
+    loose.length ? h("section", { class: "card pad loose" },
+      h("h2", null, "Not on the calendar yet"),
+      h("ul", { class: "loose-list" }, loose.map((x) => h("li", null,
+        h("div", null, h("b", null, x.title), h("small", { class: "muted" }, ` ${x.course}${x.due_at ? ` · due ${new Date(x.due_at).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}` : ""}`)),
+        h("button", { class: "btn ghost sm", onclick: () => void planIt(x) }, "Plan it"))))) : null,
+  ];
 }
 
 // ------------------------------------------------------------------ Week (drag and drop)
@@ -376,6 +874,81 @@ function weekRuns(blocks: Block[], breakMin: number): Block[][] {
   }
   return runs;
 }
+let justResized = false;
+const hmOf = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+
+/** Drag the bottom edge to change when a block ends (15-minute steps). */
+function resizeHandle(el: HTMLElement, b: Block): HTMLElement {
+  const grip = h("i", { class: "wblk-grip", title: "Drag to change the length", "aria-hidden": "true" });
+  // the card itself is draggable; a drag that starts on the grip must not move it
+  grip.draggable = true;
+  grip.addEventListener("dragstart", (e) => { e.preventDefault(); e.stopPropagation(); });
+  grip.addEventListener("click", (e) => e.stopPropagation());
+  grip.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    grip.setPointerCapture(e.pointerId);
+    const startMin = parseLocal(b.start).getHours() * 60 + parseLocal(b.start).getMinutes();
+    const endMin = startMin + mins(b), h0 = el.offsetHeight;
+    let next = endMin;
+    const move = (ev: PointerEvent) => {
+      next = Math.max(startMin + 15, Math.min(24 * 60 - 1, Math.round((endMin + (ev.clientY - e.clientY) / PX) / 15) * 15));
+      el.style.height = `${Math.max(16, h0 + (next - endMin) * PX)}px`;
+      el.classList.add("resizing");
+    };
+    const stop = (save: boolean) => {
+      grip.removeEventListener("pointermove", move);
+      el.classList.remove("resizing");
+      el.style.height = `${h0}px`;
+      justResized = true;
+      setTimeout(() => { justResized = false; }, 0);
+      if (!save || next === endMin) return;
+      const err = engine.editBlock(b.id, { end: hmOf(next) });
+      if (err) toast(err, "warn");
+      else {
+        const hits = checkRange(store.state, b.date, b.start.slice(11), hmOf(next), new Set([b.id])).overlaps;
+        editToast(`Now ${hm12(b.start)}–${hm12(`${b.date}T${hmOf(next)}`)}.${hits.length ? ` It overlaps ${hits.slice(0, 2).join(", ")}.` : ""}`);
+      }
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", () => stop(true), { once: true });
+    grip.addEventListener("pointercancel", () => stop(false), { once: true });
+  });
+  return grip;
+}
+
+/** Click or drag on empty calendar time to add a block there. */
+function pickTime(bodyEl: HTMLElement, date: string) {
+  bodyEl.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target !== bodyEl || e.pointerType === "touch") return;
+    const top = bodyEl.getBoundingClientRect().top;
+    const at = (y: number, round: (n: number) => number) => Math.max(DAY_START, Math.min(DAY_END, round((DAY_START + (y - top) / PX) / 15) * 15));
+    const from = at(e.clientY, Math.floor);
+    const ghost = h("div", { class: "wblk-ghost", style: `top:${(from - DAY_START) * PX}px;height:${15 * PX}px` });
+    let to = from;
+    bodyEl.append(ghost);
+    const move = (ev: PointerEvent) => {
+      to = at(ev.clientY, Math.ceil);
+      const a = Math.min(from, to), z = Math.max(from + 15, to);
+      ghost.style.top = `${(a - DAY_START) * PX}px`;
+      ghost.style.height = `${(z - a) * PX}px`;
+    };
+    const end = (ev: PointerEvent) => {
+      document.removeEventListener("pointermove", move);
+      document.removeEventListener("pointerup", end);
+      document.removeEventListener("pointercancel", end);
+      ghost.remove();
+      if (ev.type === "pointercancel") return;
+      const dragged = Math.abs(to - from) >= 15 && Math.abs(ev.clientY - e.clientY) > 6;
+      const a = dragged ? Math.min(from, to) : from, z = dragged ? Math.max(from, to) : from + 60;
+      openAddBlock({ date, start: hmOf(a), end: hmOf(Math.min(z, 24 * 60 - 1)) });
+    };
+    document.addEventListener("pointermove", move);
+    document.addEventListener("pointerup", end);
+    document.addEventListener("pointercancel", end);
+  });
+}
+
 function Week(s: State) {
   const t = now();
   const days = Array.from({ length: 7 }, (_, i) => addDays(startOfDay(t), i));
@@ -384,6 +957,8 @@ function Week(s: State) {
   const selectedDay = days.find((d) => fmtDate(d) === selectedWeekDay)!;
   const selectedFixed = fixedSpans(s.rules, selectedDay, s.events).filter((f) => f.kind !== "break");
   const selectedBlocks = s.blocks.filter((b) => b.date === selectedWeekDay && b.status !== "missed");
+  // a whole day taken by one thing (a trip, skiing): its name, so the day doesn't read as "free"
+  const allDayTitle = (d: Date) => s.events.find((e) => parseLocal(e.start) <= d && parseLocal(e.end).getTime() >= d.getTime() + 23 * 3600e3)?.title ?? "";
   const daySummary = (key: string) => {
     const blocks = s.blocks.filter((b) => b.date === key);
     const planned = blocks.filter((b) => b.status === "planned").reduce((sum, b) => sum + mins(b), 0);
@@ -393,20 +968,33 @@ function Week(s: State) {
       done ? `${fmtMins(done)} done` : "",
     ].filter(Boolean).join(" · ");
   };
+  const studyMin = (key: string) => s.blocks.filter((b) => b.date === key && b.status !== "missed").reduce((sum, b) => sum + mins(b), 0);
+  const loads = dayKeys.map(studyMin);
+  const loadMax = Math.max(240, ...loads);
+  const weekTotal = loads.reduce((a, b) => a + b, 0);
+  const busy = loads.indexOf(Math.max(...loads)), light = loads.indexOf(Math.min(...loads));
+  const dname = (i: number) => days[i].toLocaleDateString("en-US", { weekday: "short" });
+  const balance = weekTotal ? `${fmtMins(weekTotal)} of study this week · busiest ${dname(busy)} (${fmtMins(loads[busy])})${loads[light] < loads[busy] ? ` · lightest ${dname(light)}${loads[light] ? ` (${fmtMins(loads[light])})` : ""}` : ""}` : "";
   const selectDay = (index: number) => {
     const key = dayKeys[index];
     selectedWeekDay = key;
     render();
     requestAnimationFrame(() => document.getElementById(`week-day-${key}`)?.focus());
   };
-  const agenda: { start: Date; end: Date; title: string; kind: string; block?: Block }[] = [
-    ...selectedFixed.map((f) => ({ start: f.s, end: f.e, title: f.title, kind: `fixed ${f.kind}` })),
-    ...selectedBlocks.map((b) => ({ start: parseLocal(b.start), end: parseLocal(b.end), title: b.title,
+  const agenda: { start: Date; end: Date; title: string; kind: string; block?: Block; open?: () => void }[] = [
+    ...selectedFixed.map((f) => ({ start: f.s, end: f.e, title: f.title, kind: `fixed ${f.kind}`,
+      open: f.kind === "event" || f.kind === "blackout" ? () => openSpan(f) : undefined })),
+    ...selectedBlocks.map((b) => ({ start: parseLocal(b.start), end: parseLocal(b.end), title: b.title, open: () => openBlock(b),
       kind: `${color(b)} ${b.status}`, block: b })),
   ].sort((a, b) => a.start.getTime() - b.start.getTime());
   const hours = Array.from({ length: (DAY_END - DAY_START) / 60 + 1 }, (_, i) => DAY_START / 60 + i);
   return [
-    h("div", { class: "card-head pad" }, h("h1", null, "Next 7 days"), h("span", { class: "muted" }, "Move a block to change the plan")),
+    h("div", { class: "card-head pad" },
+      h("h1", null, "Next 7 days"),
+      h("div", { class: "row", style: "gap:8px;align-items:center" },
+        h("span", { class: "muted" }, balance || "Move a block to change the plan"),
+        addBlockButton("btn sm", { date: selectedWeekDay === dayKeys[0] ? undefined : selectedWeekDay }),
+        h("button", { type: "button", class: "btn ghost sm", onclick: openProtectedBlocks }, "Protected blocks"))),
     h("section", { class: "week-mobile card", "aria-label": "Daily schedule" },
       h("div", { class: "week-day-picker", role: "tablist", "aria-label": "Choose a day" },
         ...days.map((d, i) => {
@@ -422,7 +1010,8 @@ function Week(s: State) {
               else if (e.key === "End") { e.preventDefault(); selectDay(days.length - 1); }
             } },
             h("small", null, d.toLocaleDateString("en-US", { weekday: "short" })),
-            h("b", null, String(d.getDate())));
+            h("b", null, String(d.getDate())),
+            h("span", { class: "load-bar", "aria-hidden": "true" }, h("i", { style: `--v:${Math.min(1, studyMin(key) / loadMax)}` })));
         })),
       h("div", { id: "week-day-panel", role: "tabpanel", tabindex: "0", "aria-labelledby": `week-day-${selectedWeekDay}` },
         h("div", { class: "agenda-date" },
@@ -438,8 +1027,8 @@ function Week(s: State) {
                 : `until ${hm12(fmtLocal(item.end))}`));
             return h("li", { class: `agenda-item ${item.kind}` },
               h("time", null, hm12(fmtLocal(item.start))),
-              block
-                ? h("button", { class: "agenda-button", type: "button", onclick: () => openBlock(block) }, content)
+              item.open
+                ? h("button", { class: "agenda-button", type: "button", onclick: item.open }, content)
                 : content);
           }))
           : h("div", { class: "agenda-empty" }, h("b", null, "A clear day"), h("p", { class: "muted small" }, "No blocks planned. Keep the free time or add a task.")))),
@@ -447,34 +1036,81 @@ function Week(s: State) {
       h("div", { class: "hours" }, hours.map((x) => h("span", { style: `top:${(x * 60 - DAY_START) * PX}px` }, `${x % 12 || 12}${x < 12 ? "a" : "p"}`))),
       ...days.map((d, i) => {
         const key = fmtDate(d);
+        type Item = { a: number; z: number; col: number; cols: number; el: HTMLElement };
+        const items: Item[] = [];
+        for (const f of fixedSpans(s.rules, d, s.events).filter((x) => x.kind !== "break")) {
+          const a = Math.max(DAY_START, f.s.getHours() * 60 + f.s.getMinutes());
+          const z = Math.min(DAY_END, f.e.getDate() !== f.s.getDate() ? DAY_END : f.e.getHours() * 60 + f.e.getMinutes());
+          if (z <= a) continue;
+          const allDay = f.e.getTime() - f.s.getTime() >= 23 * 3600e3;
+          const label = fixedLabel(allDay ? "event" : f.kind, f.title).filter((x) => typeof x === "string");
+          const el = h("div", { class: `span ${f.kind}`, title: f.title,
+            style: `top:${(a - DAY_START) * PX}px;height:${Math.max(18, (z - a) * PX - 2)}px;cursor:pointer`,
+            onclick: () => openSpan(f) }, z - a >= 20 ? label : "");
+          items.push({ a, z, col: 0, cols: 1, el });
+        }
+        for (const run of weekRuns(s.blocks.filter((b) => b.date === key && b.status !== "missed"), s.rules.break_min)) {
+          const b = run[0], last = run[run.length - 1];
+          const st = parseLocal(b.start), a = st.getHours() * 60 + st.getMinutes();
+          const span = minutesBetween(st, parseLocal(last.end));
+          const study = run.reduce((sum, x) => sum + mins(x), 0);
+          const allDone = run.every((x) => x.status === "done");
+          const tip = `${b.title} · ${hm12(b.start)}–${hm12(last.end)}${run.length > 1 ? ` · ${run.length} blocks with breaks` : ""}`;
+          const el = h("div", { class: `wblk ${color(b)} ${allDone ? "done" : "planned"} ${run.length > 1 ? "run" : ""}`,
+            draggable: b.status === "planned" ? "true" : "false", "data-id": b.id,
+            style: `top:${(a - DAY_START) * PX}px;height:${Math.max(22, span * PX - 3)}px`, title: tip,
+            onclick: () => { if (!justResized) openRun(run); } },
+            h("b", null, shortTitle(b, true)),
+            span >= 35 ? h("small", null, `${hm12(b.start)} · ${fmtMins(study)}${run.length > 1 ? ` · ${run.length}×` : ""}`) : null,
+            ...(run.length > 1 ? run.slice(1).map((x) => h("i", { class: "wblk-cut", style: `top:${minutesBetween(st, parseLocal(x.start)) * PX - 2}px` })) : []));
+          el.addEventListener("dragstart", (e) => { e.dataTransfer!.setData("text/plain", b.id); e.dataTransfer!.effectAllowed = "move"; el.classList.add("dragging"); });
+          el.addEventListener("dragend", () => el.classList.remove("dragging"));
+          if (last.status === "planned") el.append(resizeHandle(el, last));
+          items.push({ a, z: a + span, col: 0, cols: 1, el });
+        }
+        // Assign side-by-side lanes whenever two blocks/events overlap so nothing covers anything else
+        items.sort((x, y) => x.a - y.a || x.z - y.z);
+        let cluster: Item[] = [];
+        let clusterEnd = -1;
+        const flushCluster = () => {
+          if (!cluster.length) return;
+          const ends: number[] = [];
+          for (const it of cluster) {
+            let lane = ends.findIndex((e) => e <= it.a);
+            if (lane === -1) { lane = ends.length; ends.push(it.z); }
+            else ends[lane] = it.z;
+            it.col = lane;
+          }
+          const cols = Math.max(1, ends.length);
+          for (const it of cluster) {
+            it.cols = cols;
+            if (cols > 1) {
+              it.el.style.left = `calc(${(it.col / cols) * 100}% + 2px)`;
+              it.el.style.right = "auto";
+              it.el.style.width = `calc(${100 / cols}% - 4px)`;
+            }
+          }
+          cluster = [];
+        };
+        for (const it of items) {
+          if (it.a >= clusterEnd) flushCluster();
+          cluster.push(it);
+          clusterEnd = Math.max(clusterEnd, it.z);
+        }
+        flushCluster();
+        const nowMin = t.getHours() * 60 + t.getMinutes();
+        const nowLine = i === 0 && nowMin >= DAY_START && nowMin <= DAY_END
+          ? h("div", { class: "now-line", style: `top:${(nowMin - DAY_START) * PX}px` }, h("i", { class: "now-dot" }))
+          : null;
         const col = h("div", { class: `day ${i === 0 ? "today" : ""}`, "data-date": key, style: `--i:${i}` },
-          h("div", { class: "day-head" }, h("b", null, `${d.toLocaleDateString("en-US", { weekday: "short" })} ${d.getDate()}`),
-            h("small", null, daySummary(key) || "free")),
-          h("div", { class: "day-body", style: `height:${(DAY_END - DAY_START) * PX}px` },
-            ...fixedSpans(s.rules, d, s.events).filter((f) => f.kind !== "break").map((f) => {
-              const a = Math.max(DAY_START, f.s.getHours() * 60 + f.s.getMinutes()), z = Math.min(DAY_END, f.e.getDate() !== f.s.getDate() ? DAY_END : f.e.getHours() * 60 + f.e.getMinutes());
-              const label = f.kind === "school" || f.kind === "event" ? fixedLabel(f.kind, f.title).filter((x) => typeof x === "string") : "";
-              return z > a ? h("div", { class: `span ${f.kind}`, title: f.title, style: `top:${(a - DAY_START) * PX}px;height:${(z - a) * PX}px` }, z - a > 40 ? label : "") : null;
-            }),
-            ...weekRuns(s.blocks.filter((b) => b.date === key && b.status !== "missed"), s.rules.break_min).map((run) => {
-              const b = run[0], last = run[run.length - 1];
-              const st = parseLocal(b.start), a = st.getHours() * 60 + st.getMinutes();
-              const span = minutesBetween(st, parseLocal(last.end));
-              const study = run.reduce((sum, x) => sum + mins(x), 0);
-              const allDone = run.every((x) => x.status === "done");
-              const tip = `${b.title} · ${hm12(b.start)}–${hm12(last.end)}${run.length > 1 ? ` · ${run.length} blocks with breaks` : ""}`;
-              const el = h("div", { class: `wblk ${color(b)} ${allDone ? "done" : "planned"} ${run.length > 1 ? "run" : ""}`,
-                draggable: b.status === "planned" ? "true" : "false", "data-id": b.id,
-                style: `top:${(a - DAY_START) * PX}px;height:${Math.max(22, span * PX - 3)}px`, title: tip,
-                onclick: () => openBlock(b) },
-                h("b", null, shortTitle(b, true)),
-                span >= 35 ? h("small", null, `${hm12(b.start)} · ${fmtMins(study)}${run.length > 1 ? ` · ${run.length}×` : ""}`) : null,
-                ...(run.length > 1 ? run.slice(1).map((x) => h("i", { class: "wblk-cut", style: `top:${minutesBetween(st, parseLocal(x.start)) * PX - 2}px` })) : []));
-              el.addEventListener("dragstart", (e) => { e.dataTransfer!.setData("text/plain", b.id); e.dataTransfer!.effectAllowed = "move"; el.classList.add("dragging"); });
-              el.addEventListener("dragend", () => el.classList.remove("dragging"));
-              return el;
-            })));
+          h("div", { class: "day-head" },
+            h("div", { class: "day-title" },
+              h("span", { class: "day-dow" }, d.toLocaleDateString("en-US", { weekday: "short" })),
+              h("b", { class: "day-num" }, String(d.getDate()))),
+            h("small", null, daySummary(key) || allDayTitle(d) || "")),
+          h("div", { class: "day-body", style: `height:${(DAY_END - DAY_START) * PX}px` }, ...items.map((x) => x.el), nowLine));
         const bodyEl = col.querySelector(".day-body") as HTMLElement;
+        pickTime(bodyEl, key);
         bodyEl.addEventListener("dragover", (e) => { e.preventDefault(); bodyEl.classList.add("over"); });
         bodyEl.addEventListener("dragleave", () => bodyEl.classList.remove("over"));
         bodyEl.addEventListener("drop", (e) => {
@@ -483,8 +1119,9 @@ function Week(s: State) {
           const id = e.dataTransfer!.getData("text/plain");
           const y = e.clientY - bodyEl.getBoundingClientRect().top;
           const m = Math.round((DAY_START + y / PX) / 15) * 15;
-          const err = engine.moveBlock(id, key, `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
-          toast(err ?? "Moved and pinned. Everything else re-planned.", err ? "warn" : "ok");
+          const hmStr = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+          const blk = s.blocks.find((x) => x.id === id);
+          moveBlockWithPrompt(id, blk?.title ?? "Block", key, hmStr);
         });
         return col;
       })),
@@ -547,6 +1184,58 @@ function openDailyReview() {
   ));
 }
 
+// ------------------------------------------------------------------ matrices
+let tasksMode: "list" | "matrix" = "list";
+const QUAD_ORDER: Quadrant[] = ["do", "schedule", "quick", "later"];
+function QuadPill(r: TaskRank) {
+  return h("span", { class: `qpill q-${r.quadrant}`, title: r.why }, QUADRANT[r.quadrant].label);
+}
+/** Urgent x important grid; each chip opens the task in the list. */
+function MatrixGrid(ranked: TaskRank[]) {
+  const t0 = now();
+  return h("section", { class: "card matrix-card", style: "--i:1" },
+    h("div", { class: "matrix-axes" },
+      h("span", { class: "axis-y" }, "Important ↑"),
+      h("div", { class: "matrix-grid" }, ...QUAD_ORDER.map((q) => {
+        const list = ranked.filter((r) => r.quadrant === q);
+        const mins = list.reduce((a, r) => a + Math.max(0, (r.task.human_minutes ?? r.task.estimated_minutes) - r.task.logged_minutes), 0);
+        return h("div", { class: `quad q-${q}` },
+          h("header", null, h("b", null, QUADRANT[q].label), h("small", null, `${list.length} · ${fmtMins(Math.round(mins / 5) * 5) || "0m"}`)),
+          h("p", { class: "muted small quad-hint" }, QUADRANT[q].hint),
+          list.length ? h("ul", null, ...list.slice(0, 8).map((r) => h("li", null,
+            h("button", { type: "button", class: `qchip ${courseColor(r.task.course || "x")}`, title: r.why,
+              onclick: () => { tasksMode = "list"; openTaskId = r.task.id; render(); } },
+              h("span", null, r.task.title),
+              h("small", null, `${EFFORT_IMPACT[r.kind]}${r.task.due_at ? ` · ${dueText(parseLocal(r.task.due_at), t0)}` : ""}`)))),
+            list.length > 8 ? h("li", { class: "muted small" }, `+${list.length - 8} more`) : null)
+            : h("p", { class: "muted small" }, "Nothing here"));
+      })),
+      h("span", { class: "axis-x" }, "Urgent →")),
+    h("p", { class: "muted small" }, "The planner uses this matrix: on the same deadline day, Do now and quick wins get the earlier, better slots. Ask the coach \"what should I do first?\" for the ranked list."));
+}
+/** The matrix the AI just built, inside the coach card. */
+function CoachMatrix(mx: NonNullable<Engine["lastMatrix"]>) {
+  if (mx.kind === "tasks") {
+    return h("ol", { class: "coach-matrix rank" }, ...mx.ranked.slice(0, 6).map((r, i) => h("li", null,
+      h("span", { class: "rank-n" }, String(i + 1)),
+      h("div", null, h("b", null, r.task.title), h("small", null, `${r.task.course || "Personal"} · ${EFFORT_IMPACT[r.kind]}`)),
+      QuadPill(r))));
+  }
+  const r = mx.result;
+  const best = Math.max(...r.ranking.map((x) => x.total));
+  return h("div", { class: "coach-matrix decision" },
+    mx.question ? h("b", null, mx.question) : null,
+    h("div", { class: "table-wrap" }, h("table", null,
+      h("thead", null, h("tr", null, h("th", null, ""), ...mx.criteria.map((c, i) =>
+        h("th", { title: c.lower_better ? "lower is better" : "" }, c.name, h("small", null, ` ×${Math.round(r.weights[i] * 100)}%${c.lower_better ? " ↓" : ""}`))),
+        h("th", null, "Total"))),
+      h("tbody", null, ...r.ranking.map((row) => h("tr", { class: row.total === best ? "win" : "" },
+        h("th", null, row.option), ...row.parts.map((p) => h("td", null, h("span", { class: "cell", style: `--v:${p / 10}` }, String(Math.round(p))))),
+        h("td", null, h("b", null, String(row.total)))))))),
+    h("p", { class: "small" }, h("b", null, r.margin < 0.5 ? "Too close to call" : r.robust ? `${r.winner} wins clearly` : `${r.winner} wins, but it depends on your weights`),
+      ` · by ${r.margin} · deciding factor: ${r.deciding}`));
+}
+
 // ------------------------------------------------------------------ Tasks (estimation matrix)
 function Tasks(s: State) {
   const t0 = now();
@@ -559,7 +1248,9 @@ function Tasks(s: State) {
     ["This week", open.filter((t) => t.due_at && parseLocal(t.due_at) >= soon && parseLocal(t.due_at) < week)],
     ["Later", open.filter((t) => !t.due_at || parseLocal(t.due_at) >= week)],
   ];
+  const ranks = new Map(rankTasks(s, t0, open).map((r) => [r.task.id, r]));
   const totalMin = open.reduce((a, t) => a + Math.max(0, (t.human_minutes ?? t.estimated_minutes) - t.logged_minutes), 0);
+  const spare = cushion(s, t0, engine.pace(s));
   const lastSync = s.meta.last_canvas_sync;
   const staleHours = lastSync ? (t0.getTime() - parseLocal(lastSync).getTime()) / 3600000 : Infinity;
   const staleSync = staleHours > 24;
@@ -573,20 +1264,26 @@ function Tasks(s: State) {
   });
   return [
     h("div", { class: "card-head pad" },
-      h("div", null, h("h1", null, "Tasks"), h("small", { class: "muted" }, open.length ? `${open.length} open · about ${fmtMins(Math.round(totalMin / 5) * 5)} of work` : "")),
+      h("div", null, h("h1", null, "Tasks"), h("small", { class: "muted" }, open.length ? `${open.length} open · about ${fmtMins(Math.round(totalMin / 5) * 5)} of work` : ""),
+        spare ? h("small", { class: spare.minutes < 0 ? "late" : "muted", title: "Free study time before this deadline, minus all the work due by then" },
+          `${spare.minutes < 0 ? `${fmtMins(-spare.minutes)} short` : `${fmtMins(spare.minutes)} to spare`} before ${spare.task.title}`) : null),
       h("div", { class: "row wrap" },
         hasCleanup ? h("button", { class: "btn ghost sm", onclick: () => { const n = engine.cleanupImportedTasks(); toast(n ? `Cleaned up ${n} duplicate/old task(s).` : "Nothing to clean up.", "ok"); } }, "Clean up") : null,
         h("button", { class: "btn ghost sm", onclick: (e: Event) => void doCanvasSync(e.currentTarget as HTMLButtonElement) }, svg(ICON.sync), "Sync Canvas"),
+        h("div", { class: "seg", role: "group", "aria-label": "Task view" },
+          h("button", { type: "button", class: tasksMode === "list" ? "on" : "", "aria-pressed": String(tasksMode === "list"), onclick: () => { tasksMode = "list"; render(); } }, "List"),
+          h("button", { type: "button", class: tasksMode === "matrix" ? "on" : "", "aria-pressed": String(tasksMode === "matrix"), onclick: () => { tasksMode = "matrix"; render(); } }, "Matrix")),
         h("button", { class: "btn ghost sm", onclick: openAddTask }, svg(ICON.plus), "Add"))),
     staleSync && open.some((t) => t.source === "canvas") ? h("section", { class: "card risk", style: "--i:0" },
       h("b", null, "Canvas sync is stale: "),
       h("span", null, lastSync ? `last synced ${ago(lastSync)}. ` : "not synced recently. "),
       h("button", { class: "link", onclick: () => void doCanvasSync() }, "Sync now")) : null,
     AttentionCard(s),
+    open.length && tasksMode === "matrix" ? MatrixGrid(rankTasks(s, t0, open.filter((t) => !isPianoItem(t)))) :
     open.length ? h("section", { class: "card tasklist", style: "--i:1" },
       ...groups.filter(([, list]) => list.length).map(([label, list]) => h("div", { class: "tgroup" },
         h("h4", { class: label === "Overdue" ? "late" : "" }, label, h("span", null, String(list.length)), " "),
-        h("ul", null, list.map((t) => TaskRow(t)))))) :
+        h("ul", null, list.map((t) => TaskRow(t, ranks.get(t.id))))))) :
       h("section", { class: "card empty empty-state", style: "--i:1" },
         h("span", { class: "empty-icon", "aria-hidden": "true" }, svg(ICON.check)),
         h("h2", null, "You're all caught up"),
@@ -634,7 +1331,7 @@ function dueText(due: Date, t: Date): string {
   if (d === 1) return `tomorrow ${time}`;
   return `${due.toLocaleDateString("en-US", { weekday: "short", month: d > 6 ? "short" : undefined, day: d > 6 ? "numeric" : undefined })} ${time}`;
 }
-function TaskRow(t: Task) {
+function TaskRow(t: Task, rank?: TaskRank) {
   const est = t.human_minutes ?? t.estimated_minutes;
   const due = t.due_at ? parseLocal(t.due_at) : null;
   const hrs = due ? (due.getTime() - now().getTime()) / 3600000 : Infinity;
@@ -650,6 +1347,7 @@ function TaskRow(t: Task) {
         h("small", null, [t.course || "Personal", TASK_TYPE[t.category] ?? t.task_type, submit].filter(Boolean).join(" · "),
           due ? h("span", { class: `due ${hrs < 0 ? "rolled" : hrs < 24 ? "soon" : ""}` }, ` · ${dueText(due, now())}`) : null,
           needsDueCheck(t) ? h("span", { class: "pill warm", style: "margin-left:6px", title: "Imported deadline — verify due time" }, "Check due") : null)),
+      rank ? QuadPill(rank) : null,
       h("span", { class: "trow-min", title: t.est_source === "human" ? "your estimate" : "estimated" }, est ? fmtMins(est) : "—")),
     h("button", { class: "icon-btn sm done-btn", "aria-label": `Mark ${t.title} done`, title: "Done", onclick: () => { engine.markDone(t.id); confetti(); } }, svg(ICON.check)));
   if (isOpen) row.append(TaskDetail(t, est, desc));
@@ -665,10 +1363,10 @@ function TaskDetail(t: Task, est: number, desc: string) {
   return h("div", { class: "trow-detail" },
     t.first_step ? h("label", { class: `first-step ${t.first_step_done ? "done" : ""}` },
       h("input", { type: "checkbox", checked: !!t.first_step_done, onchange: () => {
-        store.update((st) => { const tk = st.tasks.find((x) => x.id === t.id); if (tk) tk.first_step_done = !tk.first_step_done; });
-        if (!t.first_step_done) { navigator.vibrate?.([30, 40, 60]); confetti(); }
+        if (tickStep(t.id)) { navigator.vibrate?.([30, 40, 60]); confetti(); }
       } }),
       h("span", null, t.first_step)) : null,
+    StepList(t),
     desc ? h("p", { class: "desc" }, desc.length > 320 ? desc.slice(0, 320) + "…" : desc) : null,
     t.est_why ? h("p", { class: "muted small" }, `Why ${est} min: ${t.est_why}`) : null,
     h("div", { class: "detail-grid" },
@@ -681,9 +1379,8 @@ function TaskDetail(t: Task, est: number, desc: string) {
     h("div", { class: "row wrap" },
       h("button", { class: "btn primary sm", onclick: () => engine.timerStart({ taskId: t.id, bucket: SCHOOL }) }, svg(ICON.play), "Focus now"),
       h("button", { class: "btn ghost sm", onclick: async () => {
-        const sTxt = await generateFirstStep(t);
-        store.update((st) => { const tk = st.tasks.find((x) => x.id === t.id); if (tk) { tk.first_step = sTxt; tk.first_step_done = false; } });
-      } }, "⚡ 2-Min First Step"),
+        await breakDownTask(t);
+      } }, "⚡ Break into steps"),
       h("button", { class: "btn ghost sm", onclick: () => { navigator.vibrate?.([30, 40, 60]); engine.markDone(t.id); confetti(); } }, svg(ICON.check), "Done")));
 }
 
@@ -707,7 +1404,7 @@ function GradesCard(s: State) {
       h("span", { class: "muted small" }, weekly ? `+${fmtMins(weekly)} review/week · ` : "", `updated ${ago(last)} · `,
         h("button", { class: "link", onclick: async (e: Event) => { const b = e.currentTarget as HTMLButtonElement; b.textContent = "Refreshing…"; await refreshGrades(true); toast("Grades refreshed. The plan follows them.", "ok"); render(); } }, "Refresh"))),
     h("ul", { class: "grade-list" },
-      ...focus.map((f) => h("li", { class: `grade-row ${f.level}`, tabindex: "0", title: `${f.reason}. Tap to set a goal.`, onclick: () => openGrade(f.course), onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") openGrade(f.course); } },
+      ...focus.map((f) => h("li", { class: `grade-row lvl-${f.level}`, tabindex: "0", title: `${f.reason}. Tap to set a goal.`, onclick: () => openGrade(f.course), onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") openGrade(f.course); } },
         h("span", { class: "g-name" }, f.course),
         h("div", { class: "g-bar", role: "img", "aria-label": `${f.score}% of a ${f.target}% goal` },
           h("i", { style: `width:${pct(f.score)}%` }), h("span", { class: "g-goal", style: `left:${pct(f.target)}%` })),
@@ -797,6 +1494,8 @@ function Inbox(s: State) {
   const drafts = [...s.drafts].reverse();
   const st = integrations as Record<string, boolean | Record<string, string> | string>;
   const chip = (on: unknown, label: string) => h("button", { type: "button", class: `chip ${on ? "on" : "off"}`, title: on ? "Connected — click to edit" : "Not set up — click to connect", onclick: () => void openConnections() }, on ? "● " : "○ ", label);
+  const hasApprovable = s.inbox.some((i) => i.status === "new") || s.drafts.some((d) => d.status === "draft" || d.status === "failed");
+  const pendingDraftCount = drafts.filter((d) => d.status === "draft" || d.status === "failed").length;
   return [
     h("div", { class: "card-head pad" }, h("h1", null, "Inbox"),
       h("div", { class: "row wrap" },
@@ -804,11 +1503,35 @@ function Inbox(s: State) {
         h("button", { class: "btn ghost", onclick: () => void openConnections() }, "Connect"),
         h("button", { class: "btn ghost", onclick: (e: Event) => void testConnections(e.currentTarget as HTMLButtonElement) }, svg(ICON.check), "Test"),
         st.discord_post ? h("button", { class: "btn ghost", onclick: () => void sharePlan() }, svg(ICON.chat), "Share plan") : null,
-        h("button", { class: "btn ghost", onclick: () => openCompose() }, svg(ICON.mail), "New email"))),
+        h("button", { class: "btn ghost", onclick: () => openCompose() }, svg(ICON.mail), "New email"),
+        hasApprovable ? h("button", {
+          class: "btn primary",
+          id: "approve-all-btn",
+          "aria-label": "Approve all inbox items and send pending drafts",
+          onclick: async (e: Event) => {
+            const btn = e.currentTarget as HTMLButtonElement;
+            btn.disabled = true;
+            try {
+              const res = await engine.approveAll();
+              const parts: string[] = [];
+              if (res.accepted > 0) parts.push(`${res.accepted} inbox item${res.accepted > 1 ? "s" : ""} accepted`);
+              if (res.sent > 0) parts.push(`${res.sent} draft${res.sent > 1 ? "s" : ""} sent`);
+              if (res.failed > 0) {
+                const uniqErrs = [...new Set(res.errors.filter(Boolean))];
+                const detail = uniqErrs.length ? `: ${uniqErrs[0]}${uniqErrs.length > 1 ? ` (+${uniqErrs.length - 1} more)` : ""}` : "";
+                parts.push(`${res.failed} failed${detail}`);
+              }
+              toast(parts.length ? `${parts.join(", ")}.` : "Nothing to approve.", res.failed > 0 ? "warn" : "ok");
+            } finally {
+              btn.disabled = false;
+              render();
+            }
+          },
+        }, svg(ICON.check), "Approve All") : null)),
     h("div", { class: "chips pad" }, chip(st.email_read, "Email in"), chip(st.email_send, "Email out"), chip(st.discord_read, "Discord in"),
       chip(st.discord_post, "Discord post"), chip(st.canvas_server_token, "Canvas")),
     st.errors && Object.keys(st.errors as object).length ? h("p", { class: "soft-note pad" }, Object.entries(st.errors as Record<string, string>).map(([k, v]) => `${k}: ${v}`).join(" · ")) : null,
-    h("div", { class: "seg", role: "tablist" }, ([["new", "New"], ["drafts", `Drafts${drafts.filter((d) => d.status === "draft").length ? ` (${drafts.filter((d) => d.status === "draft").length})` : ""}`], ["all", "All"]] as const)
+    h("div", { class: "seg", role: "tablist" }, ([["new", "New"], ["drafts", `Drafts${pendingDraftCount ? ` (${pendingDraftCount})` : ""}`], ["all", "All"]] as const)
       .map(([k, l]) => h("button", { class: inboxTab === k ? "on" : "", role: "tab", onclick: () => { inboxTab = k; lastView = null; render(); } }, l))),
     inboxTab === "drafts"
       ? (drafts.length ? h("div", { class: "stack" }, drafts.map((d, i) => DraftCard(d, i))) : h("section", { class: "card empty" }, h("p", { class: "muted" }, "No drafts. Ask me: “email my counselor about a 1:1 this week”.")))
@@ -1014,7 +1737,7 @@ function openFinish() {
   const recallInp = h("input", { placeholder: "Quick recall: what did you learn or finish?", autocomplete: "off" });
   const done = (outcome: "done" | "need_more" | "partial", more?: number) => {
     close(); engine.finishSession({ energy, outcome, moreMinutes: more, note: recallInp.value, confidence });
-    if (outcome === "done") { confetti(); toast(confidence === 1 && recallInp.value.trim() ? "Logged + scheduled a 20m review in 2 days." : "Logged. Nice work! 🎉", "ok"); } else toast("Logged. The plan adjusted.", "ok");
+    if (outcome === "done") { confetti(); toast(confidence === 1 && recallInp.value.trim() ? "Logged + scheduled a spaced 20m review." : "Logged. Nice work! 🎉", "ok"); } else toast("Logged. The plan adjusted.", "ok");
   };
   const close = sheet("How did it go?", h("div", { class: "stack" },
     h("label", null, "Recall / takeaway (optional)", recallInp),
@@ -1031,9 +1754,21 @@ function openFinish() {
 // ------------------------------------------------------------------ ask / chat
 async function ask(textIn?: string, speak = false): Promise<Reply[]> {
   const input = document.getElementById("ask") as HTMLInputElement;
-  const text = (textIn ?? input.value).trim();
-  if (!text) return [];
-  if (!textIn) input.value = "";
+  const typed = (textIn ?? input.value).trim();
+  if (!typed && !attachments.length) return [];
+  if (askInFlight) {
+    toast("The coach is still working. Your message is ready to send when it finishes.", "warn");
+    return [];
+  }
+  askInFlight = true;
+  const form = input.form;
+  const sendButton = form?.querySelector<HTMLButtonElement>(".send");
+  if (form) form.setAttribute("aria-busy", "true");
+  if (sendButton) sendButton.disabled = true;
+  if (!textIn) {
+    input.value = "";
+    updateAskPrompts();
+  }
   const dock = document.querySelector(".dock")!;
   const thinkBox = document.getElementById("thinking-box") as HTMLElement | null;
   if (thinkBox) {
@@ -1044,49 +1779,64 @@ async function ask(textIn?: string, speak = false): Promise<Reply[]> {
   dock.classList.add("thinking");
   const t0 = performance.now();
   try {
+    const text = await withAttachments(typed);
     const replies = await engine.run(text);
     const ms = Math.round(performance.now() - t0);
-    const aiErr = replies.find((r) => r.text.startsWith("AI error"));
-    if (llm.ready) { aiConn = aiErr ? { ok: false, ms, error: aiErr.text.slice(10), at: Date.now() } : { ok: true, ms, at: Date.now() }; renderModelChip(); }
-    const answer = engine.lastReply || replies.map((r) => r.text).join("\n");
-    for (const r of replies) if (!(r.text === engine.lastReply && engine.lastReply.length > 220)) toast(r.text, r.tone ?? "info");
+    const aiErr = llm.lastError;
+    if (llm.ready) { aiConn = aiErr ? { ok: false, ms, error: aiErr, at: Date.now() } : { ok: true, ms, at: Date.now() }; renderModelChip(); }
+    // the model's words, and then what the app actually did (one row per change)
+    const said = engine.lastReply && engine.lastVia === "llm" && !engine.pendingAsk ? engine.lastReply : "";
+    const mx = engine.lastMatrix;
+    // the matrix is drawn as a table, so its text row would only repeat it
+    const rows = replies.filter((r) => r.text !== said && r.text !== engine.pendingAsk?.question
+      && !(mx && /^(By the priority matrix|[\s\S]*Deciding factor:)/.test(r.text)));
+    if (!thinkBox) for (const r of replies) toast(r.text, r.tone ?? "info");
     if (thinkBox) {
       const usedRules = engine.lastVia === "rules";
-      const who = !llm.ready ? "Built-in rules (no AI loaded — tap Smart AI to connect)"
-        : aiErr ? `${llm.status.modelLabel ?? "AI"} — not connecting`
-          : usedRules ? `${llm.status.modelLabel ?? "AI"} · ${(ms / 1000).toFixed(1)}s · answered without a tool call`
-            : `${llm.status.modelLabel ?? "AI"} · ${(ms / 1000).toFixed(1)}s`;
-      const toolChips = engine.lastTrace
-        .filter((line) => line.startsWith("Action: "))
-        .map((line) => h("span", { class: "pill" }, line.slice(8)));
-      thinkBox.hidden = false;
+      const who = engine.lastVia === "error" ? "OpenRouter unavailable" : !llm.ready ? "Built-in rules" : aiErr ? "Built-in rules (AI unavailable)"
+        : usedRules && !llm.lastBy ? "Built-in rules" : prettyModel(llm.lastBy || llm.status.modelLabel || llm.status.model || "AI");
+      const secs = `${(ms / 1000).toFixed(ms < 10000 ? 1 : 0)}s`;
+      const close = () => { thinkBox.hidden = true; };
+      const icon = (tone: string) => h("span", { class: `change-icon ${tone}`, "aria-hidden": "true" }, tone === "ok" ? "✓" : tone === "warn" ? "!" : "i");
       const th = engine.lastThinking.trim();
+      thinkBox.hidden = false;
       thinkBox.replaceChildren(
-        h("div", { class: "activity-trace-panel" },
-          h("div", { class: "muted small" }, `Answered by ${who} · up to ${Math.min(3, Math.floor(llm.chatHistory.length / 2))} recent turns sent to the model`),
-          toolChips.length ? h("div", { class: "chips", style: "margin-top:6px" }, ...toolChips) : null,
-          answer ? h("section", { class: "assistant-answer", "aria-live": "polite" },
-            h("div", { class: "assistant-answer-title" }, "Answer"),
-            h("div", { class: "assistant-answer-text" }, answer)) : null,
-          th ? h("details", { open: true, class: "model-reasoning" },
-            h("summary", null, "Model reasoning"),
-            h("pre", { style: "white-space:pre-wrap;max-height:180px;overflow:auto;margin:6px 0 0;font-family:inherit;color:var(--muted)" }, th)) : null,
-          h("details", { open: true, class: "activity-trace" },
-            h("summary", null, "Activity trace"),
-            h("ol", null, engine.lastTrace.map((item) => h("li", null, item)))),
-          h("div", { class: "row wrap", style: "gap:6px;margin-top:6px" },
-            engine.canUndoAI ? h("button", { type: "button", class: "btn ghost sm", onclick: () => {
+        h("div", { class: "coach-card" },
+          h("header", { class: "coach-head" },
+            h("span", { class: "coach-avatar", "aria-hidden": "true" }, svg(ICON.spark)),
+            h("strong", null, "Coach"),
+            h("span", { class: "coach-meta" }, `${who} · ${secs}`),
+            h("button", { type: "button", class: "icon-btn coach-close", "aria-label": "Close", onclick: close }, svg(ICON.x))),
+          llm.lastNotice ? h("p", { class: "coach-notice", role: "status" }, llm.lastNotice) : null,
+          engine.pendingAsk ? h("section", { class: "coach-question", "aria-live": "polite" },
+            h("p", null, engine.pendingAsk.question),
+            h("div", { class: "coach-options" }, ...engine.pendingAsk.options.map((o) =>
+              h("button", { type: "button", class: "chip-btn", onclick: () => { void ask(o); } }, o))),
+            h("small", { class: "muted" }, "Or type your own answer below.")) : null,
+          said ? h("div", { class: "coach-bubble", "aria-live": "polite" }, said) : null,
+          mx ? CoachMatrix(mx) : null,
+          rows.length ? h("ul", { class: "coach-changes" }, ...rows.map((r) =>
+            h("li", { class: `change ${r.tone ?? "info"}` }, icon(r.tone ?? "info"), h("span", null, r.text)))) : null,
+          h("footer", { class: "coach-foot" },
+            engine.canUndoAI ? h("button", { type: "button", class: "chip-btn", onclick: () => {
               const label = engine.undoLastAI();
-              thinkBox.hidden = true;
+              close();
               toast(label ? `Undid: ${label}.` : "Nothing to undo.", label ? "ok" : "warn");
-            } }, "Undo this change") : null,
-            llm.ready && usedRules ? h("button", { type: "button", class: "btn primary sm", onclick: () => { thinkBox.hidden = true; void ask(text); } }, svg(ICON.spark), "Retry with AI") : null,
-            h("button", { type: "button", class: "btn ghost sm", onclick: async () => {
-              const synced = await engine.clearChatMemory();
-              thinkBox.hidden = true;
-              toast(synced ? "Persistent AI memory cleared from the relay." : "AI memory cleared locally; it will sync when the relay is available.", synced ? "ok" : "warn");
-            } }, "Clear context"),
-            h("button", { type: "button", class: "btn ghost sm", onclick: () => { thinkBox.hidden = true; } }, "Hide"))),
+            } }, "Undo") : null,
+            llm.ready && usedRules && !llm.lastBy ? h("button", { type: "button", class: "chip-btn primary", onclick: () => { close(); void ask(text); } }, svg(ICON.spark), "Retry with AI") : null,
+            h("details", { class: "coach-details" },
+              h("summary", null, "Details"),
+              usedRules ? null : contextUsedLine(),
+              th ? h("pre", { class: "coach-reasoning" }, th) : null,
+              h("ol", { class: "coach-trace" }, engine.lastTrace.map((item) => h("li", null, item))),
+              h("div", { class: "coach-detail-actions" },
+                h("button", { type: "button", class: "link-btn", onclick: async () => {
+                  if (!(await confirmSheet("Clear chat context?", "This erases the AI's recent conversation memory across your devices. Saved goals, lessons, and your schedule stay intact.", "Clear context"))) return;
+                  const synced = await engine.clearChatMemory();
+                  close();
+                  toast(synced ? "Chat context cleared." : "Chat context cleared here; it will sync when the relay is back.", synced ? "ok" : "warn");
+                } }, "Clear chat context"),
+                h("button", { type: "button", class: "link-btn", onclick: () => { close(); openGoals(); } }, "Goals, memory & context"))))),
       );
     }
     if (speak) for (const r of replies) await voice.speak(r.text);
@@ -1097,7 +1847,12 @@ async function ask(textIn?: string, speak = false): Promise<Reply[]> {
     if (thinkBox) { thinkBox.hidden = true; thinkBox.replaceChildren(); }
     toast(`Something went wrong: ${(e as Error).message ?? e}`, "warn");
     return [];
-  } finally { dock.classList.remove("thinking"); }
+  } finally {
+    askInFlight = false;
+    if (form) form.removeAttribute("aria-busy");
+    if (sendButton) sendButton.disabled = false;
+    dock.classList.remove("thinking");
+  }
 }
 
 // ------------------------------------------------------------------ voice mode
@@ -1135,14 +1890,49 @@ function openVoice() {
 
 // ------------------------------------------------------------------ screenshots
 function pickImage() { (document.getElementById("file") as HTMLInputElement).click(); }
-document.addEventListener("paste", (e) => { const f = fileFromClipboard(e); if (f) { e.preventDefault(); void handleImage(f); } });
+document.addEventListener("paste", (e) => { const f = fileFromClipboard(e); if (f) { e.preventDefault(); attachImage(f); } });
 document.addEventListener("dragover", (e) => { if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); document.body.classList.add("dropping"); } });
 document.addEventListener("dragleave", (e) => { if (!e.relatedTarget) document.body.classList.remove("dropping"); });
 document.addEventListener("drop", (e) => {
   document.body.classList.remove("dropping");
-  const f = [...(e.dataTransfer?.files ?? [])].find((x) => x.type.startsWith("image/"));
-  if (f) { e.preventDefault(); void handleImage(f); }
+  const files = [...(e.dataTransfer?.files ?? [])].filter((x) => x.type.startsWith("image/"));
+  if (files.length) { e.preventDefault(); files.slice(0, 3).forEach(attachImage); }
 });
+
+// ------------------------------------------------------------------ images as chat context
+// A pasted, dropped or picked image rides along with the next message. Its text is read on this
+// device (free) and handed to the model as context; "Add as tasks" still opens the screenshot import.
+interface Attachment { file: File; url: string; text: Promise<string> }
+let attachments: Attachment[] = [];
+function attachImage(file: File) {
+  if (attachments.length >= 3) { toast("Up to 3 images per message.", "warn"); return; }
+  const a: Attachment = { file, url: URL.createObjectURL(file), text: readImage(file).catch(() => "") };
+  attachments.push(a);
+  renderAttachments();
+  (document.getElementById("ask") as HTMLInputElement).focus();
+}
+function dropAttachment(a: Attachment) { URL.revokeObjectURL(a.url); attachments = attachments.filter((x) => x !== a); renderAttachments(); }
+function renderAttachments() {
+  const box = document.getElementById("attach-box")!;
+  box.hidden = !attachments.length;
+  box.replaceChildren(...attachments.map((a) => h("div", { class: "attach" },
+    h("img", { src: a.url, alt: "Attached image" }),
+    h("div", { class: "attach-actions" },
+      h("small", { class: "muted" }, "Sent with your message"),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => { const f = a.file; dropAttachment(a); void handleImage(f); } }, "Add as tasks")),
+    h("button", { type: "button", class: "icon-btn sm", "aria-label": "Remove image", onclick: () => dropAttachment(a) }, svg(ICON.x)))));
+}
+/** The message plus what was read from the attached images; clears the attachments. */
+async function withAttachments(text: string): Promise<string> {
+  if (!attachments.length) return text;
+  const list = attachments;
+  attachments = [];
+  renderAttachments();
+  const texts = await Promise.all(list.map((a) => a.text));
+  list.forEach((a) => URL.revokeObjectURL(a.url));
+  const parts = texts.map((t, i) => `[Image ${i + 1}${list.length > 1 ? ` of ${list.length}` : ""}, text read from it]\n${t.trim().slice(0, 2500) || "(no readable text)"}`);
+  return `${text || "Here is an image. Use it as context and help with it."}\n\n${parts.join("\n\n")}`;
+}
 
 async function handleImage(file: File) {
   const url = URL.createObjectURL(file);
@@ -1198,11 +1988,22 @@ function goSecure(): boolean {
   return true;
 }
 
+/** The relay model picked earlier, else the relay's own default. */
+function relayChoice(): string {
+  const saved = localStorage.getItem("llm_model");
+  return MODELS.find((m) => m.id === saved)?.backend === "native" ? saved! : "native";
+}
+
 /** Use the relay's model (Settings → Connections) when this browser can't run one. */
 async function useRelayAI(notifyFailure = true): Promise<boolean> {
   const token = localStorage.getItem("relay_token") ?? "";
-  const ok = await llm.load("native", { token });
-  if (ok) { toast(`Smart AI is running through your relay (${llm.status.text}).`, "ok"); void pingAI(); void engine.estimateMissing(); }
+  const ok = await llm.load(relayChoice(), { token });
+  if (ok) {
+    if (llm.status.model === "native" && llm.status.modelLabel) relayModelName = llm.status.modelLabel;
+    toast(`Smart AI is running through your relay (${llm.status.text}).`, "ok");
+    void pingAI();
+    void engine.estimateMissing();
+  }
   else if (notifyFailure) toast(llm.status.text, "warn");
   return ok;
 }
@@ -1219,6 +2020,23 @@ function openModelSheet() {
   const prog = h("div", { class: "progress" }, h("i", { style: `--w:${Math.round(llmStatus.progress * 100)}%` }));
   prog.hidden = llmStatus.state !== "loading";
   const txt = h("p", { class: "muted small", role: "status" }, llmStatus.text);
+  // Auto mode's memory: a paid-model pause and change types sent to the relay after an undo
+  const autoNote = h("p", { class: "muted small", hidden: true });
+  const statusText = () => {
+    txt.textContent = [llmStatus.text, llm.device.text].filter(Boolean).join(" · ");
+    const isAuto = !!MODELS.find((x) => x.id === llmStatus.model)?.deviceModel;
+    const paused = isAuto ? llm.paidPausedUntil : 0;
+    const undone = isAuto ? llm.distrusted.map((t) => TRACE_ACTIONS[t as keyof typeof TRACE_ACTIONS] ?? t) : [];
+    const parts = [
+      paused ? `Paid models paused until ${new Date(paused).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} (OpenRouter refused payment).` : "",
+      undone.length ? `After your undo, the relay handles: ${undone.join(", ")}.` : "",
+    ].filter(Boolean);
+    autoNote.hidden = !parts.length;
+    autoNote.replaceChildren(parts.join(" "), undone.length ? h("button", {
+      type: "button", class: "btn ghost sm",
+      onclick: () => { llm.resetDeviceTrust(); statusText(); toast("On-device answers are trusted again.", "ok"); },
+    }, "Trust this device again") : "");
+  };
   const startBtn = h("button", { class: "btn primary" }, svg(ICON.spark), "Use selected model");
   const gpuNote = h("div", { class: "gpu-note", hidden: true });
 
@@ -1245,6 +2063,7 @@ function openModelSheet() {
       badge.className = `pill${active ? " warm" : ""}`;
       badge.textContent = active ? "Active" : isSelected && llmStatus.state === "loading" && llmStatus.model === id
         ? "Switching…" : isSelected ? "Selected" : MODELS.find((x) => x.id === id)?.size ?? "";
+      if (id.startsWith("relay:") && !active && !isSelected) badge.textContent = "Paid";
       cardNames.get(id)!.textContent = id === "native" && relayModelName
         ? relayModelName : MODELS.find((x) => x.id === id)?.label ?? id;
     }
@@ -1253,13 +2072,17 @@ function openModelSheet() {
     startBtn.disabled = llmStatus.state === "loading" && llmStatus.model === selected;
     prog.hidden = llmStatus.state !== "loading";
     (prog.firstElementChild as HTMLElement).style.setProperty("--w", `${Math.round(llmStatus.progress * 100)}%`);
-    txt.textContent = llmStatus.text;
+    statusText();
     const activeName = modelDisplayName(llmStatus.model, llmStatus.modelLabel);
+    const routing = llmStatus.model === "native" ? relayPoolSummary() : null;
+    const routingSuffix = llmStatus.model === "native" && relayFallbackActive
+      ? " · Cloud fallback"
+      : routing?.short ? ` · ${routing.short}` : "";
     const activeTxt = llmStatus.state === "ready"
-      ? `Active: ${llmStatus.provider ?? "AI"} · ${activeName}`
+      ? `Active: ${llmStatus.provider ?? "AI"} · ${activeName}${routingSuffix}`
       : llmStatus.state === "loading" ? `Switching to ${activeName} · ${llmStatus.text}`
         : llmStatus.state === "error" ? `Couldn't load ${activeName} · ${llmStatus.text}`
-          : "No model active · built-in rules are available";
+          : "No model active · connect to Relay AI to chat";
     unloadBtn.hidden = llmStatus.state !== "ready";
     banner.replaceChildren(
       h("div", { class: "ai-banner-left" },
@@ -1276,7 +2099,9 @@ function openModelSheet() {
     localStorage.setItem("llm_model", id);
     localStorage.setItem("llm_thinking", think.checked ? "1" : "0");
     syncSelection();
-    if (!force && llmStatus.state === "ready" && llmStatus.model === id) return;
+    // picking Auto is the student's go-ahead for its one-time on-device download
+    if (m.deviceModel) localStorage.setItem(DEVICE_OK, "1");
+    if (!force && llmStatus.state === "ready" && llmStatus.model === id) return void llm.startDevice();
     if (llmStatus.state === "loading" && llmStatus.model === id) return;
     const request = ++selectionGeneration;
     aiConn = null;
@@ -1318,8 +2143,8 @@ function openModelSheet() {
   let showAllBrowser = false;
   const makeCard = (m: typeof MODELS[number]) => {
     const isActive = llmStatus.state === "ready" && llmStatus.model === m.id;
-    const sub = m.backend === "native"
-      ? relayMeta
+    const sub = m.id === "native" ? relayMeta
+      : m.backend === "native" ? h("span", { class: "muted small" }, m.note ?? "")
       : h("span", { class: "muted small" }, `${(m.vram / 1000).toFixed(1)} GB VRAM${m.note ? ` · ${m.note}` : ""}`);
     const btn = h("button", {
       type: "button",
@@ -1328,8 +2153,8 @@ function openModelSheet() {
       onclick: () => void activateModel(m.id),
     },
       h("div", { class: "row", style: "justify-content:space-between;align-items:center;width:100%;gap:8px" },
-        h("strong", { class: "model-card-name" }, m.backend === "native" && relayModelName ? relayModelName : m.label),
-        h("span", { class: `pill${isActive ? " warm" : ""}` }, isActive ? "Active" : m.backend === "native" ? "No download" : m.size)),
+        h("strong", { class: "model-card-name" }, m.id === "native" && relayModelName ? relayModelName : m.label),
+        h("span", { class: `pill${isActive ? " warm" : ""}` }, isActive ? "Active" : m.id === "native" ? "No download" : m.relayModel ? "Paid" : m.size)),
       sub);
     cards.set(m.id, btn);
     cardNames.set(m.id, btn.querySelector(".model-card-name") as HTMLElement);
@@ -1363,6 +2188,7 @@ function openModelSheet() {
   );
 
   void LLMClient.nativeStatus(token).then((st) => {
+    relayFallbackActive = !!st.fallback;
     if (!st.ok) {
       relayModelName = "";
       relayMeta.textContent = st.error
@@ -1377,7 +2203,12 @@ function openModelSheet() {
         : st.url?.includes("azure.com") ? "Azure" : "Ollama";
     relayModelName = st.model ?? "lfm2.5";
     const ctxK = Math.round((st.context_window ?? 32768) / 1024);
-    relayMeta.textContent = `${prov} · ${relayModelName} · ${ctxK}K ctx`;
+    const routing = relayPoolSummary();
+    const extras = [
+      st.fallback ? "Cloud fallback active" : "",
+      routing.detail,
+    ].filter(Boolean);
+    relayMeta.textContent = `${prov} · ${relayModelName} · ${ctxK}K ctx${extras.length ? ` · ${extras.join(" · ")}` : ""}`;
     renderModelChip();
     syncSelection();
   });
@@ -1400,7 +2231,7 @@ function openModelSheet() {
   syncSelection();
   const unsub = setInterval(() => {
     (prog.firstElementChild as HTMLElement).style.setProperty("--w", `${Math.round(llmStatus.progress * 100)}%`);
-    txt.textContent = llmStatus.text;
+    statusText();
   }, 300);
 
   closeSheet = sheet("AI & Model Selection", h("div", { class: "stack" },
@@ -1410,6 +2241,7 @@ function openModelSheet() {
     h("p", { class: "muted small" }, "Pick a model to switch immediately. Your model choice and conversation history are kept across switches."),
     thinkRow,
     txt,
+    autoNote,
     prog,
     h("div", { class: "row end" },
       h("button", { type: "button", class: "btn ghost", onclick: () => { closeSheet(); void openConnections(); } }, "Configure Relay AI…"),
@@ -1476,6 +2308,187 @@ function openLoginSheet() {
   userInp.focus();
 }
 
+const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
+const money = (n: number) => (n === 0 ? "$0" : n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`);
+
+/** One line under an answer: how full the model's window was, and the cost. */
+/** "nvidia/nemotron-3-ultra-550b-a55b:free" -> "Nemotron 3 Ultra" */
+export function prettyModel(id: string): string {
+  if (!/\//.test(id) && !/:free$/.test(id)) return id;
+  const base = id.split("/").pop()!.replace(/:free$/, "").replace(/-preview$/, "");
+  const words = base.split("-").filter((w) => !/^(a?\d+b|instruct|it|chat|v\d+)$/i.test(w));
+  return words.map((w) => (/^\d/.test(w) ? w : w.charAt(0).toUpperCase() + w.slice(1))).join(" ");
+}
+
+function contextUsedLine() {
+  const u = llm.lastUsage, c = llm.lastContext;
+  if (u) {
+    const pct = u.context_window ? ` (${Math.max(1, Math.round(u.prompt_tokens / u.context_window * 100))}% of its ${compact(u.context_window)} window)` : "";
+    return h("div", { class: "muted small" }, `${u.model} · ${compact(u.prompt_tokens)} tokens in${pct}, ${compact(u.completion_tokens)} out${u.cost ? ` · ${money(u.cost)}` : ""}${c?.depth === "long" ? " · long-range view" : ""}`);
+  }
+  return c ? h("div", { class: "muted small" }, `About ${compact(c.tokens)} tokens of plan and ${compact(c.history)} of chat sent`) : null;
+}
+
+interface UsageTotal { model?: string; requests: number; prompt_tokens: number; completion_tokens: number; cached_tokens: number; cost: number }
+interface UsageReport { today: UsageTotal; month: UsageTotal; models: UsageTotal[]; key?: { limit: number | null; limit_remaining: number | null } | null }
+
+/** The student's long-range goals, what the AI is given, and what it has used. */
+function openGoals() {
+  const list = h("div", { class: "stack" });
+  const sees = h("div", { class: "stack" });
+  const kept = h("div", { class: "stack" });
+  const learned = h("div", { class: "stack" });
+  const trendBox = h("div");
+  const used = h("div", { class: "stack" }, h("p", { class: "muted small" }, "Loading usage…"));
+  const text = h("input", { placeholder: "e.g. Qualify for AIME this year", maxlength: "280", "aria-label": "New goal or preference" });
+  const kind = h("select", { "aria-label": "Type" }, h("option", { value: "goal" }, "Goal"), h("option", { value: "note" }, "Preference"));
+  const by = h("input", { type: "date", "aria-label": "Target date (optional)" });
+  const section = (depth: Depth, title: string) => {
+    const fitted = fitContext(contextSections(store.state, "", now(), depth === "long"), BUDGETS.relay[depth].context);
+    return h("details", { open: depth === "long" },
+      h("summary", null, `${title}: about ${compact(fitted.tokens)} of ${compact(fitted.budget)} tokens`),
+      h("ul", { class: "small" }, fitted.sections.map((s) => h("li", null, `${s.name}: ${s.state === "left out" ? "left out" : `${compact(s.tokens)}${s.state === "shortened" ? " (shortened)" : ""}`}`))));
+  };
+  const draw = () => {
+    const goals = store.state.goals ?? [];
+    list.replaceChildren(...(goals.length ? goals.map((g) => h("div", { class: "row", style: "justify-content:space-between" },
+      h("span", null, `${g.kind === "note" ? "Preference: " : ""}${g.text}${g.by ? ` (by ${g.by})` : ""}`,
+        g.kind === "goal" ? h("span", { class: "muted small" }, goalPace(store.state, g, new Date()).replace(/^ \[|\]$/g, " ")) : null),
+      h("button", { type: "button", class: "btn ghost sm", "aria-label": `Remove ${g.text}`, onclick: () => {
+        store.update((st) => { st.goals = (st.goals ?? []).filter((x) => x.id !== g.id); });
+        draw();
+      } }, "Remove")))
+      : [h("p", { class: "muted small" }, "Nothing saved yet. Add one here, or tell the assistant “my goal is …”.")]));
+    const decisions = store.state.decisions ?? [];
+    kept.replaceChildren(...(decisions.length ? decisions.slice().reverse().map((d) => h("div", { class: "row", style: "justify-content:space-between" },
+      h("span", { class: "small" }, `${d.date} · ${d.did}${d.said === MCP_SAID ? " · via your assistant" : ""}`),
+      h("button", { type: "button", class: "btn ghost sm", "aria-label": `Forget ${d.did}`, onclick: () => {
+        store.update((st) => { st.decisions = (st.decisions ?? []).filter((x) => x !== d && !(x.key && x.key === d.key)); });
+        draw();
+      } }, "Forget")))
+      : [h("p", { class: "muted small" }, "None yet. When you change weekly hours, goal days or your routine in chat or through your assistant, it's kept here so later plans respect it.")]));
+    const notes = store.state.ai_notes ?? [];
+    const label = { profile: "About you", lesson: "Lesson", slang: "Your word" } as const;
+    learned.replaceChildren(...(notes.length ? notes.slice().sort((a, b) => a.kind.localeCompare(b.kind) || b.date.localeCompare(a.date)).map((n) =>
+      h("div", { class: "row", style: "justify-content:space-between" },
+        h("span", { class: "small" }, h("strong", null, `${label[n.kind]}: `), n.kind === "slang" ? `“${n.term}” = ${n.meaning}` : n.text,
+          n.source === "auto" ? h("span", { class: "muted" }, " · from a correction") : null),
+        h("button", { type: "button", class: "btn ghost sm", "aria-label": `Forget ${n.text}`, onclick: () => {
+          store.update((st) => { st.ai_notes = (st.ai_notes ?? []).filter((x) => x.id !== n.id); });
+          draw();
+        } }, "Forget")))
+      : [h("p", { class: "muted small" }, "Nothing yet. It learns when you correct it, use your own words for things, or say “remember …”.")]));
+    const trend = trendLines(store.state, now());
+    trendBox.replaceChildren(trend ? h("pre", { class: "small", style: "white-space:pre-wrap;margin:0;font-family:inherit" }, trend)
+      : h("p", { class: "muted small" }, "No finished study sessions logged yet."));
+    sees.replaceChildren(section("quick", "Quick changes"), section("long", "Planning questions"));
+  };
+  const add = () => {
+    const value = text.value.trim();
+    if (value.length < 3) return;
+    store.update((st) => {
+      st.goals = [...(st.goals ?? []), { id: uid(), text: value, kind: kind.value as "goal" | "note", ...(by.value ? { by: by.value } : {}), added: fmtDate(now()) }].slice(-40);
+    });
+    text.value = ""; by.value = "";
+    draw();
+  };
+  text.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); add(); } });
+  draw();
+  sheet("Goals, memory & context", h("div", { class: "stack" },
+    h("h3", null, "Your goals"), list,
+    h("div", { class: "row wrap" }, text, kind, by, h("button", { type: "button", class: "btn primary sm", onclick: add }, "Add")),
+    h("h3", null, "What the coach has learned"), learned,
+    h("h3", null, "Decisions it remembers"), kept,
+    h("h3", null, "Hours per week, last 12 weeks"), trendBox,
+    h("h3", null, "What the AI is given"), sees,
+    h("h3", null, "What it has used"), used), { wide: true });
+  void api<UsageReport>("/api/llm/usage").then((u) => {
+    const line = (label: string, t: UsageTotal) => h("p", { class: "small" },
+      `${label}: ${t.requests} request${t.requests === 1 ? "" : "s"} · ${compact(t.prompt_tokens)} tokens in, ${compact(t.completion_tokens)} out · ${money(t.cost)}`);
+    used.replaceChildren(line("Today", u.today), line("This month", u.month),
+      ...(u.models.length > 1 ? [h("ul", { class: "small" }, u.models.map((m) => h("li", null, `${m.model}: ${m.requests} · ${money(m.cost)}`)))] : []),
+      ...(u.key && u.key.limit != null && !u.key.limit_remaining
+        ? [h("p", { class: "small", role: "status" }, `Your OpenRouter key has ${money(0)} left of its ${money(u.key.limit)} limit, so paid models are answered by the free one.`)] : []),
+      h("p", { class: "muted small" }, "Counted by your relay from the provider's own numbers. No message text is kept in this log."));
+  }).catch((e: Error) => used.replaceChildren(h("p", { class: "muted small" }, `Usage isn't available: ${e.message}`)));
+}
+
+const clockLabel = (time: string) => hm12(`${fmtDate(now())}T${time}`);
+
+function buildProtectedSection() {
+  const unavailTitle = h("input", { placeholder: "e.g. Swim practice, Tutoring" });
+  const unavailDate = h("input", { type: "date", value: fmtDate(now()) });
+  const unavailStart = h("input", { type: "time", value: "17:00" });
+  const unavailEnd = h("input", { type: "time", value: "18:30" });
+  const protectedList = h("div", { class: "stack", style: "gap:6px" });
+  const renderProtected = () => {
+    const cur = store.state;
+    const cr = cur.rules;
+    const todayPrefix = fmtDate(now());
+    const upcoming = [...cur.events]
+      .filter((ev) => ev.end >= todayPrefix)
+      .sort((a, b) => a.start.localeCompare(b.start));
+    const fixedItems: { label: string; detail: string; kind: string; id?: string }[] = [
+      { label: "School", detail: `${clockLabel(cr.school_start)}–${clockLabel(cr.school_end)} (weekdays, non-holidays)`, kind: "rule" },
+      ...(cr.after_school_min + (cr.commute_min ?? 0) > 0
+        ? [{ label: "After-school break", detail: `${cr.after_school_min} min${cr.commute_min ? ` + ${cr.commute_min} min commute` : ""}`, kind: "rule" }]
+        : []),
+      ...(cr.dinner_min > 0
+        ? [{ label: "Dinner", detail: `${clockLabel(cr.dinner_start)} (${cr.dinner_min} min daily)`, kind: "rule" }]
+        : []),
+      { label: "Sleep cutoff", detail: `${clockLabel(cr.sleep_cutoff)} daily`, kind: "rule" },
+      ...upcoming.map((ev) => {
+        const d = parseLocal(ev.start.slice(0, 10) + "T00:00");
+        const dayStr = d.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+        return {
+          label: ev.title,
+          detail: `${dayStr} · ${hm12(ev.start)}–${hm12(ev.end)}`,
+          kind: ev.kind,
+          id: ev.id,
+        };
+      }),
+    ];
+    protectedList.replaceChildren(...fixedItems.map((item) =>
+      h("div", { class: "row", style: "justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px" },
+        h("div", { class: "stack", style: "gap:2px;min-width:0" },
+          h("div", { class: "row", style: "gap:6px;align-items:center" },
+            h("b", { style: "font-size:13px" }, item.label),
+            h("span", { class: `pill${item.kind === "blackout" ? " warm" : ""}` }, item.kind)),
+          h("span", { class: "muted small" }, item.detail)),
+        item.id
+          ? h("div", { class: "row", style: "gap:4px;flex:none" },
+            h("button", { type: "button", class: "btn ghost sm", onclick: () => openEvent(item.id!) }, "Edit"),
+            h("button", { type: "button", class: "btn ghost sm danger", onclick: () => {
+              engine.deleteEvent(item.id!);
+              renderProtected();
+              editToast(`Removed “${item.label}” and replanned.`);
+            } }, "Remove"))
+          : null)));
+  };
+  renderProtected();
+  const addRow = h("div", { class: "row wrap" }, unavailTitle, unavailDate, unavailStart, unavailEnd,
+    h("button", { type: "button", class: "btn ghost sm", onclick: () => {
+      if (!unavailDate.value || !unavailStart.value || !unavailEnd.value) return;
+      store.update((st) => {
+        st.events.push({ id: uid(), title: unavailTitle.value.trim() || "Unavailable", kind: "blackout", start: `${unavailDate.value}T${unavailStart.value}`, end: `${unavailDate.value}T${unavailEnd.value}` });
+        engine.replanInto(st);
+      });
+      unavailTitle.value = "";
+      renderProtected();
+      toast("Unavailable time blocked and preserved on replans.", "ok");
+    } }, "Block time"));
+  return { protectedList, addRow };
+}
+
+function openProtectedBlocks() {
+  const { protectedList, addRow } = buildProtectedSection();
+  sheet("Protected & fixed blocks", h("div", { class: "stack" },
+    h("p", { class: "muted small" }, "Auto-generated from your schedule rules and calendar events (classes, dinner, blackouts)."),
+    protectedList,
+    h("h3", null, "Add unavailable time"),
+    addRow));
+}
+
 function openSettings() {
   const s = store.state;
   const clockLabel = (time: string) => hm12(`${fmtDate(now())}T${time}`);
@@ -1501,10 +2514,7 @@ function openSettings() {
   }));
   const quietWd = h("input", { value: r.quiet_weekday.join(", "), placeholder: "16:15-18:30" });
   const quietWe = h("input", { value: r.quiet_weekend.join(", "), placeholder: "09:00-12:00, 14:00-17:00" });
-  const unavailTitle = h("input", { placeholder: "e.g. Swim practice, Tutoring" });
-  const unavailDate = h("input", { type: "date", value: fmtDate(now()) });
-  const unavailStart = h("input", { type: "time", value: "17:00" });
-  const unavailEnd = h("input", { type: "time", value: "18:30" });
+  const { protectedList, addRow } = buildProtectedSection();
   const close = sheet("Settings", h("div", { class: "stack" },
     h("h3", null, "Weekly goals"), ...targets.map((t) => t.row),
     h("h3", null, "Your day & preferences"),
@@ -1514,17 +2524,14 @@ function openSettings() {
     h("div", { class: "row" },
       h("label", { style: "flex:1" }, "Preferred weekday windows", quietWd),
       h("label", { style: "flex:1" }, "Preferred weekend windows", quietWe)),
+    h("h3", null, "Protected & fixed blocks"),
+    h("p", { class: "muted small" }, "Auto-generated from your schedule rules and calendar events (classes, dinner, blackouts)."),
+    protectedList,
     h("h3", null, "Add unavailable time"),
-    h("div", { class: "row wrap" }, unavailTitle, unavailDate, unavailStart, unavailEnd,
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => {
-        if (!unavailDate.value || !unavailStart.value || !unavailEnd.value) return;
-        store.update((st) => {
-          st.events.push({ id: uid(), title: unavailTitle.value.trim() || "Unavailable", kind: "blackout", start: `${unavailDate.value}T${unavailStart.value}`, end: `${unavailDate.value}T${unavailEnd.value}` });
-          engine.replanInto(st);
-        });
-        unavailTitle.value = "";
-        toast("Unavailable time blocked and preserved on replans.", "ok");
-      } }, "Block time")),
+    addRow,
+    h("h3", null, "Goals & AI context"),
+    h("div", { class: "row wrap" },
+      h("button", { type: "button", class: "btn", onclick: () => { close(); openGoals(); } }, "Your goals and what the AI sees…")),
     h("h3", null, "Connections"),
     h("div", { class: "row wrap" },
       h("button", { type: "button", class: "btn", onclick: () => { close(); void openConnections(); } }, "Connect Discord, Gmail, Canvas & AI…"),
@@ -1598,6 +2605,16 @@ async function openConnections() {
   };
   const llmUrl = h("input", { value: savedLLMUrl });
   const llmModel = h("input", { value: String(cfg.local_llm_model ?? "").trim() || defaultModels[initialProvider] });
+  const llmFallbacks = h("input", {
+    value: String(cfg.local_llm_fallbacks ?? ""),
+    placeholder: "e.g. nvidia/nemotron-3-nano-30b-a3b:free, google/gemma-4-31b-it:free",
+  });
+  const llmRouteMode = h("select", null,
+    h("option", { value: "auto" }, "Auto-route (fast for quick tasks, primary for planning + fallback)"),
+    h("option", { value: "fallback" }, "Primary + fallback (try Model ID first, then pool in order)"),
+    h("option", { value: "pinned" }, "Single model only (no fallback)"));
+  llmRouteMode.value = ["auto", "fallback", "pinned"].includes(String(cfg.local_llm_auto_route ?? ""))
+    ? String(cfg.local_llm_auto_route) : "auto";
   const llmKey = h("input", { type: "password", placeholder: "", autocomplete: "new-password" });
   const llmCtx = h("input", { type: "number", min: "2048", max: "131072", step: "1024", value: String(cfg.local_llm_ctx ?? 32768) });
   const providerKeys: Record<string, { configured: boolean; placeholder: string; url: string; model: string }> = {
@@ -1613,7 +2630,18 @@ async function openConnections() {
   };
   const modelPresets: Record<string, { label: string; model: string; note: string }[]> = {
     openrouter: [
-      { label: "GPT-6 Luna", model: "openai/gpt-6-luna", note: "Strong reasoning · may be paid" },
+      { label: "OpenRouter Auto (Free)", model: "openrouter/free", note: "Automatically routes across free models" },
+      { label: "Nemotron 3.5 Super VL", model: "nvidia/nemotron-3.5-super-vl:free", note: "Free · tools + JSON · 1M context" },
+      { label: "Nemotron 3 Ultra 550B", model: "nvidia/nemotron-3-ultra-550b-a55b:free", note: "Free · 550B · tools + reasoning" },
+      { label: "Nemotron 3.5 Lightning", model: "nvidia/nemotron-3.5-lightning:free", note: "Free · fast · tools + reasoning" },
+      { label: "Nemotron 3 Nano Omni", model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", note: "Free · 30B reasoning · tools" },
+      { label: "Particle-1", model: "particle-ai/particle-1:free", note: "Free · tools + JSON · 1M context" },
+      { label: "Baidu ERNIE 5.5 Flash", model: "baidu/ernie-5.5-flash-preview:free", note: "Free · tools + JSON · 1M context" },
+      { label: "Gemma 4 31B", model: "google/gemma-4-31b-it:free", note: "Free · tools + JSON · 262K context" },
+      { label: "Gemma 4 26B A4B", model: "google/gemma-4-26b-a4b-it:free", note: "Free · tools + JSON · 262K context" },
+      { label: "Ling 3.2 Flash", model: "inclusionai/ling-3.2-flash:free", note: "Free · tools + JSON · 1M context" },
+      { label: "LFM3 1.7B", model: "liquid/lfm-3-1.7b:free", note: "Free · lightweight · tools + JSON" },
+      { label: "Flint v1.0", model: "recursive/flint-v1.0:free", note: "Free · tools + JSON · 262K context" },
     ],
     openai: [
       { label: "GPT-6 Luna", model: "gpt-6-luna", note: "Use the GPT-6 Luna model on your OpenAI endpoint" },
@@ -1627,6 +2655,34 @@ async function openConnections() {
   const modelDrafts: Record<string, { url: string; model: string; context: string }> = {
     [initialProvider]: { url: llmUrl.value, model: llmModel.value, context: llmCtx.value },
   };
+  const parseFallbacks = () => llmFallbacks.value.split(",").map((x) => x.trim()).filter((x) => x && x !== llmModel.value.trim());
+  const setFallbacks = (list: string[]) => {
+    const primary = llmModel.value.trim();
+    const dedup = [...new Set(list.map((x) => x.trim()).filter((x) => x && x !== primary))];
+    llmFallbacks.value = dedup.join(", ");
+    drawModelPool();
+    drawFreeCatalog();
+  };
+  const togglePoolModel = (id: string) => {
+    const cur = parseFallbacks();
+    if (cur.includes(id)) setFallbacks(cur.filter((x) => x !== id));
+    else setFallbacks([...cur, id]);
+  };
+  const modelPoolChips = h("div", { class: "model-pool-chips" });
+  const drawModelPool = () => {
+    const primary = llmModel.value.trim();
+    const extras = parseFallbacks();
+    modelPoolChips.replaceChildren(
+      ...(primary ? [h("span", { class: "model-pool-chip primary", title: "Primary model" }, `Primary: ${primary}`)] : []),
+      ...extras.map((id) => h("span", { class: "model-pool-chip" },
+        id,
+        h("button", { type: "button", "aria-label": `Remove ${id} from pool`, onclick: () => setFallbacks(extras.filter((x) => x !== id)) }, "×"))),
+    );
+  };
+  llmModel.addEventListener("input", () => { drawModelPool(); drawModelPresets(); drawFreeCatalog(); });
+  llmFallbacks.addEventListener("input", () => { drawModelPool(); drawFreeCatalog(); });
+  drawModelPool();
+
   const modelPresetList = h("div", { class: "model-presets" });
   const drawModelPresets = () => {
     const presets = modelPresets[currentProvider] ?? [];
@@ -1662,10 +2718,18 @@ async function openConnections() {
     type: "button", class: "btn ghost sm",
     onclick: () => void loadFreeCatalog(true),
   }, "Refresh");
+  const freeCatalogAddAll = h("button", {
+    type: "button", class: "btn ghost sm",
+    title: "Add all free text models to the fallback/auto-route pool",
+    onclick: () => {
+      const allIds = ["openrouter/free", ...freeCatalogModels.filter((m) => !m.id.includes("lyria")).map((m) => m.id)];
+      setFallbacks([...parseFallbacks(), ...allIds]);
+    },
+  }, "+ Add all free");
   const freeModelCatalog = h("section", { class: "openrouter-free-catalog", hidden: currentProvider !== "openrouter" },
     h("div", { class: "free-catalog-heading" },
       h("strong", null, "All free OpenRouter models"),
-      freeCatalogRefresh),
+      h("div", { class: "row" }, freeCatalogAddAll, freeCatalogRefresh)),
     h("p", { class: "small muted" },
       "Live zero-price text models. Ranked by planner tool + JSON support first, then reported intelligence benchmark, reasoning support, and context. Free tiers may be rate-limited or change."),
     freeCatalogSearch, freeCatalogStatus, freeCatalogRows);
@@ -1681,9 +2745,11 @@ async function openConnections() {
       : freeCatalogLoading ? `Loading the live catalog${freeCatalogModels.length ? ` · ${freeCatalogModels.length} cached` : ""}…`
         : freeCatalogLoaded ? `${freeCatalogModels.length} free text models · showing ${matches.length}.`
           : "Load the live list of free text models.";
+    const poolExtras = parseFallbacks();
     freeCatalogRows.replaceChildren(...matches.map((model) => {
       const rank = freeCatalogModels.indexOf(model) + 1;
       const selected = llmModel.value === model.id;
+      const inPool = poolExtras.includes(model.id);
       const context = model.context_length ? `${Math.round(model.context_length / 1024)}K context` : "context not reported";
       const intelligence = model.intelligence_index == null ? "no benchmark" : `intelligence ${model.intelligence_index.toFixed(1)}`;
       const fit = model.planner_compatible ? "Planner-ready" : "Limited planner support";
@@ -1702,6 +2768,7 @@ async function openConnections() {
         onclick: () => {
           llmModel.value = model.id;
           modelDrafts[currentProvider] = { url: llmUrl.value, model: model.id, context: llmCtx.value };
+          drawModelPool();
           drawModelPresets();
           drawFreeCatalog();
         },
@@ -1711,7 +2778,14 @@ async function openConnections() {
           h("strong", null, model.name || model.id),
           h("code", null, model.id),
           h("small", null, capabilities)),
-        h("span", { class: `pill${model.planner_compatible ? " warm" : ""}` }, fit));
+        h("span", { class: "free-model-actions" },
+          h("span", { class: `pill${model.planner_compatible ? " warm" : ""}` }, fit),
+          !selected ? h("button", {
+            type: "button",
+            class: `btn sm ${inPool ? "primary" : "ghost"}`,
+            title: inPool ? "Remove from fallback/auto-route pool" : "Add to fallback/auto-route pool (uses same API key)",
+            onclick: (e: Event) => { e.stopPropagation(); togglePoolModel(model.id); },
+          }, inPool ? "✓ In pool" : "+ Pool") : null));
     }));
     if (freeCatalogLoaded && !matches.length && !freeCatalogError)
       freeCatalogRows.replaceChildren(h("p", { class: "small muted" }, "No free models match that search."));
@@ -1853,6 +2927,8 @@ async function openConnections() {
           canvas_api_token: canvasTok.value.trim(),
           local_llm_url: llmUrl.value.trim(),
           local_llm_model: llmModel.value.trim(),
+          local_llm_fallbacks: llmFallbacks.value.trim(),
+          local_llm_auto_route: llmRouteMode.value,
           local_llm_api_key: llmKey.value.trim(),
           llm_provider: currentProvider,
           local_llm_ctx: Number(llmCtx.value) || 32768,
@@ -1895,8 +2971,13 @@ async function openConnections() {
         providerNav,
         h("div", { class: "connection-fields" },
           h("label", { class: "connection-full" }, "OpenAI-compatible URL", llmUrl),
-          h("label", null, "Model ID", llmModel),
+          h("label", null, "Primary Model ID", llmModel),
           h("label", { class: "connection-context" }, "Context length", llmCtx),
+          h("label", { class: "connection-full" }, "Auto-routing mode (same API key)", llmRouteMode),
+          h("label", { class: "connection-full" }, "Fallback / auto-route models (comma-separated, same API key)", llmFallbacks),
+          h("div", { class: "connection-full model-pool-box" },
+            h("small", { class: "muted" }, "Active model pool (click + Pool below to add models):"),
+            modelPoolChips),
           h("label", { class: "connection-full" }, "API key", llmKey)),
         modelPresetList,
         freeModelCatalog,
@@ -1950,7 +3031,7 @@ async function openSetupWizard() {
           h("button", { type: "button", class: "btn ghost", onclick: () => { localStorage.setItem("setup_done", "1"); close(); } }, "Skip"),
           h("button", { type: "button", class: "btn primary", onclick: async () => {
             await api("/api/presets/apply", { method: "POST", body: JSON.stringify({ id: presetSel.value }) }).catch(() => {});
-            store.update((st) => { st.rules.sleep_cutoff = sleepInp.value || "22:30"; engine.replanInto(st); });
+            store.update((st) => { const v = sleepInp.value; st.rules.sleep_cutoff = v && v >= "18:00" ? v : "22:30"; engine.replanInto(st); });
             step = 2; draw();
           } }, "Next")));
     } else if (step === 2) {
@@ -1985,13 +3066,13 @@ async function openSetupWizard() {
     const tok = localStorage.getItem("relay_token") ?? "";
     void LLMClient.nativeStatus(tok).then(async (st) => {
       if (st.ok) {
-        if (await llm.load("native", { token: tok, thinking: localStorage.getItem("llm_thinking") !== "0" })) {
+        if (await llm.load(relayChoice(), { token: tok, thinking: localStorage.getItem("llm_thinking") !== "0" })) {
           void pingAI();
           return;
         }
       }
       // Relay unavailable: fall back to a saved in-browser model if it can run here.
-      if (saved && saved !== "native" && await LLMClient.supported()) {
+      if (saved && relayChoice() === "native" && saved !== "native" && await LLMClient.supported()) {
         await llm.load(saved, { token: tok, thinking: localStorage.getItem("llm_thinking") !== "0" });
       } else if (!st.ok) {
         toast(`Relay AI not reachable${st.error ? `: ${st.error}` : ""}. Using built-in rules.`, "warn");
@@ -2016,7 +3097,10 @@ let tokenHintShown = false;
     setTimeout(() => toast("Signed in.", "ok"), 600);
   }
 }
-store.subscribe(() => render());
+store.subscribe(() => {
+  if (lastRenderedRevision === store.revision) renderChrome();
+  else render();
+});
 engine.onTimer = () => render();
 document.addEventListener("keydown", (e) => {
   if (e.key === "/" && !/INPUT|TEXTAREA/.test((document.activeElement as HTMLElement)?.tagName)) { e.preventDefault(); (document.getElementById("ask") as HTMLInputElement).focus(); }
@@ -2031,8 +3115,10 @@ document.addEventListener("keydown", (e) => {
     const saved = localStorage.getItem("llm_model");
     const tok = localStorage.getItem("relay_token") ?? "";
     void LLMClient.nativeStatus(tok).then(async (st) => {
-      if (st.ok && (!saved || saved === "native" || !(await LLMClient.supported()))) {
-        if (await llm.load("native", { token: tok, thinking: localStorage.getItem("llm_thinking") !== "0" })) void pingAI();
+      relayFallbackActive = !!st.fallback;
+      if (st.ok && st.model) { relayModelName = st.model; renderModelChip(); }
+      if (st.ok && (!saved || MODELS.find((m) => m.id === saved)?.backend === "native" || !(await LLMClient.supported()))) {
+        if (await llm.load(relayChoice(), { token: tok, thinking: localStorage.getItem("llm_thinking") !== "0" })) void pingAI();
       } else if (!st.ok) {
         toast(`Relay AI not reachable${st.error ? `: ${st.error}` : ""}. Using built-in rules.`, "warn");
       }
@@ -2044,7 +3130,7 @@ document.addEventListener("keydown", (e) => {
   if (!store.state.tasks.length && integrations.canvas_server_token) void doCanvasSync();
   else void engine.estimateMissing();
   void refreshGrades();
-  setInterval(async () => { if (await store.pull()) engine.afterSync(); }, 20000);
+  setInterval(async () => { if (await store.pull()) engine.afterSync(); }, 5000);
   setInterval(() => { engine.afterSync(); render(); }, 60000); // close out passed blocks, refresh countdowns
   document.addEventListener("visibilitychange", async () => { if (!document.hidden && (await store.pull())) engine.afterSync(); });
 })();

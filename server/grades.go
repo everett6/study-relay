@@ -196,7 +196,7 @@ func (s *Server) saveGradesFromCourses(list []map[string]any) {
 
 // refreshGrades pulls current grades from Canvas (one request) and saves them.
 func (s *Server) refreshGrades(ctx context.Context) error {
-	if s.integ.CanvasToken == "" {
+	if s.integ().CanvasToken == "" {
 		return fmt.Errorf("no Canvas token on the relay")
 	}
 	_, err := s.canvasExplore(ctx, exploreArgs{What: "grades"}) // canvasExplore saves them
@@ -217,9 +217,6 @@ func gradesStale(st *State, now time.Time, maxAge time.Duration) bool {
 // gradesLoop refreshes grades every 6 hours (one small Canvas request) so trends build up
 // even when no browser is open. Does nothing without a server-side Canvas token.
 func (s *Server) gradesLoop(ctx context.Context) {
-	if s.integ.CanvasToken == "" {
-		return
-	}
 	t := time.NewTimer(2 * time.Minute)
 	defer t.Stop()
 	for {
@@ -227,6 +224,10 @@ func (s *Server) gradesLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+		if s.integ().CanvasToken == "" {
+			t.Reset(time.Hour)
+			continue
 		}
 		if _, st, err := s.store.Get(); err == nil && gradesStale(st, s.now(), 6*time.Hour) {
 			rctx, cancel := context.WithTimeout(ctx, time.Minute)

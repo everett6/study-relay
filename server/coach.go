@@ -12,8 +12,10 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,6 +31,181 @@ func openRouterFallbacks(baseURL, model, extra string) []string {
 	for _, m := range strings.Split(extra, ",") {
 		if m = strings.TrimSpace(m); m != "" && !slices.Contains(out, m) && len(out) < 3 {
 			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func isFastModelID(id string) bool {
+	m := strings.ToLower(id)
+	for _, kw := range []string{"openrouter/free", "flash", "mini", "nano", "lite", "instant", "haiku", "lightning", "small", "-8b", "-3b", "-1.7b"} {
+		if strings.Contains(m, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// selectAutoRouteModels builds the ordered model pool from primary + comma-separated fallbacks
+// using the same API key, and picks the starting model based on routeMode and purpose (quick vs plan).
+func selectAutoRouteModels(primary, extra, routeMode, purpose string) (string, []string) {
+	primary = strings.TrimSpace(primary)
+	if strings.EqualFold(strings.TrimSpace(routeMode), "pinned") || strings.TrimSpace(extra) == "" {
+		return primary, []string{primary}
+	}
+	pool := []string{}
+	if primary != "" {
+		pool = append(pool, primary)
+	}
+	for _, m := range strings.Split(extra, ",") {
+		if m = strings.TrimSpace(m); m != "" && !slices.Contains(pool, m) && len(pool) < 20 {
+			pool = append(pool, m)
+		}
+	}
+	if len(pool) <= 1 {
+		return primary, pool
+	}
+	mode := strings.ToLower(strings.TrimSpace(routeMode))
+	if mode == "" || mode == "auto" {
+		if purpose == "quick" {
+			for i, m := range pool {
+				if isFastModelID(m) {
+					ordered := make([]string, 0, len(pool))
+					ordered = append(ordered, m)
+					for j, other := range pool {
+						if j != i {
+							ordered = append(ordered, other)
+						}
+					}
+					return m, ordered
+				}
+			}
+		} else if purpose == "plan" && (strings.HasPrefix(primary, "openrouter/") || isFastModelID(primary)) {
+			// If primary is a generic router or a fast/lightweight model and the pool has a stronger planning model, try it first.
+			for i, m := range pool[1:] {
+				if !strings.HasPrefix(m, "openrouter/") && !isFastModelID(m) {
+					ordered := make([]string, 0, len(pool))
+					ordered = append(ordered, m)
+					for j, other := range pool {
+						if j != i+1 {
+							ordered = append(ordered, other)
+						}
+					}
+					return m, ordered
+				}
+			}
+		}
+	}
+	return pool[0], pool
+}
+
+type modelPerf struct {
+	Successes     int
+	Failures      int
+	RateLimits    int
+	AvgMs         int64
+	CooldownUntil time.Time
+}
+
+var (
+	modelPerfMu  sync.Mutex
+	modelPerfMap = map[string]*modelPerf{}
+)
+
+func recordModelOutcome(model string, status int, durMs int64, now time.Time) {
+	if model == "" {
+		return
+	}
+	modelPerfMu.Lock()
+	defer modelPerfMu.Unlock()
+	p := modelPerfMap[model]
+	if p == nil {
+		p = &modelPerf{}
+		modelPerfMap[model] = p
+	}
+	if status >= 200 && status < 400 {
+		p.Successes++
+		if p.AvgMs == 0 {
+			p.AvgMs = durMs
+		} else {
+			p.AvgMs = (p.AvgMs*3 + durMs) / 4
+		}
+		p.CooldownUntil = time.Time{}
+		return
+	}
+	p.Failures++
+	if status == http.StatusTooManyRequests {
+		p.RateLimits++
+	}
+	if status == http.StatusTooManyRequests || status >= 500 || status == http.StatusPaymentRequired {
+		p.CooldownUntil = now.Add(2 * time.Minute)
+	}
+}
+
+func rankPoolByPerf(pool []string, now time.Time) []string {
+	if len(pool) <= 1 {
+		return pool
+	}
+	modelPerfMu.Lock()
+	defer modelPerfMu.Unlock()
+	type item struct {
+		id       string
+		idx      int
+		cooled   bool
+		failRate float64
+		avgMs    int64
+	}
+	items := make([]item, len(pool))
+	for i, id := range pool {
+		p := modelPerfMap[id]
+		if p == nil {
+			items[i] = item{id: id, idx: i}
+			continue
+		}
+		total := p.Successes + p.Failures
+		fr := 0.0
+		if total > 0 {
+			fr = float64(p.Failures) / float64(total)
+		}
+		items[i] = item{
+			id:       id,
+			idx:      i,
+			cooled:   !p.CooldownUntil.IsZero() && now.Before(p.CooldownUntil),
+			failRate: fr,
+			avgMs:    p.AvgMs,
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].cooled != items[j].cooled {
+			return !items[i].cooled
+		}
+		// Keep user's preferred order unless a model has meaningfully worse failure rate (>20% gap)
+		if items[i].failRate+0.2 < items[j].failRate {
+			return true
+		}
+		if items[j].failRate+0.2 < items[i].failRate {
+			return false
+		}
+		return items[i].idx < items[j].idx
+	})
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.id
+	}
+	return out
+}
+
+func snapshotModelPerf(now time.Time) map[string]map[string]any {
+	modelPerfMu.Lock()
+	defer modelPerfMu.Unlock()
+	out := map[string]map[string]any{}
+	for k, p := range modelPerfMap {
+		out[k] = map[string]any{
+			"successes":   p.Successes,
+			"failures":    p.Failures,
+			"rate_limits": p.RateLimits,
+			"avg_ms":      p.AvgMs,
+			"cooldown":    !p.CooldownUntil.IsZero() && now.Before(p.CooldownUntil),
 		}
 	}
 	return out
@@ -119,6 +296,8 @@ func pricingTierCtxCap(baseURL, model string, configured int, isCloud bool) (int
 	}
 	m := strings.ToLower(model)
 	switch {
+	case strings.Contains(m, "haiku-5"):
+		return min(configured, 100000), "capped at 100K (Haiku 5.5 costs 5x more above that)"
 	case strings.Contains(m, "claude") || strings.Contains(m, "anthropic/"):
 		if configured > 190000 {
 			return 190000, "capped at 190K (avoids >200K long-context surcharge)"
@@ -169,14 +348,74 @@ func trimMessagesToCtx(msgs []map[string]any, ctxCap int) []map[string]any {
 		used += len(s)
 		tail = append(tail, msgs[i])
 	}
+	// Avoid starting trimmed history with an orphan assistant turn (some providers reject it).
+	for len(tail) > 1 {
+		role, _ := tail[len(tail)-1]["role"].(string)
+		if role != "assistant" {
+			break
+		}
+		tail = tail[:len(tail)-1]
+	}
 	for i := len(tail) - 1; i >= 0; i-- {
 		out = append(out, tail[i])
 	}
 	return out
 }
 
+// llmTarget is the model server one request goes to.
+type llmTarget struct {
+	baseURL, model, apiKey string
+	ctxLen                 int
+	fallback               bool // the cloud stand-in for a home model server that isn't answering
+}
+
+// cloudStandIn is the free cloud model to use while a home model server (e.g. the desktop) is off:
+// set LOCAL_LLM_CLOUD_MODEL (and OPENROUTER_API_KEY) to enable it.
+func cloudStandIn(primaryURL string) (llmTarget, bool) {
+	model := strings.TrimSpace(os.Getenv("LOCAL_LLM_CLOUD_MODEL"))
+	key := strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY"))
+	if model == "" || key == "" || isCloudLLM(primaryURL) {
+		return llmTarget{}, false
+	}
+	base := strings.TrimRight(strings.TrimSpace(os.Getenv("LOCAL_LLM_CLOUD_URL")), "/")
+	if base == "" {
+		base = "https://openrouter.ai/api/v1"
+	}
+	return llmTarget{baseURL: base, model: model, apiKey: key, ctxLen: 128000, fallback: true}, true
+}
+
+// llmTarget picks the configured model server, or the cloud stand-in when that one doesn't answer quickly.
+func (s *Server) llmTarget(ctx context.Context) llmTarget {
+	var t llmTarget
+	t.baseURL, t.model, t.ctxLen, t.apiKey = localLLMConfig(s.cfg)
+	cloud, ok := cloudStandIn(t.baseURL)
+	if !ok {
+		return t
+	}
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.baseURL+"/models", nil)
+	if err != nil {
+		return cloud
+	}
+	if t.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+t.apiKey)
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return cloud
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+	if resp.StatusCode != http.StatusOK {
+		return cloud
+	}
+	return t
+}
+
 func (s *Server) localLLMStatusHTTP(w http.ResponseWriter, r *http.Request) {
-	baseURL, model, ctxLen, apiKey := localLLMConfig(s.cfg)
+	t := s.llmTarget(r.Context())
+	baseURL, model, ctxLen, apiKey := t.baseURL, t.model, t.ctxLen, t.apiKey
 	if apiKey == "" && isCloudLLM(baseURL) {
 		// cloud model lists are public, so "reachable" would be misleading without a key
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "url": baseURL, "model": model, "context_window": ctxLen, "cloud": true,
@@ -213,16 +452,37 @@ func (s *Server) localLLMStatusHTTP(w http.ResponseWriter, r *http.Request) {
 			models = append(models, m.ID)
 		}
 	}
-	effCtx, ctxNote := pricingTierCtxCap(baseURL, model, ctxLen, apiKey != "")
+	effCtx, ctxNote := pricingTierCtxCap(baseURL, model, ctxLen, isCloudLLM(baseURL))
 	ok := resp.StatusCode == http.StatusOK || (apiKey != "" && resp.StatusCode == http.StatusNotFound)
+	if t.fallback {
+		ctxNote = "home model server not answering; using the free cloud model"
+	}
+	fallbacks := strings.TrimSpace(os.Getenv("LOCAL_LLM_FALLBACKS"))
+	routeMode := strings.ToLower(strings.TrimSpace(os.Getenv("LOCAL_LLM_AUTO_ROUTE")))
+	if routeMode == "" {
+		routeMode = "auto"
+	}
+	pool := []string{model}
+	quickModel, planModel := model, model
+	if !t.fallback {
+		_, pool = selectAutoRouteModels(model, fallbacks, routeMode, "")
+		quickModel, _ = selectAutoRouteModels(model, fallbacks, routeMode, "quick")
+		planModel, _ = selectAutoRouteModels(model, fallbacks, routeMode, "plan")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             ok,
 		"url":            baseURL,
 		"model":          model,
 		"context_window": effCtx,
 		"context_note":   ctxNote,
-		"cloud":          apiKey != "",
+		"cloud":          isCloudLLM(baseURL) || t.fallback,
+		"fallback":       t.fallback,
 		"available":      models,
+		"auto_route":     routeMode,
+		"pool":           pool,
+		"quick_model":    quickModel,
+		"plan_model":     planModel,
+		"model_stats":    snapshotModelPerf(s.now()),
 	})
 }
 
@@ -353,6 +613,49 @@ func retryAfterDelay(header string, attempt int) time.Duration {
 	return time.Duration(1<<uint(attempt)) * time.Second
 }
 
+// openRouterDailyLimit reports whether a 429 is OpenRouter's free-requests-per-day cap (retrying
+// cannot help until it resets) and, when the provider says, the reset time.
+func openRouterDailyLimit(status int, header http.Header, body []byte) (bool, time.Time) {
+	if status != http.StatusTooManyRequests ||
+		(!bytes.Contains(body, []byte("free_tier_daily")) && !bytes.Contains(body, []byte("free-models-per-day"))) {
+		return false, time.Time{}
+	}
+	ms := header.Get("X-RateLimit-Reset")
+	if ms == "" {
+		var e struct {
+			Error struct {
+				Metadata struct {
+					Headers map[string]string `json:"headers"`
+				} `json:"metadata"`
+			} `json:"error"`
+		}
+		if json.Unmarshal(body, &e) == nil {
+			ms = e.Error.Metadata.Headers["X-RateLimit-Reset"]
+		}
+	}
+	if n, err := strconv.ParseInt(ms, 10, 64); err == nil && n > 0 {
+		return true, time.UnixMilli(n)
+	}
+	return true, time.Time{}
+}
+
+// dailyLimitMessage tells the student when free AI requests come back, in their time zone.
+func dailyLimitMessage(reset, now time.Time) string {
+	msg := "The free AI model is out of requests for today (OpenRouter's daily limit)."
+	if reset.IsZero() {
+		return msg
+	}
+	reset = reset.In(now.Location())
+	day := "today"
+	if reset.YearDay() != now.YearDay() || reset.Year() != now.Year() {
+		day = "tomorrow"
+		if reset.Sub(now) > 36*time.Hour {
+			day = reset.Format("Mon Jan 2")
+		}
+	}
+	return msg + " It resets " + day + " at " + reset.Format("3:04 PM") + "."
+}
+
 var sharedLLMClient = &http.Client{
 	Timeout: 120 * time.Second,
 	Transport: &http.Transport{
@@ -370,16 +673,51 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		Model          string           `json:"model"`
 		ResponseFormat map[string]any   `json:"response_format"`
 		EnableThinking *bool            `json:"enable_thinking"`
+		JSONSchema     string           `json:"json_schema"`
+		Purpose        string           `json:"purpose"` // quick | plan
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&in); err != nil || len(in.Messages) == 0 {
 		httpError(w, http.StatusBadRequest, "messages required")
 		return
 	}
-	baseURL, model, ctxLen, apiKey := localLLMConfig(s.cfg)
-	if strings.TrimSpace(in.Model) != "" && in.Model != "native" {
+	t := s.llmTarget(r.Context())
+	baseURL, model, ctxLen, apiKey := t.baseURL, t.model, t.ctxLen, t.apiKey
+	defaultModel := model
+	routeMode := strings.ToLower(strings.TrimSpace(os.Getenv("LOCAL_LLM_AUTO_ROUTE")))
+	pool := []string{model}
+	if strings.TrimSpace(in.Model) != "" && in.Model != "native" && !t.fallback {
 		model = strings.TrimSpace(in.Model)
+		pool = []string{model}
+		if routeMode != "pinned" {
+			for _, m := range strings.Split(os.Getenv("LOCAL_LLM_FALLBACKS"), ",") {
+				if m = strings.TrimSpace(m); m != "" && !slices.Contains(pool, m) && len(pool) < 6 {
+					pool = append(pool, m)
+				}
+			}
+			// the student's own pick stays first; only its backups are ranked
+			pool = append(pool[:1:1], rankPoolByPerf(pool[1:], s.now())...)
+		}
+	} else if !t.fallback {
+		model, pool = selectAutoRouteModels(model, os.Getenv("LOCAL_LLM_FALLBACKS"), routeMode, in.Purpose)
+		if len(pool) > 1 && routeMode != "pinned" {
+			pool = rankPoolByPerf(pool, s.now())
+			model = pool[0]
+		}
 	}
-	effCtx, _ := pricingTierCtxCap(baseURL, model, ctxLen, apiKey != "")
+	schema := json.RawMessage(strings.TrimSpace(in.JSONSchema))
+	if !json.Valid(schema) {
+		schema = nil
+	}
+	if schema != nil && (isCloudLLM(baseURL) || t.fallback) {
+		// cloud models don't take the grammar, so they are told the shape instead
+		note := "\nReply with only a JSON object matching this JSON schema: " + string(schema)
+		if first, ok := in.Messages[0]["content"].(string); ok && in.Messages[0]["role"] == "system" {
+			in.Messages[0]["content"] = first + note
+		} else {
+			in.Messages = append([]map[string]any{{"role": "system", "content": strings.TrimSpace(note)}}, in.Messages...)
+		}
+	}
+	effCtx, _ := pricingTierCtxCap(baseURL, model, ctxLen, isCloudLLM(baseURL))
 	msgs := trimMessagesToCtx(in.Messages, effCtx)
 	temp := 0.1
 	if in.Temperature != nil {
@@ -396,14 +734,20 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		"max_tokens":  maxTok,
 		"stream":      false,
 	}
-	if fb := openRouterFallbacks(baseURL, model, os.Getenv("LOCAL_LLM_FALLBACKS")); len(fb) > 1 {
-		payload["models"] = fb // OpenRouter tries these in order when one is rate-limited or gone
+	if strings.Contains(baseURL, "openrouter.ai") && !strings.HasPrefix(model, "openrouter/") && len(pool) > 1 {
+		payload["models"] = pool // OpenRouter tries these in order when one is rate-limited or gone
+	} else if fb := openRouterFallbacks(baseURL, model, os.Getenv("LOCAL_LLM_FALLBACKS")); len(fb) > 1 {
+		payload["models"] = fb
 	}
 	if len(in.ResponseFormat) > 0 {
 		payload["response_format"] = in.ResponseFormat
-		if strings.Contains(baseURL, "openrouter.ai") && maxTok < 1600 {
-			payload["max_tokens"] = 1600
+		if strings.Contains(baseURL, "openrouter.ai") && maxTok < 2400 {
+			payload["max_tokens"] = 2400
 		}
+	}
+	if schema != nil && !isCloudLLM(baseURL) && !t.fallback {
+		// llama.cpp constrains the reply to this grammar, which is what makes a small model reliable
+		payload["response_format"] = map[string]any{"type": "json_object", "schema": schema}
 	}
 	if apiKey == "" {
 		payload["options"] = map[string]any{"num_ctx": effCtx}
@@ -411,8 +755,20 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		if in.EnableThinking == nil || !*in.EnableThinking {
 			payload["reasoning_effort"] = "none"
 		}
-	} else if strings.Contains(baseURL, "openrouter.ai") && (in.EnableThinking == nil || *in.EnableThinking) {
+	} else if strings.Contains(baseURL, "openrouter.ai") && ((in.EnableThinking != nil && *in.EnableThinking) || (in.EnableThinking == nil && in.Purpose == "plan")) {
 		payload["reasoning"] = map[string]any{"enabled": true}
+	}
+	thinking := in.EnableThinking == nil || *in.EnableThinking
+	if strings.Contains(baseURL, "openrouter.ai") && smallPaidModel(model) {
+		// they take no temperature; reasoning is billed, so only planning gets more than a little
+		delete(payload, "temperature")
+		effort := "low"
+		if !thinking {
+			effort = "none"
+		} else if in.Purpose == "plan" {
+			effort = "medium"
+		}
+		payload["reasoning"] = map[string]any{"effort": effort}
 	}
 	raw, _ := json.Marshal(payload)
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
@@ -442,38 +798,142 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		return resp, b, nil
 	}
 
+	started := time.Now()
 	resp, body, err := sendReq(raw)
 	if err != nil {
+		recordModelOutcome(model, http.StatusBadGateway, time.Since(started).Milliseconds(), s.now())
 		httpError(w, http.StatusBadGateway, "local LLM unreachable: "+err.Error())
 		return
 	}
+	recordModelOutcome(model, resp.StatusCode, time.Since(started).Milliseconds(), s.now())
 	// Some OpenRouter / open-weight models reject response_format=json_object with 400/422; retry without it.
-	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && len(in.ResponseFormat) > 0 {
+	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && payload["response_format"] != nil {
 		delete(payload, "response_format")
 		raw, _ = json.Marshal(payload)
 		if resp2, body2, err2 := sendReq(raw); err2 == nil {
 			resp, body = resp2, body2
 		}
 	}
-	// Free tiers rate-limit hard (429) and providers occasionally return 502/503/504. Retry a few times
-	// with backoff, honoring Retry-After when the provider sends it, so a transient limit doesn't look like a bug.
-	for attempt := 0; attempt < 3 && retryableLLMStatus(resp.StatusCode); attempt++ {
-		wait := retryAfterDelay(resp.Header.Get("Retry-After"), attempt)
-		if wait > 8*time.Second {
-			wait = 8 * time.Second // don't hold the request open longer than the client will wait
+	// Free tiers rate-limit hard (429) and providers occasionally return 502/503/504.
+	// If we only have 1 model, retry with backoff; if a fallback pool is configured, fail over immediately.
+	if len(pool) <= 1 {
+		for attempt := 0; attempt < 3 && retryableLLMStatus(resp.StatusCode); attempt++ {
+			if daily, _ := openRouterDailyLimit(resp.StatusCode, resp.Header, body); daily {
+				break
+			}
+			wait := retryAfterDelay(resp.Header.Get("Retry-After"), attempt)
+			if wait > 8*time.Second {
+				wait = 8 * time.Second // don't hold the request open longer than the client will wait
+			}
+			log.Printf("llm: upstream %d (%s), retrying in %s (attempt %d/3)", resp.StatusCode, model, wait, attempt+1)
+			select {
+			case <-ctx.Done():
+				httpError(w, http.StatusGatewayTimeout, "LLM request timed out while retrying")
+				return
+			case <-time.After(wait):
+			}
+			if resp2, body2, err2 := sendReq(raw); err2 == nil {
+				resp, body = resp2, body2
+			} else {
+				break
+			}
 		}
-		log.Printf("llm: upstream %d (%s), retrying in %s (attempt %d/3)", resp.StatusCode, model, wait, attempt+1)
-		select {
-		case <-ctx.Done():
-			httpError(w, http.StatusGatewayTimeout, "LLM request timed out while retrying")
+	}
+	// A paid model the account can't pay for is answered by the relay's own default instead.
+	notice := ""
+	requested := model
+	if resp.StatusCode >= 400 && len(pool) > 1 && !(paymentRefused(resp.StatusCode, body) && defaultModel != model) {
+		prevStatus := resp.StatusCode
+		for _, alt := range pool[1:] {
+			log.Printf("llm: %s returned %d, falling back to %s", model, prevStatus, alt)
+			payload["model"] = alt
+			delete(payload, "models")
+			if strings.Contains(baseURL, "openrouter.ai") {
+				if smallPaidModel(alt) {
+					delete(payload, "temperature")
+					effort := "low"
+					if !thinking {
+						effort = "none"
+					} else if in.Purpose == "plan" {
+						effort = "medium"
+					}
+					payload["reasoning"] = map[string]any{"effort": effort}
+				} else {
+					payload["temperature"] = temp
+					if thinking {
+						payload["reasoning"] = map[string]any{"enabled": true}
+					} else {
+						delete(payload, "reasoning")
+					}
+				}
+			} else {
+				payload["temperature"] = temp
+			}
+			raw, _ = json.Marshal(payload)
+			if resp2, body2, err2 := sendReq(raw); err2 == nil {
+				if (resp2.StatusCode == http.StatusBadRequest || resp2.StatusCode == http.StatusUnprocessableEntity) && payload["response_format"] != nil {
+					delete(payload, "response_format")
+					raw, _ = json.Marshal(payload)
+					if resp3, body3, err3 := sendReq(raw); err3 == nil {
+						resp2, body2 = resp3, body3
+					}
+				}
+				resp, body = resp2, body2
+				model = alt
+				recordModelOutcome(alt, resp.StatusCode, time.Since(started).Milliseconds(), s.now())
+				if resp.StatusCode < 400 {
+					notice = fmt.Sprintf("%s returned %d, so %s answered.", requested, prevStatus, alt)
+					break
+				}
+				prevStatus = resp.StatusCode
+			}
+		}
+	}
+	if paymentRefused(resp.StatusCode, body) {
+		log.Printf("llm: payment refused (%s)", model)
+		why := model + " needs OpenRouter credit and a key spending limit above $0"
+		_, def, _, _ := localLLMConfig(s.cfg)
+		if t.fallback {
+			def = t.model
+		}
+		if def == model {
+			httpError(w, http.StatusPaymentRequired, why+".")
 			return
-		case <-time.After(wait):
 		}
-		if resp2, body2, err2 := sendReq(raw); err2 == nil {
-			resp, body = resp2, body2
-		} else {
-			break
+		model, requested = def, def
+		payload["model"] = def
+		payload["temperature"] = temp
+		delete(payload, "models")
+		delete(payload, "reasoning")
+		if fb := openRouterFallbacks(baseURL, def, os.Getenv("LOCAL_LLM_FALLBACKS")); len(fb) > 1 {
+			payload["models"] = fb
 		}
+		if thinking && strings.Contains(baseURL, "openrouter.ai") {
+			payload["reasoning"] = map[string]any{"enabled": true}
+		}
+		raw, _ = json.Marshal(payload)
+		resp2, body2, err2 := sendReq(raw)
+		if err2 != nil {
+			httpError(w, http.StatusBadGateway, why+", and the default model didn't answer.")
+			return
+		}
+		resp, body = resp2, body2
+		notice = why + ", so " + def + " answered."
+		if daily, reset := openRouterDailyLimit(resp.StatusCode, resp.Header, body); daily {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"daily_limit": true, "reset_ms": reset.UnixMilli(),
+				"error": why + ". " + dailyLimitMessage(reset, s.now().In(s.loc))})
+			return
+		}
+		if paymentRefused(resp.StatusCode, body) {
+			httpError(w, http.StatusPaymentRequired, why+".")
+			return
+		}
+	}
+	if daily, reset := openRouterDailyLimit(resp.StatusCode, resp.Header, body); daily {
+		msg := dailyLimitMessage(reset, s.now().In(s.loc))
+		log.Printf("llm: daily free limit reached (%s)", model)
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": msg, "daily_limit": true, "reset_ms": reset.UnixMilli()})
+		return
 	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		log.Printf("llm: rate limited (%s): %s", model, string(body))
@@ -486,6 +946,8 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out struct {
+		Model string     `json:"model"`
+		Usage *llmTokens `json:"usage"`
 		Error *struct {
 			Message string `json:"message"`
 		} `json:"error"`
@@ -500,6 +962,8 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadGateway, "unexpected LLM response")
 		return
 	}
+	// one line per answered request (no content), so quota use and fallbacks are visible in the journal
+	log.Printf("llm: ok model=%s ms=%d", out.Model, time.Since(started).Milliseconds())
 	if out.Error != nil && out.Error.Message != "" {
 		httpError(w, http.StatusBadGateway, "LLM error: "+out.Error.Message)
 		return
@@ -510,15 +974,33 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reasoning := strings.TrimSpace(out.Choices[0].Message.Reasoning)
 	content := out.Choices[0].Message.Content
-	if strings.TrimSpace(content) == "" {
-		content = reasoning
+	answered := model
+	if out.Model != "" {
+		answered = out.Model
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	if notice == "" && smallPaidModel(requested) && !strings.HasPrefix(answered, requested) {
+		notice = requested + " was unavailable, so " + answered + " answered."
+	}
+	res := map[string]any{
 		"content":        content,
 		"reasoning":      reasoning,
-		"model":          model,
+		"model":          answered,
 		"context_window": ctxLen,
-	})
+	}
+	if notice != "" {
+		res["notice"] = notice
+	}
+	if u := out.Usage; u != nil {
+		window, _ := pricingTierCtxCap(baseURL, answered, ctxLen, isCloudLLM(baseURL))
+		row := UsageRow{At: s.now().Unix(), Model: answered, Purpose: in.Purpose, PromptTokens: u.Prompt,
+			CompletionTokens: u.Completion, ReasoningTokens: u.CompletionDetails.Reasoning, CachedTokens: u.PromptDetails.Cached,
+			Cost: u.Cost, ContextWindow: window}
+		if err := s.store.RecordUsage(row); err != nil {
+			log.Printf("llm: could not record usage: %v", err)
+		}
+		res["usage"] = row
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // ------------------------------------------------------------------ research milestones & competition coach (MCP)
@@ -602,13 +1084,13 @@ func (s *Server) toolManageResearchMilestone(a researchArgs) (map[string]any, er
 					})
 				}
 			}
-			st.Meta.NeedsReplan = true
+			ReplanServer(st, s.now(), s.newID, s.loc)
 			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"milestone": created, "needs_replan": true}, nil
+		return map[string]any{"milestone": created, "needs_replan": false}, nil
 	default:
 		return nil, fmt.Errorf("action must be add, list, or complete")
 	}
@@ -785,7 +1267,7 @@ func (s *Server) toolPlanCompetitionGoal(goal, target, deadline string, assign b
 				st.Tasks = append(st.Tasks, t)
 				created = append(created, t)
 			}
-			st.Meta.NeedsReplan = true
+			ReplanServer(st, s.now(), s.newID, s.loc)
 			return nil
 		})
 		if err != nil {
@@ -795,6 +1277,6 @@ func (s *Server) toolPlanCompetitionGoal(goal, target, deadline string, assign b
 	return map[string]any{
 		"roadmap":        rm,
 		"assigned_tasks": created,
-		"needs_replan":   len(created) > 0,
+		"needs_replan":   false,
 	}, nil
 }

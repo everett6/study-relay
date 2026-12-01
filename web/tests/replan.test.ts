@@ -40,6 +40,15 @@ describe("everything re-plans when one thing changes", () => {
     expect(clash).toHaveLength(0);
   });
 
+  it("defaults an event with no end time to two hours", async () => {
+    const { store, engine } = setup();
+    await engine.apply({ tool: "add_event", args: { title: "Banquet", date: "2026-11-19", start: "19:00" } }, "", NOW);
+    expect(store.state.events.find((e) => e.title === "Banquet")).toMatchObject({
+      start: "2026-11-19T19:00",
+      end: "2026-11-19T21:00",
+    });
+  });
+
   it("edits that don't touch planner inputs leave the plan alone", () => {
     const { store } = setup();
     const before = JSON.stringify(store.state.blocks);
@@ -90,12 +99,38 @@ describe("everything re-plans when one thing changes", () => {
     expect(store.state.blocks.find((b) => b.id === "piano-block")).toMatchObject({ locked: true, status: "planned" });
   });
 
-  it("shows a concise action trace after rule-based changes", async () => {
+  it("shows a concise action trace after rule-based fallback", async () => {
     const { engine } = setup();
     await engine.run("I have a banquet at 7 tonight");
     expect(engine.lastTrace).toContain("Decision source: Built-in rules");
     expect(engine.lastTrace).toContain("Action: Add calendar event");
     expect(engine.lastTrace.some((line) => line.startsWith("Outcome: Added Banquet"))).toBe(true);
+  });
+
+  it("pins a kept block before moving another block triggers replanning", async () => {
+    const store = new Store(null, false);
+    store.state = defaultState();
+    const llm = new LLMClient();
+    (llm as unknown as { engine: unknown }).engine = {
+      chat: async () => JSON.stringify({ calls: [
+        { tool: "move_block", args: { target: "RESEARCH", from_date: "2026-11-19", to_date: "2026-11-21", window: "afternoon" } },
+        { tool: "keep_block", args: { target: "AIME", date: "2026-11-19" } },
+      ], reply: "" }),
+    };
+    (llm as unknown as { status: unknown }).status = { state: "ready" };
+    const engine = new Engine(store, llm, () => NOW);
+    store.state.blocks = [
+      { id: "keep-aime", date: "2026-11-19", start: "2026-11-19T16:15", end: "2026-11-19T17:00",
+        kind: "bucket", bucket: "AIME", title: "AIME", load: 5, quiet: false, locked: false, status: "planned" },
+      { id: "move-research", date: "2026-11-19", start: "2026-11-19T17:10", end: "2026-11-19T17:55",
+        kind: "bucket", bucket: "RESEARCH", title: "RESEARCH", load: 5, quiet: false, locked: false, status: "planned" },
+    ];
+    store.state.meta.plan_key = planKey(store.state);
+
+    await engine.run("keep my AIME block tonight but move research to saturday afternoon");
+
+    expect(store.state.blocks.find((b) => b.id === "keep-aime")).toMatchObject({ date: "2026-11-19", locked: true });
+    expect(store.state.blocks.find((b) => b.id === "move-research")).toMatchObject({ date: "2026-11-21", locked: true });
   });
 
   it("does not add Piano events or change Piano grade targets through model tools", async () => {
@@ -156,7 +191,7 @@ describe("everything re-plans when one thing changes", () => {
     expect(milestone).toMatchObject({ source: "assistant", course: "College Planning", due_at: "2027-01-15T23:59" });
     expect(store.state.blocks.some((b) => b.task_id === milestone.id)).toBe(false);
     expect(longRangeMilestones(store.state, NOW)).toContain("2027-01-15 College Planning: Research engineering programs");
-    expect(plannerSystem(store.state)).toContain("college-planning coach");
+    expect(plannerSystem(store.state)).toContain("study and college coach");
     expect(plannerSystem(store.state)).toContain("several months or years");
     expect(plannerSystem(store.state)).toContain("official deadlines");
 

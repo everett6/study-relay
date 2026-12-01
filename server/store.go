@@ -53,9 +53,17 @@ func OpenStore(path string) (*Store, error) {
 			actor TEXT NOT NULL,
 			action TEXT NOT NULL,
 			detail TEXT NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS inbox_dedup (
-			source_msg_id TEXT PRIMARY KEY,
-			seen_at TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS llm_usage (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			at INTEGER NOT NULL,
+			model TEXT NOT NULL,
+			purpose TEXT NOT NULL,
+			prompt_tokens INTEGER NOT NULL,
+			completion_tokens INTEGER NOT NULL,
+			reasoning_tokens INTEGER NOT NULL,
+			cached_tokens INTEGER NOT NULL,
+			cost REAL NOT NULL,
+			context_window INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS correction_history (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			task_id TEXT NOT NULL UNIQUE,
@@ -127,6 +135,14 @@ func (s *Store) Get() (int64, *State, error) {
 	return s.getLocked()
 }
 
+// Version returns only the version number, without parsing the document.
+func (s *Store) Version() (v int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.db.QueryRow("SELECT version FROM state WHERE id = 1").Scan(&v)
+	return v
+}
+
 func (s *Store) getLocked() (int64, *State, error) {
 	var v int64
 	var doc string
@@ -151,7 +167,8 @@ func (s *Store) putLocked(base int64, st *State) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if len(doc) > maxStateBytes/2 {
+	if len(doc) > maxStateBytes {
+		log.Printf("state is %d bytes (cap %d): trimming old sessions and inbox items", len(doc), maxStateBytes)
 		if len(st.Sessions) > 200 {
 			st.Sessions = st.Sessions[len(st.Sessions)-200:]
 		}
@@ -260,116 +277,21 @@ func (s *Store) RecentCorrections(course string, limit int) []CorrectionExample 
 	return out
 }
 
-// RecordInboxMsgID atomically records a source message ID; returns false if already seen.
-func (s *Store) RecordInboxMsgID(id string) bool {
-	if id == "" {
-		return true
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	res, err := s.db.Exec("INSERT OR IGNORE INTO inbox_dedup (source_msg_id, seen_at) VALUES (?, ?)", id, time.Now().UTC().Format(time.RFC3339))
-	if err != nil {
-		return true
-	}
-	n, _ := res.RowsAffected()
-	return n > 0
-}
-
-// MergeLWWState merges incoming Tasks, Blocks, and Events into base using entity-level
-// Last-Write-Wins timestamps (updated_at / deleted_at tombstones).
-func MergeLWWState(base, inc *State) *State {
-	if base == nil {
-		return inc
-	}
-	if inc == nil {
-		return base
-	}
-	out := *base
-	if inc.Timer.StartedAt >= base.Timer.StartedAt {
-		out.Timer = inc.Timer
-	}
-
-	taskMap := map[string]Task{}
-	for _, t := range base.Tasks {
-		taskMap[t.ID] = t
-	}
-	for _, t := range inc.Tasks {
-		cur, ok := taskMap[t.ID]
-		if !ok || t.UpdatedAt >= cur.UpdatedAt {
-			taskMap[t.ID] = t
-		}
-	}
-	out.Tasks = make([]Task, 0, len(taskMap))
-	for _, t := range taskMap {
-		if t.DeletedAt == 0 {
-			out.Tasks = append(out.Tasks, t)
-		}
-	}
-
-	blockMap := map[string]Block{}
-	for _, b := range base.Blocks {
-		blockMap[b.ID] = b
-	}
-	for _, b := range inc.Blocks {
-		cur, ok := blockMap[b.ID]
-		if !ok || b.UpdatedAt >= cur.UpdatedAt {
-			blockMap[b.ID] = b
-		}
-	}
-	out.Blocks = make([]Block, 0, len(blockMap))
-	for _, b := range blockMap {
-		if b.DeletedAt == 0 {
-			out.Blocks = append(out.Blocks, b)
-		}
-	}
-
-	evMap := map[string]Event{}
-	for _, e := range base.Events {
-		evMap[e.ID] = e
-	}
-	for _, e := range inc.Events {
-		cur, ok := evMap[e.ID]
-		if !ok || e.UpdatedAt >= cur.UpdatedAt {
-			evMap[e.ID] = e
-		}
-	}
-	out.Events = make([]Event, 0, len(evMap))
-	for _, e := range evMap {
-		if e.DeletedAt == 0 {
-			out.Events = append(out.Events, e)
-		}
-	}
-	return &out
-}
-
-// PutLWW merges incoming state entity-by-entity on version mismatch instead of overwriting.
-func (s *Store) PutLWW(base int64, inc *State) (int64, *State, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	v, cur, err := s.getLocked()
-	if err != nil {
-		return 0, nil, err
-	}
-	if v == base {
-		nv, err := s.putLocked(base, inc)
-		return nv, inc, err
-	}
-	merged := MergeLWWState(cur, inc)
-	nv, err := s.putLocked(v, merged)
-	return nv, merged, err
-}
-
 // BackupOnce writes a zero-downtime SQLite snapshot via VACUUM INTO and prunes backups > 7 days old.
 func (s *Store) BackupOnce(dir string, now time.Time) error {
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	dst := filepath.Join(dir, "study-"+now.Format("2006-01-02")+".db")
-	_ = os.Remove(dst)
+	tmp := dst + ".tmp" // a failed backup must not cost us today's good one
+	_ = os.Remove(tmp)
 	s.mu.Lock()
-	_, err := s.db.Exec("VACUUM INTO '" + strings.ReplaceAll(dst, "'", "''") + "'")
+	_, err := s.db.Exec("VACUUM INTO '" + strings.ReplaceAll(tmp, "'", "''") + "'")
 	s.mu.Unlock()
 	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(dir)

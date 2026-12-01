@@ -1,14 +1,27 @@
 {
   "mcpServers": {
     "study-relay-local": {
+      "url": "http://127.0.0.1:8000/mcp",
       "httpUrl": "http://127.0.0.1:8000/mcp",
       "headers": {
         "Authorization": "Bearer ${RELAY_TOKEN}"
       }
     },
-    "study-relay-hosted": {
+    "study-relay-claude": {
+      "type": "http",
       "url": "https://your-domain.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${RELAY_TOKEN}"
+      }
+    },
+    "study-relay-gemini": {
       "httpUrl": "https://your-domain.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${RELAY_TOKEN}"
+      }
+    },
+    "study-relay-chatgpt-sse": {
+      "url": "https://your-domain.example.com/mcp/sse",
       "headers": {
         "Authorization": "Bearer ${RELAY_TOKEN}"
       }

@@ -107,6 +107,15 @@ func parseLocal(v string, loc *time.Location) (time.Time, error) {
 	return time.ParseInLocation(localLayout, v, loc)
 }
 
+// sleepMin is the sleep cutoff in minutes. A cutoff after midnight ("00:30") would empty the whole
+// day, so it is capped at midnight (one calendar day is planned at a time).
+func sleepMin(r Rules) int {
+	if m := hm(r.SleepCutoff); m >= 12*60 {
+		return m
+	}
+	return 24 * 60
+}
+
 // FixedSpans returns the protected blocks of a day: school, snack break, dinner, events, sleep.
 func FixedSpans(r Rules, day time.Time, events []Event) []struct {
 	Kind, Title string
@@ -128,7 +137,7 @@ func FixedSpans(r Rules, day time.Time, events []Event) []struct {
 	}
 	d := hm(r.DinnerStart)
 	out = append(out, fx{"dinner", "Dinner & family", at(day, d), at(day, d+r.DinnerMin)})
-	out = append(out, fx{"sleep", "Sleep (hard cutoff)", at(day, hm(r.SleepCutoff)), at(day, 24*60)})
+	out = append(out, fx{"sleep", "Sleep (hard cutoff)", at(day, sleepMin(r)), at(day, 24*60)})
 	dayS, dayE := at(day, 0), at(day, 24*60)
 	for _, ev := range events {
 		s, err1 := parseLocal(ev.Start, day.Location())
@@ -162,7 +171,7 @@ func StudyWindow(r Rules, day time.Time) (time.Time, time.Time) {
 	if isSchoolDay(r, day) {
 		start = hm(schoolEnd(r, day))
 	}
-	return at(day, start), at(day, hm(r.SleepCutoff))
+	return at(day, start), at(day, sleepMin(r))
 }
 
 // FreeGaps returns free study time on a day after removing fixed spans and planned blocks.
@@ -278,7 +287,7 @@ func ApplyEventOverride(st *State, ev Event, preclearCourse string, preclearBefo
 		ev.Kind = "event"
 	}
 	day := at(start, 0)
-	cutoff := at(day, hm(r.SleepCutoff))
+	cutoff := at(day, sleepMin(r))
 	ready := start.Add(-time.Duration(r.EventPrepMin) * time.Minute)
 	res := OverrideResult{Event: ev, CutoffHHM: r.SleepCutoff}
 	st.Events = append(st.Events, ev)
@@ -424,6 +433,9 @@ func isIn(ts []*Task, id string) bool {
 	return false
 }
 
+// goalWindow is each time-of-day window in minutes of the day.
+var goalWindow = map[string][2]int{"morning": {0, 12 * 60}, "afternoon": {12 * 60, 17 * 60}, "evening": {17 * 60, 24 * 60}}
+
 // ReplanServer deterministically regenerates future unlocked planned blocks across a 7-day horizon
 // using FreeGaps, preserving done/locked blocks, protected buffers, and rest_days.
 func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Location) {
@@ -459,8 +471,8 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 		daySlots[i] = FreeGaps(st.Rules, d, st.Events, st.Blocks, now)
 	}
 
-	takeSlot := func(maxDay int, dur int) (span, bool) {
-		for i := 0; i <= maxDay && i < 7; i++ {
+	takeIn := func(from, maxDay int, dur int) (span, bool) {
+		for i := from; i <= maxDay && i < 7; i++ {
 			for j := range daySlots[i] {
 				g := daySlots[i][j]
 				avail := int(g.e.Sub(g.s).Minutes())
@@ -478,6 +490,119 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 			}
 		}
 		return span{}, false
+	}
+
+	// takeAt claims exactly [at, at+dur] on day i when that time is free (fixed-time routines).
+	takeAt := func(i int, at time.Time, dur int) (span, bool) {
+		e := at.Add(time.Duration(dur) * time.Minute)
+		gap := time.Duration(brk) * time.Minute
+		for j, g := range daySlots[i] {
+			if g.s.After(at) || g.e.Before(e) {
+				continue
+			}
+			parts := []span{}
+			if left := (span{s: g.s, e: at.Add(-gap)}); int(left.e.Sub(left.s).Minutes()) >= minBlock {
+				parts = append(parts, left)
+			}
+			if right := (span{s: e.Add(gap), e: g.e}); int(right.e.Sub(right.s).Minutes()) >= minBlock {
+				parts = append(parts, right)
+			}
+			rest := append([]span{}, daySlots[i][:j]...)
+			rest = append(rest, parts...)
+			daySlots[i] = append(rest, daySlots[i][j+1:]...)
+			return span{at, e}, true
+		}
+		return span{}, false
+	}
+
+	// takeGoal is the first free time the student's rules allow for a weekly goal: its weekdays, the
+	// days it was removed from, and its time-of-day windows (the same rules as core/schedule.ts).
+	takeGoal := func(key string, dur int) (span, bool) {
+		windows := [][2]int{}
+		for _, w := range st.Rules.GoalWindows[key] {
+			if r, ok := goalWindow[w]; ok {
+				windows = append(windows, r)
+			}
+		}
+		if len(windows) == 0 {
+			windows = [][2]int{{0, 24 * 60}}
+		}
+		for i, d := range days {
+			wd := int(d.Weekday())
+			if wd == 0 {
+				wd = 7
+			}
+			if slices.Contains(st.Rules.SkipGoalDates[d.Format(dateLayout)], key) {
+				continue
+			}
+			if on := st.Rules.GoalDays[key]; len(on) > 0 && !slices.Contains(on, wd) {
+				continue
+			}
+			// the student's daily study budget, like studyCap in core/schedule.ts
+			room, ok := st.Rules.DayCaps[d.Format(dateLayout)]
+			if !ok {
+				room = st.Rules.DailyStudyMin
+			}
+			if !ok && room <= 0 {
+				room = 150
+			}
+			for _, b := range st.Blocks {
+				end, err := parseLocal(b.End, loc)
+				if b.Date == d.Format(dateLayout) && (b.Status == "done" || b.Locked || b.Status == "planned" && b.Habit == "" && err == nil && end.After(now)) {
+					room -= minutesOf(b, loc)
+				}
+			}
+			dur := min(dur, room)
+			if dur < minBlock {
+				continue
+			}
+			for _, g := range daySlots[i] {
+				for _, w := range windows {
+					s, e := g.s, g.e
+					if from := at(d, w[0]); s.Before(from) {
+						s = from
+					}
+					if to := at(d, w[1]); e.After(to) {
+						e = to
+					}
+					if use := min(dur, int(e.Sub(s).Minutes())); use >= min(dur, minBlock) {
+						return takeAt(i, s, use)
+					}
+				}
+			}
+		}
+		return span{}, false
+	}
+
+	// 0. Habits: one block on each of their days, before anything else takes the time.
+	for i, d := range days {
+		wd := int(d.Weekday())
+		if wd == 0 {
+			wd = 7
+		}
+		ds := d.Format(dateLayout)
+		for _, h := range st.Rules.Habits {
+			if h.Minutes < 5 || !h.On(wd, st.Rules.RestDays) || hasHabitBlock(st.Blocks, h.ID, ds) ||
+				slices.Contains(st.Rules.SkipGoalDates[ds], h.ID) {
+				continue
+			}
+			sp, ok := span{}, false
+			if at, err := time.ParseInLocation(localLayout, ds+"T"+h.Start, loc); h.Start != "" && err == nil {
+				sp, ok = takeAt(i, at, h.Minutes)
+			}
+			if !ok {
+				sp, ok = takeIn(i, i, h.Minutes)
+			}
+			if !ok {
+				continue
+			}
+			bucket := h.Bucket
+			if bucket == "" {
+				bucket = "SCHOOL"
+			}
+			st.Blocks = append(st.Blocks, Block{ID: newID(), Date: ds, Start: sp.s.Format(localLayout), End: sp.e.Format(localLayout),
+				Kind: "bucket", Habit: h.ID, Bucket: bucket, Title: h.Title, Load: 2, Status: "planned"})
+		}
 	}
 
 	// 1. Place open Tier 1 tasks sorted by due date.
@@ -508,19 +633,22 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 		if need < 5 {
 			continue
 		}
-		maxDay := 6
+		minDay, maxDay := 0, 6
 		if t.DueAt != "" {
 			if due, err := parseLocal(t.DueAt, loc); err == nil {
 				diff := int(due.Sub(at(now, 0)).Hours() / 24)
 				if diff >= 0 && diff < maxDay {
 					maxDay = diff
 				}
+				if t.ReviewGap > 0 && diff > 0 {
+					minDay = max(1, diff-1)
+				}
 			}
 		}
 		rem := need
 		for rem > 0 {
 			chunk := min(rem, blockMin)
-			sp, ok := takeSlot(maxDay, chunk)
+			sp, ok := takeIn(minDay, maxDay, chunk)
 			if !ok {
 				atRisk = append(atRisk, AtRisk{TaskID: t.ID, Title: t.Title, Minutes: rem, Reason: "not enough free time before deadline"})
 				break
@@ -542,7 +670,7 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 		rem := int(b.TargetHours*60) - int(b.LoggedMinutes) - lockedBucketMin[b.Key]
 		for rem >= minBlock {
 			chunk := min(rem, blockMin)
-			sp, ok := takeSlot(6, chunk)
+			sp, ok := takeGoal(b.Key, chunk)
 			if !ok {
 				break
 			}
@@ -556,5 +684,14 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 	}
 	sort.Slice(st.Blocks, func(i, j int) bool { return st.Blocks[i].Start < st.Blocks[j].Start })
 	st.Meta.AtRisk = atRisk
-	st.Meta.NeedsReplan = false
+	st.Meta.NeedsReplan = true // the page plans again with the full rules when it next opens
+}
+
+func hasHabitBlock(blocks []Block, id, date string) bool {
+	for _, b := range blocks {
+		if b.Habit == id && b.Date == date && b.Status != "missed" {
+			return true
+		}
+	}
+	return false
 }

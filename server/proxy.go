@@ -28,7 +28,7 @@ func (s *Server) canvasProxy(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "bad JSON body")
 		return
 	}
-	base, err := url.Parse(s.cfg.CanvasBase)
+	base, err := url.Parse(s.canvasBase())
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, "bad CANVAS_BASE_URL")
 		return
@@ -70,8 +70,8 @@ func (s *Server) canvasProxy(w http.ResponseWriter, r *http.Request) {
 	out.Header.Set("Accept", "application/json+canvas-string-ids, application/json, text/calendar")
 	if auth := r.Header.Get("Authorization"); withAuth && auth != "" {
 		out.Header.Set("Authorization", auth)
-	} else if withAuth && s.integ.CanvasToken != "" { // relay-held token from .env
-		out.Header.Set("Authorization", "Bearer "+s.integ.CanvasToken)
+	} else if withAuth && s.integ().CanvasToken != "" { // relay-held token from .env
+		out.Header.Set("Authorization", "Bearer "+s.integ().CanvasToken)
 	}
 	resp, err := s.client.Do(out)
 	if err != nil {

@@ -128,6 +128,21 @@ describe("AI is the authoritative parser", () => {
     expect(out.via).toBe("llm");
   });
 
+  it("uses the documented event duration instead of asking a clear request", async () => {
+    const client = relayClient({
+      calls: [{ tool: "ask_user", args: { question: "How long will the banquet last?", options: ["1 hour", "2 hours"] } }],
+      reply: "How long should the banquet last?",
+    });
+    await client.load("native");
+    const out = await client.command("I have a banquet at 7 tonight", defaultState(), new Date(2026, 10, 21));
+
+    expect(out.calls).toHaveLength(1);
+    expect(out.calls[0]).toMatchObject({ tool: "add_event", args: { title: "Banquet", date: "2026-11-21", start: "19:00" } });
+    expect(out.calls[0].args.end).toBeNull();
+    expect(out.reply).toBe("");
+    expect(client.lastRepairs).toContain("used the documented 2-hour default for a clearly timed event");
+  });
+
   it("does not merge rule calls into a model turn", async () => {
     const client = relayClient({
       calls: [{ tool: "add_event", args: { title: "Banquet", date: "2026-11-21", start: "19:00", end: "21:00" } }],
@@ -139,7 +154,7 @@ describe("AI is the authoritative parser", () => {
     expect(out.calls.map((c) => c.tool)).toEqual(["add_event"]);
   });
 
-  it("uses rules only when no model is loaded", async () => {
+  it("uses rules when no model is loaded", async () => {
     const client = new LLMClient();
     expect(client.ready).toBe(false);
     const out = await client.command("I have a banquet at 7 tonight", defaultState(), new Date(2026, 10, 21));

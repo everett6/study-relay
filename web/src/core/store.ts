@@ -37,6 +37,10 @@ export async function kvSet(key: string, value: unknown): Promise<void> {
   });
 }
 
+/** The relay answered and said no (as opposed to not being reachable). */
+export class RelayError extends Error {}
+const failed = (status: number, msg: string): Error => (status < 500 ? new RelayError(msg) : new Error(msg));
+
 export type Mutation = (s: State) => void;
 export type SyncStatus = "offline" | "syncing" | "synced" | "error";
 
@@ -55,14 +59,14 @@ export function httpTransport(base = ""): Transport {
   return {
     async get() {
       const r = await fetch(`${base}/api/sync`, { headers: headers() });
-      if (!r.ok) throw new Error(`sync ${r.status}`);
+      if (!r.ok) throw failed(r.status, `sync ${r.status}`);
       return r.json();
     },
     async put(baseVersion, state) {
       const r = await fetch(`${base}/api/sync`, { method: "POST", headers: headers(), body: JSON.stringify({ base_version: baseVersion, state }) });
-      const j = await r.json();
-      if (r.status === 409) return { ok: false, version: j.version, state: j.state };
-      if (!r.ok) throw new Error(j.error ?? `sync ${r.status}`);
+      const j = await r.json().catch(() => null);
+      if (r.status === 409 && j) return { ok: false, version: j.version, state: j.state };
+      if (!r.ok || !j) throw failed(r.status, j?.error ?? `sync ${r.status}`);
       return { ok: true, version: j.version };
     },
   };
@@ -81,10 +85,12 @@ export function normalize(s: Partial<State> | null | undefined): State {
       .slice(-16)
       .map((m) => ({ role: m.role, content: m.content.slice(0, 3000) }));
   } else delete st.ai_memory;
-  if (!st.buckets.some((b) => b.key === "SELF")) {
-    const selfImprovement = d.buckets.find((b) => b.key === "SELF");
-    if (selfImprovement) st.buckets.push(selfImprovement);
-  }
+  if (s?.ai_notes != null) {
+    st.ai_notes = (Array.isArray(s.ai_notes) ? s.ai_notes : [])
+      .filter((n): n is NonNullable<typeof n> => !!n && ["profile", "lesson", "slang"].includes(n.kind) && typeof n.text === "string")
+      .slice(-80);
+  } else delete st.ai_notes;
+  st.buckets = st.buckets.filter((b) => !(b.key === "SELF" && !b.logged_minutes));
   st.timer ??= { state: "idle", elapsed_sec: 0 };
   st.meta = { ...d.meta, ...(s?.meta ?? {}), at_risk: s?.meta?.at_risk ?? [] };
   return st;
@@ -93,9 +99,17 @@ export function normalize(s: Partial<State> | null | undefined): State {
 export class Store {
   state: State = defaultState();
   version = 0;
+  /** Incremented whenever `state` is loaded, mutated, or updated from the relay. */
+  revision = 0;
   status: SyncStatus = "offline";
   lastError = "";
+  /** Edits from an earlier visit that the relay never got, while it changed elsewhere: the student picks. */
+  offline: State | null = null;
   private pending: Mutation[] = [];
+  /** Saves with no reply: put_id -> how many pending edits it held. The relay may have stored it. */
+  private tried = new Map<string, number>();
+  /** `state` holds edits from an earlier visit that are no longer in `pending`. */
+  private unsent = false;
   private listeners = new Set<(s: State) => void>();
   private flushing: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -111,8 +125,15 @@ export class Store {
 
   async load(): Promise<void> {
     if (this.persist) {
-      const saved = await kvGet<{ version: number; state: State; pending: number }>("doc");
-      if (saved) { this.state = normalize(saved.state); this.version = saved.version; }
+      const saved = await kvGet<{ version: number; state: State; unsent?: boolean }>("doc");
+      if (saved) { this.state = normalize(saved.state); this.version = saved.version; this.revision++; }
+      const kept = await kvGet<State | null>("unsent");
+      if (kept) this.offline = normalize(kept);
+      if (saved?.unsent) {
+        this.unsent = true;
+        this.pending.push(() => {}); // makes flush send the whole document
+        if (this.state.meta.put_id) this.tried.set(this.state.meta.put_id, 0);
+      }
     }
     this.emit();
     await this.pull();
@@ -126,6 +147,7 @@ export class Store {
   update(fn: Mutation): void {
     const m: Mutation = (st) => { fn(st); this.afterMutate?.(st); };
     m(this.state);
+    this.revision++;
     this.pending.push(m);
     this.save();
     this.emit();
@@ -140,6 +162,7 @@ export class Store {
       this.afterMutate?.(st);
     };
     m(this.state);
+    this.revision++;
     this.pending.push(m);
     this.save();
     this.emit();
@@ -147,31 +170,62 @@ export class Store {
   }
 
   private save() {
-    if (this.persist) void kvSet("doc", { version: this.version, state: this.state });
+    if (this.persist) void kvSet("doc", { version: this.version, state: this.state, unsent: this.pending.length > 0 });
+  }
+
+  /** The student chose what to do with the edits made offline. */
+  settleOffline(use: boolean): void {
+    const kept = this.offline;
+    this.offline = null;
+    if (this.persist) void kvSet("unsent", null);
+    if (use && kept) this.replace(kept);
+  }
+
+  /** Move to a newer relay copy and put the edits it doesn't have back on top. */
+  private rebase(r: { version: number; state: State }): void {
+    const held = this.tried.get(r.state.meta?.put_id ?? "");
+    this.tried.clear();
+    if (held !== undefined) this.pending = this.pending.slice(held);
+    if (held === undefined || r.version !== this.version + 1) { // else: our own save, nothing newer on top of it
+      if (this.unsent) {
+        this.offline = structuredClone(this.state);
+        if (this.persist) void kvSet("unsent", this.offline);
+        this.unsent = false;
+      }
+      const next = normalize(r.state);
+      for (const fn of this.pending) fn(next);
+      this.state = next;
+      this.revision++;
+    }
+    this.version = r.version;
+    this.save();
   }
 
   /** Fetch the relay's document. Pending local edits are replayed on top of it. */
   async pull(): Promise<boolean> {
     if (!this.transport) return false;
+    const prevStatus = this.status;
+    const prevError = this.lastError;
     try {
+      await this.flushing; // never judge the relay's copy while our own save is on its way
       this.status = "syncing";
+      const before = this.version;
       const r = await this.transport.get();
-      if (r.version === this.version && !this.pending.length) { this.status = "synced"; this.emit(); return false; }
-      if (r.version !== this.version) {
-        const next = normalize(r.state);
-        for (const fn of this.pending) fn(next);
-        this.state = next;
-        this.version = r.version;
-        this.save();
+      if (this.flushing || this.version !== before) return false; // it went out meanwhile; this copy is old
+      if (r.version === this.version && !this.pending.length) {
+        this.status = "synced";
+        if (prevStatus !== "synced") this.emit();
+        return false;
       }
+      if (r.version !== this.version) this.rebase(r);
       this.status = "synced";
       this.emit();
       if (this.pending.length) await this.flush();
       return true;
     } catch (e) {
-      this.status = "offline";
+      this.status = e instanceof RelayError ? "error" : "offline";
       this.lastError = String(e);
-      this.emit();
+      if (prevStatus !== this.status || prevError !== this.lastError) this.emit();
       return false;
     }
   }
@@ -182,22 +236,25 @@ export class Store {
     this.flushing = (async () => {
       for (let attempt = 0; attempt < 4 && this.pending.length; attempt++) {
         const sent = this.pending.length;
+        const id = Math.random().toString(36).slice(2, 12);
         try {
           this.status = "syncing";
+          this.state.meta.put_id = id;
+          this.tried.set(id, sent);
+          this.save();
           const r = await this.transport!.put(this.version, this.state);
           if (r.ok) {
             this.version = r.version;
             this.pending = this.pending.slice(sent);
+            this.tried.clear();
+            this.unsent = false;
             this.status = "synced";
-          } else { // someone else (MCP, another tab) wrote first: rebase our edits
-            const next = normalize(r.state);
-            for (const fn of this.pending) fn(next);
-            this.state = next;
-            this.version = r.version;
-          }
-          this.save();
+            this.save();
+          } else this.rebase(r); // someone else (MCP, another tab) wrote first
+          if (!this.pending.length) this.status = "synced";
         } catch (e) {
-          this.status = "offline";
+          if (e instanceof RelayError) this.tried.delete(id); // refused, so it is not stored
+          this.status = e instanceof RelayError ? "error" : "offline";
           this.lastError = String(e);
           break;
         }
@@ -208,7 +265,7 @@ export class Store {
   }
 
   /** Poll so MCP edits from Claude show up within a few seconds. */
-  startPolling(ms = 20000): void {
+  startPolling(ms = 5000): void {
     this.stopPolling();
     this.timer = setInterval(() => void this.pull(), ms);
     if (typeof document !== "undefined")

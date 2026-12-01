@@ -23,10 +23,32 @@ export interface Rules {
   quiet_by_day?: Record<string, string[]>;
   /** weekly goal -> the only weekdays it may be planned on (1=Mon..7=Sun); missing = any day */
   goal_days?: Record<string, number[]>;
+  /** weekly goal -> allowed time-of-day windows (morning < 12:00, afternoon 12-17, evening >= 17) */
+  goal_windows?: Record<string, ("morning" | "afternoon" | "evening")[]>;
   /** one-off YYYY-MM-DD dates with no school (break, sick day, school closed) */
   no_school_dates?: string[];
+  /** the student's own study budget in minutes per day (default: the planner's) */
+  daily_study_min?: number;
+  /** YYYY-MM-DD -> goals the student removed from that day */
+  skip_goal_dates?: Record<string, string[]>;
+  /** one-off budgets by YYYY-MM-DD ("less work today") */
+  day_caps?: Record<string, number>;
   /** the one thing that matters most this week; the planner protects time for it */
   weekly_focus?: string;
+  /** short routines done every day (or on set weekdays): one block of `minutes` on each of those days */
+  habits?: Habit[];
+}
+
+export interface Habit {
+  id: string;
+  title: string;
+  minutes: number;
+  /** fixed start time "HH:MM" ("Affecienta 3:00-3:30 every day"); without it the planner picks the time */
+  start?: string;
+  /** 1=Mon .. 7=Sun; missing or empty = every day except rest days */
+  days?: number[];
+  /** weekly goal it counts toward */
+  bucket?: string;
 }
 
 export interface Bucket {
@@ -61,13 +83,19 @@ export interface Task {
   est_source: "llm" | "heuristic" | "human";
   /** one short line on why the estimate is what it is (signals from Canvas, or the model's reason) */
   est_why?: string;
+  /** a due date the student changed by hand; Canvas sync keeps it */
+  due_override?: string;
   logged_minutes: number;
   status: "open" | "done";
   preclear_by?: string;
   first_step?: string;
   first_step_done?: boolean;
+  /** ordered steps the work was broken into (by the model, or a template offline) */
+  steps?: { title: string; minutes: number; load: number; done?: boolean }[];
   /** high = pull work forward, low = yield to everything else; absent = normal */
   priority?: "high" | "normal" | "low";
+  /** a spaced review: days it waits; the planner keeps it off earlier days */
+  review_gap?: number;
   updated_at?: number;
   deleted_at?: number;
 }
@@ -89,6 +117,8 @@ export interface Block {
   end: string;
   kind: "task" | "bucket";
   task_id?: string;
+  /** the routine (Rules.habits) this block is for */
+  habit?: string;
   bucket: string;
   title: string;
   load: number;
@@ -148,6 +178,8 @@ export interface Meta {
   /** fingerprint of the planner inputs the current plan was built from */
   plan_key?: string;
   last_canvas_sync?: string;
+  /** id of the browser's last save (see Store.flush) */
+  put_id?: string;
   updated_by: string;
   updated_at: string;
 }
@@ -254,7 +286,21 @@ export interface AIMemoryMessage {
   content: string;
 }
 
+/** Something the student wants over months, or a lasting preference. The AI plans around these. */
+/** A lasting change the student asked for in chat, kept so later plans respect it. */
+export interface ChatDecision { date: string; said: string; did: string; key?: string }
+
+export interface StudentGoal {
+  id: string;
+  text: string;
+  kind: "goal" | "note";
+  by?: string;   // YYYY-MM-DD
+  added: string; // YYYY-MM-DD
+}
+
 export interface State {
+  goals?: StudentGoal[];
+  decisions?: ChatDecision[];
   rules: Rules;
   buckets: Bucket[];
   tasks: Task[];
@@ -271,6 +317,12 @@ export interface State {
   grades?: CourseGrade[];
   flags?: WorkFlag[];
   ai_memory?: AIMemoryMessage[];
+  /** what the assistant has learned about this student: profile facts, lessons from corrections, their slang */
+  ai_notes?: AINote[];
+  /** USAAIO 30-day roadmap progress (see core/usaaio.ts) */
+  usaaio?: { done: number[]; updated_at?: number };
+  /** Progress for the other built-in session tracks (PHYSICS, AIME), see core/tracks.ts */
+  tracks?: Record<string, { done: number[]; updated_at?: number }>;
 }
 
 export const SCHOOL = "SCHOOL";
@@ -290,7 +342,6 @@ export function defaultState(): State {
       { key: "RESEARCH", name: "ISEF / Synopsys Research", target_hours: 6, logged_minutes: 0, week: "", load: 5 },
       { key: "ACT", name: "ACT Prep", target_hours: 3, logged_minutes: 0, week: "", load: 4 },
       { key: "PHYSICS", name: "Physics / Extra STEM", target_hours: 3, logged_minutes: 0, week: "", load: 3 },
-      { key: "SELF", name: "Self-improvement", target_hours: 2, logged_minutes: 0, week: "", load: 3 },
       { key: SCHOOL, name: "Tier 1 School", target_hours: 0, logged_minutes: 0, week: "", load: 3 },
     ],
     tasks: [], events: [], blocks: [], sessions: [], feedback: [],
@@ -298,4 +349,19 @@ export function defaultState(): State {
     cfc: null, momentum: null, inbox: [], drafts: [],
     meta: { needs_replan: true, at_risk: [], updated_by: "browser", updated_at: "" },
   };
+}
+
+/** One thing the assistant learned (Hermes-style self-curated memory). Kept small and shown in every prompt. */
+export interface AINote {
+  id: string;
+  kind: "profile" | "lesson" | "slang";
+  text: string;
+  /** slang only: the word the student uses and what it means */
+  term?: string;
+  meaning?: string;
+  date: string;
+  /** model = the assistant chose to remember it; auto = recorded from a correction */
+  source: "model" | "auto";
+  /** how many times it was confirmed or used; low-use notes are dropped first */
+  hits?: number;
 }

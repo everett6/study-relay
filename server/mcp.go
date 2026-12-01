@@ -110,7 +110,8 @@ var tools = []tool{
 		Name: "add_or_override_task",
 		Description: "Add a new task, or override the estimated minutes / cognitive load of an existing task " +
 			"(match by task_id or by a title/course substring). Overrides are logged as human corrections for " +
-			"the browser's CfC liquid network.",
+			"the browser's CfC liquid network. Not for routines done every day or on set weekdays (e.g. 15 min of vocab daily): use set_daily_habit for those. " +
+			"If the request is ambiguous (one-time or every day? how long? which task?), ask the student before calling.",
 		InputSchema: obj(map[string]any{
 			"task_id":           str("existing task id"),
 			"match":             str("substring of course or title to find an existing task"),
@@ -686,7 +687,7 @@ func (s *Server) callTool(name string, raw json.RawMessage) (map[string]any, err
 				drafts = append(drafts, d)
 			}
 		}
-		return map[string]any{"inbox": items, "pending_drafts": drafts, "integrations": s.integ.Status()}, nil
+		return map[string]any{"inbox": items, "pending_drafts": drafts, "integrations": s.integ().Status()}, nil
 	case "draft_email":
 		var a struct{ To, Subject, Body, Reason, InboxID string }
 		if err := json.Unmarshal(raw, &a); err != nil {
@@ -1377,8 +1378,7 @@ func (s *Server) toolManageBlock(a blockArgs) (map[string]any, error) {
 		case "unpin":
 			b.Locked = false
 		case "cancel":
-			removed := *b
-			st.Blocks = append(st.Blocks[:idx], st.Blocks[idx+1:]...)
+			removed := s.cancelBlock(st, idx)
 			st.Meta.NeedsReplan = true
 			res = map[string]any{"cancelled": removed, "needs_replan": true}
 			return nil
@@ -1440,6 +1440,11 @@ func (s *Server) toolSetBucket(key string, targetHours, load *float64) (map[stri
 		}
 		st.Meta.NeedsReplan = true
 		updated = *b
+		did := fmt.Sprintf("Adjust weekly goal: %s is now %g h/week", b.Key, b.TargetHours)
+		if targetHours == nil {
+			did = fmt.Sprintf("Set %s's difficulty to %d of 5", b.Key, b.Load)
+		}
+		st.recordDecision("set_bucket_target:"+b.Key, did, mcpSaid, s.now().In(s.loc).Format("2006-01-02"))
 		return nil
 	})
 	if err != nil {
@@ -1510,7 +1515,7 @@ func (s *Server) toolMomentumAndSessions(limit int) (map[string]any, error) {
 		"momentum":      mom,
 		"sessions":      sessions,
 		"feedback_wait": len(st.Feedback),
-		"integrations":  s.integ.Status(),
+		"integrations":  s.integ().Status(),
 	}, nil
 }
 
@@ -1524,6 +1529,36 @@ type rulesArgs struct {
 	SchoolStart    *string `json:"school_start"`
 	SchoolEnd      *string `json:"school_end"`
 	PreclearHours  *int    `json:"preclear_hours"`
+}
+
+// rulesChange names the routine settings a change touches (sorted, like the web app's keys)
+// and says what they became.
+func rulesChange(a rulesArgs) (string, string) {
+	type field struct {
+		key, label, value string
+	}
+	mins := func(v *int) string { return fmt.Sprintf("%d min", *v) }
+	var fs []field
+	add := func(ok bool, key, label string, value func() string) {
+		if ok {
+			fs = append(fs, field{key, label, value()})
+		}
+	}
+	add(a.AfterSchoolMin != nil, "after_school_min", "after-school break", func() string { return mins(a.AfterSchoolMin) })
+	add(a.BlockMin != nil, "block_min", "study blocks", func() string { return mins(a.BlockMin) })
+	add(a.BreakMin != nil, "break_min", "breaks between blocks", func() string { return mins(a.BreakMin) })
+	add(a.DinnerMin != nil, "dinner_min", "dinner length", func() string { return mins(a.DinnerMin) })
+	add(a.DinnerStart != nil, "dinner_start", "dinner", func() string { return "at " + *a.DinnerStart })
+	add(a.PreclearHours != nil, "preclear_hours", "keep-clear window", func() string { return fmt.Sprintf("%d h", *a.PreclearHours) })
+	add(a.SchoolEnd != nil, "school_end", "school ends", func() string { return "at " + *a.SchoolEnd })
+	add(a.SchoolStart != nil, "school_start", "school starts", func() string { return "at " + *a.SchoolStart })
+	add(a.SleepCutoff != nil, "sleep_cutoff", "sleep cutoff", func() string { return "at " + *a.SleepCutoff })
+	keys, parts := make([]string, 0, len(fs)), make([]string, 0, len(fs))
+	for _, f := range fs {
+		keys = append(keys, f.key)
+		parts = append(parts, f.label+" "+f.value)
+	}
+	return strings.Join(keys, ","), "Change routine: " + strings.Join(parts, ", ")
 }
 
 func applyRulesArgs(r *Rules, a rulesArgs) bool {
@@ -1574,6 +1609,9 @@ func (s *Server) toolUpdateRules(a rulesArgs) (map[string]any, error) {
 		if applyRulesArgs(&st.Rules, a) {
 			changed = true
 			st.Meta.NeedsReplan = true
+			if keys, did := rulesChange(a); keys != "" {
+				st.recordDecision("set_schedule:"+keys, did, mcpSaid, s.now().In(s.loc).Format("2006-01-02"))
+			}
 		}
 		out = st.Rules
 		return nil
@@ -1582,6 +1620,42 @@ func (s *Server) toolUpdateRules(a rulesArgs) (map[string]any, error) {
 		return nil, err
 	}
 	return map[string]any{"rules": out, "updated": changed}, nil
+}
+
+// toolApproveAll accepts all new inbox items. It never sends email: only the student does, in the web UI.
+func (s *Server) toolApproveAll(replan bool) (map[string]any, error) {
+	acceptedNow := 0
+	_, st, err := s.store.Update(func(st *State) error {
+		for i := range st.Inbox {
+			if st.Inbox[i].Status == "new" {
+				st.Inbox[i].Status = "accepted"
+				acceptedNow++
+			}
+		}
+		if replan {
+			ReplanServer(st, s.now(), s.newID, s.loc)
+		} else {
+			st.Meta.NeedsReplan = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"accepted_now":   acceptedNow,
+		"accepted_inbox": countAccepted(st.Inbox),
+	}, nil
+}
+
+func countAccepted(inbox []InboxItem) int {
+	count := 0
+	for _, item := range inbox {
+		if item.Status == "accepted" {
+			count++
+		}
+	}
+	return count
 }
 
 // ------------------------------------------------------------------ MCP resources & prompts

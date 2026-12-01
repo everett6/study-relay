@@ -1,0 +1,226 @@
+{
+  "title": "USAAIO Round 1: Days 1–30 Master Curriculum & Training Roadmap",
+  "folder": "",
+  "files": {},
+  "phases": [
+    {
+      "days": [
+        1,
+        7
+      ],
+      "name": "Phase 1 · Mathematical & Vectorized NumPy Core",
+      "goal": "Linear algebra, tensors, calculus, probability, SVD and classical ML, all written in vectorized NumPy."
+    },
+    {
+      "days": [
+        8,
+        15
+      ],
+      "name": "Phase 2 · Deep Learning, PyTorch, CNNs, Data Pipelines & Bounds",
+      "goal": "CNNs, normalization, PyTorch, Transformers, tabular data, kernels and duality. Mock #1 on Day 15."
+    },
+    {
+      "days": [
+        16,
+        23
+      ],
+      "name": "Phase 3 · 200+-Tier Olympiad Depth & Round 2 Bridge",
+      "goal": "Unsupervised learning, numerical stability, matrix calculus, sequence models and bug diagnostics. Mocks #2 and #3 on Days 20 and 23."
+    },
+    {
+      "days": [
+        24,
+        30
+      ],
+      "name": "Phase 4 · Final Calibration & Exam-Day Mastery",
+      "goal": "The official 2026 paper, encoding drills, derivation clarity, the dress rehearsal (Mock #4) and a final review."
+    }
+  ],
+  "days": [
+    {
+      "day": 1,
+      "theme": "Vector & Matrix Foundations",
+      "math": "Dot products, norms, projections, basic matrix multiplication, rank, and linear independence",
+      "lab": "NumPy array indexing, slicing, boolean masks, and basic reductions (axis=0 vs. axis=1)"
+    },
+    {
+      "day": 2,
+      "theme": "Tensor Shape Surgery & Broadcasting",
+      "math": "Tensor ranks, axis alignment, transpose rules, and MLP forward-pass dimensions",
+      "lab": "reshape, squeeze, expand_dims, swapaxes, and 3D broadcasting without loops"
+    },
+    {
+      "day": 3,
+      "theme": "Bridge & Lock-In",
+      "math": "\"RC Cola\" multiplication, 1bᵀ bias notation, quadratic forms (xᵀAx), 2×2 eigenvalues, trace tricks, and shift-invariant Softmax",
+      "lab": "Vectorized pairwise squared distance, unbiased sample covariance, and scaled dot-product attention"
+    },
+    {
+      "day": 4,
+      "theme": "Multivariable Calculus & Backprop",
+      "math": "Partial & directional derivatives, matrix gradients (∇_W), computational-graph chain rule, BCE/Softmax derivatives, and Hessian convexity",
+      "lab": "Custom autograd engine (micrograd-style), numerical gradient checking, and SGD/Adam step updates"
+    },
+    {
+      "day": 5,
+      "theme": "Probability, Information Theory & MLE/MAP",
+      "math": "Bayes' theorem, conditional expectation, Gaussian PDFs, Shannon entropy, cross-entropy, KL divergence, and MLE vs. MAP derivations",
+      "lab": "Log-sum-exp trick, PCA via SVD, low-rank compression, Gaussian Naive Bayes and KL/JS divergence calculators"
+    },
+    {
+      "day": 6,
+      "theme": "SVD, PCA & Spectral Geometry",
+      "math": "Orthogonal matrices, spectral theorem (A = QΛQᵀ), SVD (A = UΣVᵀ), Eckart–Young low-rank error, Frobenius/spectral norms, PCA variance explained",
+      "lab": "pca_transform(X, k) with np.linalg.svd on centered data, check VᵀV = I, eigendecomposition vs. SVD, image-compression reconstruction error"
+    },
+    {
+      "day": 7,
+      "theme": "Classical ML, Optimizers & Metrics",
+      "math": "Closed Forms → Margins & Impurity → Adam → Ranking Metrics",
+      "lab": "Ridge and Logistic Regression; K-Means++ and Lloyd's Algorithm; Momentum and Adam From Scratch; Exam-Restriction Drill: Tie-Aware AUC (No Loops, No SciPy)"
+    },
+    {
+      "day": 8,
+      "theme": "Convolutions & CNN Geometry",
+      "math": "Cross-Correlation → Output Shapes & Parameters → Receptive Fields → Backprop",
+      "lab": "im2col Convolution, Forward and Backward; Max-Pooling, Forward and Backward; Shape, Parameter and Receptive-Field Calculator; Exam-Restriction Drill: Convolution With No Loops and No @"
+    },
+    {
+      "day": 9,
+      "theme": "Normalization, Initialization & Residuals",
+      "math": "Variance Propagation → Xavier & He → Dropout → BatchNorm vs. LayerNorm → ResNets",
+      "lab": "BatchNorm1d With Train/Eval and Gradients; LayerNorm and Inverted Dropout; Signal Propagation Experiment; Exam-Restriction Drill: ResBlock in PyTorch"
+    },
+    {
+      "day": 10,
+      "theme": "PyTorch Fluency",
+      "math": "Graphs & Leaves → Detach vs. No-Grad → AdamW & Schedules → Custom Autograd",
+      "lab": "Custom Autograd Functions; AdamW With Warmup–Cosine and Global-Norm Clipping; A Scalar Autograd Engine; Exam-Restriction Drill: MLP From Raw Tensors"
+    },
+    {
+      "day": 11,
+      "theme": "Transformers, Embeddings & LoRA",
+      "math": "Attention Shapes → Masks & Positions → Parameter Counting → LoRA → Decoding",
+      "lab": "Multi-Head Attention in NumPy; Positional Encoding Matrix; LoRA Linear Layer; Exam-Restriction Drill: Decoding"
+    },
+    {
+      "day": 12,
+      "theme": "Tabular Data, pandas & Visualization",
+      "math": "Groupby & Joins → Encodings → Leakage → Stratified CV → Reading Plots",
+      "lab": "Leak-Free Imputer, Scaler and One-Hot Encoder; Stratified K-Fold and Out-of-Fold Target Encoding; Four Diagnostic Plots; Exam-Restriction Drill: Groupby Without pandas"
+    },
+    {
+      "day": 13,
+      "theme": "SVMs, Kernels & Ensembles",
+      "math": "Dual View → Mercer Kernels → Bagging Variance → Boosting → Pipelines",
+      "lab": "Kernel Ridge and an RBF SVM Decision Function; Regression Stump and Random Forest Bootstrap; Gradient Boosting From Stumps; Exam-Restriction Drill: A Leak-Free Tuned Pipeline"
+    },
+    {
+      "day": 14,
+      "theme": "Concentration Bounds & Duality",
+      "math": "Markov → Chebyshev → Hoeffding → Lagrangian → KKT → Dual Problems",
+      "lab": "Monte Carlo Check of Tail Bounds; Projected Dual Ascent for a QP; Simplex Projection and Softmax, Vectorized; Exam-Restriction Drill: A KKT Checker"
+    },
+    {
+      "day": 15,
+      "theme": "Full Mock Exam #1",
+      "math": "60-Minute Part 1 → 75-Minute Part 2 → Scoring → Error Log",
+      "lab": "Vectorized Softmax Regression (NumPy); Leak-Free Feature Engineering (pandas); A Small CNN With an Honest Training Loop (PyTorch)",
+      "mock": true
+    },
+    {
+      "day": 16,
+      "theme": "Unsupervised Learning & Manifold Geometry",
+      "math": "GMM Responsibilities → EM Monotonicity → K-Means → PCA vs. t-SNE/UMAP",
+      "lab": "K-Means++ and Lloyd's Algorithm, Vectorized; A Numerically Stable GMM-EM; DBSCAN From Scratch; Exam-Restriction Drill: Neighbor Preservation of an Embedding"
+    },
+    {
+      "day": 17,
+      "theme": "Numerical Stability & Conditioning",
+      "math": "Floating Point → Cancellation → Condition Numbers → QR/SVD/Cholesky → Stable Losses",
+      "lab": "Three Least-Squares Solvers on a Vandermonde Matrix; Cholesky, Log-Determinant and Gaussian Log-Density; Stable Losses and Online Statistics; Exam-Restriction Drill: A Gradient Checker That Explains Itself"
+    },
+    {
+      "day": 18,
+      "theme": "Matrix Calculus & Einsum",
+      "math": "Trace Derivatives → Jacobians → JVP vs. VJP → Einsum Contractions → FLOPs",
+      "lab": "VJPs for Common Layers; A Two-Operand Einsum From Scratch; Multi-Head Attention, Covariance and Bilinear Forms by Einsum; Exam-Restriction Drill: Optimal Contraction Order"
+    },
+    {
+      "day": 19,
+      "theme": "Sequence Modeling & Tokenization",
+      "math": "BPE → N-Grams & Perplexity → RNN Gradients → LSTM Gates → KV Cache",
+      "lab": "BPE Tokenizer in Pure Python; LSTM Cell: Forward and Backward in NumPy; Cached Attention; Exam-Restriction Drill: Beam Search and Perplexity"
+    },
+    {
+      "day": 20,
+      "theme": "Full Mock Exam #2",
+      "math": "200+-Tier Part 1 → Un-Scaffolded Part 2 → Scoring → Error Log",
+      "lab": "Robust Ridge Pipeline (NumPy); Masked Sequence Classifier (PyTorch); Group Report With Missing Data (pandas)",
+      "mock": true
+    },
+    {
+      "day": 21,
+      "theme": "Deep Error Audit & Weak-Spot Surgery",
+      "math": "Error Log → Root Causes → Twin Problems → Half-Time Re-Implementation",
+      "lab": "Half-Time Softmax Regression; Half-Time Leak-Free Features; Half-Time Attention With Padding; Exam-Restriction Drill: A Training Loop From Memory"
+    },
+    {
+      "day": 22,
+      "theme": "Adversarial Edge Cases & Bug Diagnostics",
+      "math": "Silent Broadcasting → Singular Matrices → Overflow Traps → Six Broken Programs",
+      "lab": "Broken 1: The Broadcast Loss; Broken 2: Softmax Regression With Three Bugs; Broken 3: Train/Eval and Detached Loss (PyTorch); Broken 4: The Leaky Evaluation; Broken 5: Attention That Looks Into the Future; Broken 6: Adam and K-Means Details"
+    },
+    {
+      "day": 23,
+      "theme": "Full Mock Exam #3",
+      "math": "Strict 3-Minute Pacing → 20 Problems → Full Notebook With Derivations → Scoring",
+      "lab": "Bayesian Linear Regression; Label Smoothing and Early Stopping (PyTorch); Cost-Sensitive Threshold (NumPy/scikit-learn)",
+      "mock": true
+    },
+    {
+      "day": 24,
+      "theme": "Official 2026 Round 1: Full Run",
+      "math": "Open the Real Paper → Timed Non-Coding Run → Timed Coding Run → Full Check → Extensions",
+      "lab": "Parts 4.2 and 5.3–5.9 Harness; Parts 5.11–5.15 Harness; Part 7 Harness: Threshold, Linear, Triangle; Parts 8 and 9 Harness: Frozen Backbone and kNN-Only Model",
+      "mock": true
+    },
+    {
+      "day": 25,
+      "theme": "3-Digit Encoding & Strategic Blanking",
+      "math": "Read the Encoding Twice → 25 Rapid-Fire Problems → 30-Second Triage → Sanity-Check Harness",
+      "lab": "Encoders; Matrix and Gradient Checks; Probability Checks: Exact and Simulated"
+    },
+    {
+      "day": 26,
+      "theme": "Colab Markdown & Derivation Clarity",
+      "math": "Claim → Key Step → Check → Labeled Plots → A Notebook a Judge Can Grade",
+      "lab": "Graded Notebook: Polynomial Regression and Bias–Variance; Graded Notebook: Regularization Path; Graded Notebook: Training Curves With Error Bars (PyTorch); Exam-Restriction Drill: A Self-Grading Notebook"
+    },
+    {
+      "day": 27,
+      "theme": "Dress Rehearsal: Full Mock Exam #4",
+      "math": "12:00–1:00 Part 1 → 1:30–2:45 Part 2 With Recording → Score Against 105 → Final Error Log",
+      "lab": "Semi-Supervised GMM (NumPy); Gradient Accumulation and Clipping (PyTorch); Robust Tabular Submission (scikit-learn)",
+      "mock": true
+    },
+    {
+      "day": 28,
+      "theme": "Cross-Topic Synthesis Drills",
+      "math": "SVD × Ridge → Softmax × KL → Conv × Backprop → End-to-End Pipeline",
+      "lab": "Pipeline I: Images, PCA and an MLP; Pipeline II: A Small CNN Against the MLP; Pipeline III: Tabular Classification With ROC-AUC; Exam-Restriction Drill: Conv2D Training Step From Scratch"
+    },
+    {
+      "day": 29,
+      "theme": "Master Formula & Tensor Invariant Review",
+      "math": "25 Identities From Memory → Invariant Checks → 30-Minute Clean-Code Warm-Up",
+      "lab": "Stable Softmax; Sample Covariance; Pairwise Distances; Two-Layer PyTorch Module"
+    },
+    {
+      "day": 30,
+      "theme": "Rest, Setup Check & Exam Readiness",
+      "math": "Light Review → 3-Digit Checklist → 35/20/5 Pacing Plan → Setup Check → Sleep",
+      "lab": "The Smoke Test: check that Python, NumPy and PyTorch all run before the exam"
+    }
+  ]
+}

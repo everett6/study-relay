@@ -18,14 +18,18 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	_ "time/tzdata" // the Pi image may lack zoneinfo
@@ -53,6 +57,8 @@ type Config struct {
 	MatrixLlamaCore int
 	RelayUser       string
 	RelayPass       string
+	// LoopbackOnly refuses requests for any other host name (DNS rebinding) while no token is set.
+	LoopbackOnly bool
 }
 
 type Server struct {
@@ -63,8 +69,21 @@ type Server struct {
 	client *http.Client
 	sse    *mcpSessions
 	static fs.FS
-	integ  *Integrations
 	oauth  *oauthStore
+	login  loginLimiter
+	// Swapped while requests run when the user saves settings.
+	integPtr  atomic.Pointer[Integrations]
+	canvasURL atomic.Value // string; overrides cfg.CanvasBase
+	sending   sync.Map     // draft ids being emailed right now
+}
+
+func (s *Server) integ() *Integrations { return s.integPtr.Load() }
+
+func (s *Server) canvasBase() string {
+	if v, ok := s.canvasURL.Load().(string); ok {
+		return v
+	}
+	return s.cfg.CanvasBase
 }
 
 func NewServer(store *Store, cfg Config, loc *time.Location, clock func() time.Time) *Server {
@@ -75,16 +94,17 @@ func NewServer(store *Store, cfg Config, loc *time.Location, clock func() time.T
 	if err != nil {
 		panic(err)
 	}
-	return &Server{
+	s := &Server{
 		store: store, cfg: cfg, loc: loc, clock: clock, static: sub,
 		client: &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{
 			MaxIdleConns: 8, MaxIdleConnsPerHost: 4, ForceAttemptHTTP2: true,
 			IdleConnTimeout: 30 * time.Second, ResponseHeaderTimeout: 20 * time.Second,
 		}},
 		sse:   &mcpSessions{m: map[string]*sseSession{}},
-		integ: &Integrations{lastErr: map[string]string{}, PollEvery: 10 * time.Minute},
-		oauth: newOAuthStore(),
+		oauth: &oauthStore{codes: map[string]oauthCode{}},
 	}
+	s.integPtr.Store(&Integrations{lastErr: map[string]string{}, PollEvery: 10 * time.Minute})
+	return s
 }
 
 func (s *Server) now() time.Time { return s.clock().In(s.loc) }
@@ -113,13 +133,19 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/sync", s.auth(s.getSync))
 	mux.HandleFunc("POST /api/sync", s.auth(s.postSync))
 	mux.HandleFunc("POST /api/canvas/proxy", s.auth(s.canvasProxy))
-	mux.HandleFunc("POST /mcp", s.auth(s.originCheck(s.mcpPost)))
-	mux.HandleFunc("DELETE /mcp", s.auth(s.originCheck(s.mcpDelete)))
-	mux.HandleFunc("GET /mcp/sse", s.auth(s.originCheck(s.mcpSSE)))
-	mux.HandleFunc("GET /mcp", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Allow", "POST, DELETE")
-		httpError(w, http.StatusMethodNotAllowed, "use POST /mcp (or GET /mcp/sse for the SSE transport)")
-	})
+	mux.HandleFunc("OPTIONS /mcp", s.mcpCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	mux.HandleFunc("OPTIONS /mcp/sse", s.mcpCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	mux.HandleFunc("POST /mcp", s.mcpCORS(s.auth(s.originCheck(s.mcpPost))))
+	mux.HandleFunc("DELETE /mcp", s.mcpCORS(s.auth(s.originCheck(s.mcpDelete))))
+	mux.HandleFunc("GET /mcp/sse", s.mcpCORS(s.auth(s.originCheck(s.mcpSSE))))
+	mux.HandleFunc("GET /mcp", s.mcpCORS(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+			s.auth(s.originCheck(s.mcpSSE))(w, r)
+			return
+		}
+		w.Header().Set("Allow", "GET, POST, DELETE, OPTIONS")
+		httpError(w, http.StatusMethodNotAllowed, "use POST /mcp (or GET /mcp with Accept: text/event-stream, or GET /mcp/sse)")
+	}))
 	mux.HandleFunc("GET /api/canvas/explore", s.auth(s.exploreHTTP))
 	mux.HandleFunc("GET /api/integrations", s.auth(s.integrationsHTTP))
 	mux.HandleFunc("GET /api/integrations/config", s.auth(s.getIntegrationsConfigHTTP))
@@ -130,6 +156,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/discord/post", s.auth(s.discordPostHTTP))
 	mux.HandleFunc("GET /api/llm/status", s.auth(s.localLLMStatusHTTP))
 	mux.HandleFunc("GET /api/llm/models", s.auth(s.openRouterModelsHTTP))
+	mux.HandleFunc("GET /api/llm/usage", s.auth(s.llmUsageHTTP))
 	mux.HandleFunc("POST /api/llm/chat", s.auth(s.localLLMChatHTTP))
 	mux.HandleFunc("GET /api/presets", s.auth(s.presetsHTTP))
 	mux.HandleFunc("POST /api/presets/apply", s.auth(s.applyPresetHTTP))
@@ -139,13 +166,17 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/account/reset", s.auth(s.accountResetHTTP))
 	mux.HandleFunc("GET /api/counselor/digest", s.auth(s.counselorDigestHTTP))
 	mux.HandleFunc("GET /api/report/transcript", s.auth(s.transcriptHTTP))
-	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.oauthProtectedResourceHTTP)
-	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.oauthProtectedResourceHTTP)
-	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.oauthServerMetadataHTTP)
-	mux.HandleFunc("POST /oauth/register", s.oauthRegisterHTTP)
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.mcpCORS(s.oauthProtectedResourceHTTP))
+	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.mcpCORS(s.oauthProtectedResourceHTTP))
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.mcpCORS(s.oauthServerMetadataHTTP))
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server/mcp", s.mcpCORS(s.oauthServerMetadataHTTP))
+	mux.HandleFunc("GET /.well-known/openid-configuration", s.mcpCORS(s.oauthServerMetadataHTTP))
+	mux.HandleFunc("OPTIONS /.well-known/", s.mcpCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	mux.HandleFunc("POST /oauth/register", s.mcpCORS(s.oauthRegisterHTTP))
+	mux.HandleFunc("OPTIONS /oauth/", s.mcpCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	mux.HandleFunc("GET /oauth/authorize", s.oauthAuthorizeHTTP)
 	mux.HandleFunc("POST /oauth/authorize", s.oauthAuthorizeHTTP)
-	mux.HandleFunc("POST /oauth/token", s.oauthTokenHTTP)
+	mux.HandleFunc("POST /oauth/token", s.mcpCORS(s.oauthTokenHTTP))
 	mux.HandleFunc("POST /api/login", s.loginHTTP)
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /", s.serveStatic)
@@ -161,27 +192,89 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			if got == "" && !strings.HasPrefix(r.URL.Path, "/api/canvas") {
 				got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			}
-			if !s.verifyTokenOrOAuth(got) {
+			// An OAuth sign-in is for the tools only, not the whole relay.
+			ok := subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1 ||
+				(strings.HasPrefix(r.URL.Path, "/mcp") && s.verifyOAuthToken(got, "oat"))
+			if !ok {
 				if strings.HasPrefix(r.URL.Path, "/mcp") {
 					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, externalBaseURL(r)))
 				}
 				httpError(w, http.StatusUnauthorized, "missing or bad relay token")
 				return
 			}
+		} else if !s.localRequest(r) {
+			httpError(w, http.StatusForbidden, "origin not allowed")
+			return
 		}
 		next(w, r)
 	}
 }
 
-// originCheck blocks browser pages on other origins from driving MCP (DNS-rebinding guard).
+func loopbackHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return loopbackOnly(net.JoinHostPort(strings.Trim(host, "[]"), "0"))
+}
+
+// localRequest guards a relay without a token: other web pages must not drive it.
+func (s *Server) localRequest(r *http.Request) bool {
+	if s.cfg.LoopbackOnly && !loopbackHost(r.Host) {
+		return false
+	}
+	o := r.Header.Get("Origin")
+	if o == "" || strings.HasPrefix(r.URL.Path, "/mcp") { // /mcp has originCheck
+		return true
+	}
+	u, err := url.Parse(o)
+	return err == nil && (u.Host == r.Host || loopbackHost(u.Host)) || slices.Contains(s.cfg.AllowedOrigins, o)
+}
+
+var trustedMCPOrigins = map[string]bool{
+	"https://chatgpt.com":         true,
+	"https://chat.openai.com":     true,
+	"https://claude.ai":           true,
+	"https://gemini.google.com":   true,
+	"https://aistudio.google.com": true,
+}
+
+func (s *Server) isAllowedMCPOrigin(origin string) bool {
+	if origin == "" {
+		return true
+	}
+	if trustedMCPOrigins[origin] {
+		return true
+	}
+	for _, a := range s.cfg.AllowedOrigins {
+		if origin == a {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) mcpCORS(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		o := r.Header.Get("Origin")
+		if o != "" && (s.isAllowedMCPOrigin(o) || func() bool { u, err := url.Parse(o); return err == nil && u.Host == r.Host }()) {
+			w.Header().Set("Access-Control-Allow-Origin", o)
+			w.Header().Set("Vary", "Origin")
+		} else if o == "" {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Relay-Token, Mcp-Session-Id, Mcp-Protocol-Version, Accept")
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
+		next(w, r)
+	}
+}
+
+// originCheck blocks browser pages on untrusted origins from driving MCP (DNS-rebinding guard).
 func (s *Server) originCheck(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if o := r.Header.Get("Origin"); o != "" {
 			u, err := url.Parse(o)
-			ok := err == nil && u.Host == r.Host
-			for _, a := range s.cfg.AllowedOrigins {
-				ok = ok || o == a
-			}
+			ok := (err == nil && u.Host == r.Host) || s.isAllowedMCPOrigin(o)
 			if !ok {
 				httpError(w, http.StatusForbidden, "origin not allowed")
 				return
@@ -205,9 +298,8 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		BaseVersion int64  `json:"base_version"`
 		State       *State `json:"state"`
-		LWW         bool   `json:"lww,omitempty"`
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxStateBytes+1024))
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4*maxStateBytes))
 	if err := dec.Decode(&body); err != nil || body.State == nil {
 		httpError(w, http.StatusBadRequest, "body must be {base_version, state}")
 		return
@@ -215,23 +307,6 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 	body.State.Meta.UpdatedBy = "browser"
 	body.State.Meta.UpdatedAt = s.now().Format(localLayout)
 	s.touchPresence()
-	for _, t := range body.State.Tasks {
-		if t.HumanMinutes != nil && t.EstSource == "human" {
-			s.store.RecordCorrection(t)
-		}
-	}
-	if body.LWW || r.URL.Query().Get("lww") == "1" {
-		nv, merged, err := s.store.PutLWW(body.BaseVersion, body.State)
-		if err != nil {
-			httpError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if len(unestimatedOpenTasks(merged)) > 0 {
-			s.triggerPiMatrixAsync()
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"version": nv, "state": merged})
-		return
-	}
 	nv, err := s.store.Put(body.BaseVersion, body.State)
 	if errors.Is(err, ErrConflict) {
 		v, cur, _ := s.store.Get()
@@ -242,10 +317,48 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	for _, t := range body.State.Tasks {
+		if t.HumanMinutes != nil && t.EstSource == "human" {
+			s.store.RecordCorrection(t)
+		}
+	}
 	if len(unestimatedOpenTasks(body.State)) > 0 {
 		s.triggerPiMatrixAsync()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"version": nv})
+}
+
+const tooManyTries = "too many wrong tries, wait 30 seconds"
+
+// loginLimiter pauses all sign-ins for 30 s after 5 wrong tries in a row.
+// shortcut: one lock for everyone, because Tailscale Funnel hides client addresses. Upgrade to
+// per-account limits if the relay ever has more than one user.
+type loginLimiter struct {
+	mu    sync.Mutex
+	fails int
+	until time.Time
+}
+
+func (l *loginLimiter) try(now time.Time, check func() bool) (ok, wait bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if now.Before(l.until) {
+		return false, true
+	}
+	if check() {
+		l.fails = 0
+		return true, false
+	}
+	if l.fails++; l.fails >= 5 {
+		l.fails, l.until = 0, now.Add(30*time.Second)
+	}
+	return false, false
+}
+
+func (s *Server) passwordOK(user, pass string) bool {
+	uOK := subtle.ConstantTimeCompare([]byte(strings.TrimSpace(user)), []byte(s.cfg.RelayUser)) == 1
+	pOK := subtle.ConstantTimeCompare([]byte(pass), []byte(s.cfg.RelayPass)) == 1
+	return uOK && pOK
 }
 
 func (s *Server) loginHTTP(w http.ResponseWriter, r *http.Request) {
@@ -261,9 +374,12 @@ func (s *Server) loginHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
-	uOK := subtle.ConstantTimeCompare([]byte(strings.TrimSpace(body.Username)), []byte(s.cfg.RelayUser)) == 1
-	pOK := subtle.ConstantTimeCompare([]byte(body.Password), []byte(s.cfg.RelayPass)) == 1
-	if !uOK || !pOK {
+	ok, wait := s.login.try(s.clock(), func() bool { return s.passwordOK(body.Username, body.Password) })
+	if wait {
+		httpError(w, http.StatusTooManyRequests, tooManyTries)
+		return
+	}
+	if !ok {
 		httpError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -273,7 +389,7 @@ func (s *Server) loginHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	v, _, _ := s.store.Get()
+	v := s.store.Version()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version, "state_version": v,
 		"heap_mb": round2(float64(m.HeapAlloc) / (1 << 20)), "sys_mb": round2(float64(m.Sys) / (1 << 20)),
 		"goroutines": runtime.NumGoroutine()})
@@ -327,7 +443,7 @@ func (s *Server) exploreHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) integrationsHTTP(w http.ResponseWriter, r *http.Request) {
-	st := s.integ.Status()
+	st := s.integ().Status()
 	// the https address of this relay, so plain-http pages can move there (WebGPU needs https)
 	pub := strings.TrimRight(os.Getenv("RELAY_PUBLIC_URL"), "/")
 	if pub == "" && strings.HasSuffix(r.Host, ".ts.net") {
@@ -358,6 +474,11 @@ func (s *Server) sendDraftHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "draft_id required")
 		return
 	}
+	if _, busy := s.sending.LoadOrStore(body.DraftID, true); busy {
+		httpError(w, http.StatusConflict, "already being sent")
+		return
+	}
+	defer s.sending.Delete(body.DraftID)
 	var d Draft
 	_, _, err := s.store.Update(func(st *State) error { // apply the user's final edits first
 		for i := range st.Drafts {
@@ -385,7 +506,7 @@ func (s *Server) sendDraftHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sendErr := s.sendEmail(d)
-	_, _, _ = s.store.Update(func(st *State) error {
+	_, _, saveErr := s.store.Update(func(st *State) error {
 		for i := range st.Drafts {
 			if st.Drafts[i].ID == d.ID {
 				if sendErr != nil {
@@ -399,6 +520,10 @@ func (s *Server) sendDraftHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	if sendErr != nil {
 		httpError(w, http.StatusBadGateway, sendErr.Error())
+		return
+	}
+	if saveErr != nil {
+		httpError(w, http.StatusInternalServerError, "the email was sent, but that could not be saved; do not send it again: "+saveErr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sent": true, "to": d.To})
@@ -492,8 +617,9 @@ func main() {
 		MatrixLlamaCore: matrixCore,
 		RelayUser:       os.Getenv("RELAY_USER"),
 		RelayPass:       os.Getenv("RELAY_PASS"),
+		LoopbackOnly:    loopbackOnly(addr) && os.Getenv("RELAY_OPEN") != "1",
 	}, loc, nil)
-	srv.integ = IntegrationsFromEnv()
+	srv.integPtr.Store(IntegrationsFromEnv())
 	if presetID != "" {
 		if v, cur, gerr := store.Get(); gerr == nil && v == 0 && len(cur.Tasks) == 0 {
 			_, _ = srv.toolApplyPreset(presetID)
@@ -518,7 +644,7 @@ func main() {
 	go srv.idleUnloadLoop(ctx)
 	go srv.hourlyBatchLoop(ctx)
 	go store.BackupLoop(ctx, dbPath)
-	log.Printf("study-relay %s listening on %s (demo=%v preset=%s integrations: %v)", version, hs.Addr, demoMode, presetID, srv.integ.Status())
+	log.Printf("study-relay %s listening on %s (demo=%v preset=%s integrations: %v)", version, hs.Addr, demoMode, presetID, srv.integ().Status())
 	if err := hs.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

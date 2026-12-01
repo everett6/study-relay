@@ -1,0 +1,110 @@
+{
+  "title": "Physics 1 + F=ma: Rotation Unit Session Plan (Sessions 1–12)",
+  "folder": "",
+  "files": {},
+  "labels": {
+    "math": "Concept drills",
+    "lab": "Timed F=ma set"
+  },
+  "phases": [
+    {
+      "days": [
+        1,
+        4
+      ],
+      "name": "Phase 1 · Rotational Kinematics & Dynamics",
+      "goal": "Angular variables, torque, moment of inertia and τ = Iα until Atwood-with-pulley problems are automatic."
+    },
+    {
+      "days": [
+        5,
+        8
+      ],
+      "name": "Phase 2 · Energy, Rolling & Statics",
+      "goal": "Rotational kinetic energy, rolling without slipping, the slip-to-roll transition and static equilibrium (ladders, tipping)."
+    },
+    {
+      "days": [
+        9,
+        12
+      ],
+      "name": "Phase 3 · Angular Momentum & F=ma Readiness",
+      "goal": "L = Iω and L = r × p, conservation in collisions, then a timed mixed F=ma rotation set and a unit test."
+    }
+  ],
+  "days": [
+    {
+      "day": 1,
+      "theme": "Angular Kinematics",
+      "math": "Radians, ω and α, the four constant-α equations, v = ωr, a_t = αr, a_c = ω²r, and total acceleration of a point on a spinning wheel",
+      "lab": "6 F=ma-style multiple choice: spinning-up disks, revolutions counted from rest, gear and belt linkages (ω₁r₁ = ω₂r₂)"
+    },
+    {
+      "day": 2,
+      "theme": "Torque & the Cross Product",
+      "math": "τ = rF sin φ, lever arm vs. line of action, sign convention, net torque from several forces, τ = r × F with the right-hand rule",
+      "lab": "6 F=ma-style multiple choice: wrenches, doors, see-saws and torque about different pivots"
+    },
+    {
+      "day": 3,
+      "theme": "Moment of Inertia",
+      "math": "I = Σmr² for point masses, rod (center/end), hoop, disk, solid and hollow spheres by integration, parallel-axis and perpendicular-axis theorems",
+      "lab": "6 F=ma-style multiple choice: composite bodies, rods with masses, ranking I for shapes with equal mass and radius"
+    },
+    {
+      "day": 4,
+      "theme": "Newton's Second Law for Rotation (τ = Iα)",
+      "math": "Free-body + torque diagrams together, Atwood machine with a massive pulley, hanging mass on a wheel, falling yo-yo, rope tensions differ across a massive pulley",
+      "lab": "6 F=ma-style multiple choice: pulley systems, unwinding spools, rod pivoting about one end (initial α)"
+    },
+    {
+      "day": 5,
+      "theme": "Rotational Energy, Work & Power",
+      "math": "K = ½Iω², W = τΔθ, P = τω, energy conservation with rotation (rod falling from vertical, mass on a wheel), K_trans + K_rot",
+      "lab": "6 F=ma-style multiple choice: speed at the bottom, flywheel energy, motor power and torque"
+    },
+    {
+      "day": 6,
+      "theme": "Rolling Without Slipping",
+      "math": "v = ωR, a = αR, K = ½mv²(1 + β) with β = I/mR², incline races (ring vs. disk vs. sphere), a = g sin θ/(1 + β), static friction does no work",
+      "lab": "6 F=ma-style multiple choice: incline races, loop-the-loop with rolling ball, which object wins"
+    },
+    {
+      "day": 7,
+      "theme": "Rolling With Friction: Slipping to Rolling",
+      "math": "Kinetic friction direction, bowling ball launched with no spin (v_final = 5/7 v₀), spinning hoop set down, time until pure rolling, energy lost",
+      "lab": "6 F=ma-style multiple choice: billiard and bowling balls, cue strike height for pure rolling, pulled spools (which way it rolls)"
+    },
+    {
+      "day": 8,
+      "theme": "Static Equilibrium",
+      "math": "ΣF = 0 and Στ = 0 about a clever pivot, beams and shelves, ladder against a frictionless wall, minimum μ, tipping vs. sliding",
+      "lab": "6 F=ma-style multiple choice: ladders, hanging signs, stacked blocks overhang, center of mass"
+    },
+    {
+      "day": 9,
+      "theme": "Angular Momentum & Its Conservation",
+      "math": "L = Iω, L = r × p for a particle, τ = dL/dt, spinning skater, person walking on a turntable, energy is not conserved when arms pull in",
+      "lab": "6 F=ma-style multiple choice: turntables, collapsing stars, child jumping onto a merry-go-round"
+    },
+    {
+      "day": 10,
+      "theme": "Collisions With Rotation",
+      "math": "Angular momentum about the pivot, bullet into a rod, sticky collisions, linear impulse and angular impulse together, center of percussion",
+      "lab": "6 F=ma-style multiple choice: ballistic pendulum with a rod, puck hitting a stick on ice, energy lost"
+    },
+    {
+      "day": 11,
+      "theme": "Timed Mixed F=ma Rotation Set",
+      "mock": true,
+      "math": "Warm-up: one 5-minute problem per topic from Sessions 1–10 to find the weakest one",
+      "lab": "12 mixed F=ma-style rotation problems in 36 minutes (3 min each), then score and error log"
+    },
+    {
+      "day": 12,
+      "theme": "Unit Test Review & Formula Sheet",
+      "math": "Rework every missed problem from Session 11, write a one-page rotation formula sheet (I table, β values, energy and momentum laws)",
+      "lab": "8 hardest rotation problems from past F=ma exams, untimed, then compare methods with the solutions"
+    }
+  ]
+}

@@ -136,7 +136,7 @@ func TestMCPHandshake(t *testing.T) {
 			t.Fatal("schema must be an object")
 		}
 	}
-	want := "get_schedule_and_buckets,add_or_override_task,apply_event_override,control_study_timer,canvas_explore,get_grades,list_inbox,draft_email,get_week_overview,mark_task_done,manage_block,set_bucket_target,check_in_mood,get_momentum_and_sessions,update_rules_and_breaks,manage_research_milestone,plan_competition_goal,get_study_resources,get_counselor_digest,apply_school_preset,get_audit_log,set_recurring_schedule,batch_update_schedule,replan_now,triage_canvas_opportunities,log_problem_set,get_next_problems,swap_block_focus,get_daily_briefing,get_planning_context,find_free_slots,reschedule_missed_blocks,search_tasks,delete_task_or_event,get_assignment_details"
+	want := "get_schedule_and_buckets,add_or_override_task,apply_event_override,control_study_timer,canvas_explore,get_grades,list_inbox,draft_email,get_week_overview,mark_task_done,manage_block,set_bucket_target,check_in_mood,get_momentum_and_sessions,update_rules_and_breaks,manage_research_milestone,plan_competition_goal,get_study_resources,get_counselor_digest,apply_school_preset,get_audit_log,approve_all,set_daily_habit,set_recurring_schedule,batch_update_schedule,replan_now,triage_canvas_opportunities,log_problem_set,get_next_problems,swap_block_focus,get_daily_briefing,get_planning_context,find_free_slots,reschedule_missed_blocks,search_tasks,delete_task_or_event,get_assignment_details"
 	if strings.Join(names, ",") != want {
 		t.Fatalf("tools = %v", names)
 	}
@@ -665,6 +665,18 @@ func TestSecurityGuards(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("oauth bearer ping: %d %s", rec.Code, rec.Body.String())
 	}
+	syncReq := httptest.NewRequest("GET", "/api/sync", nil)
+	syncReq.Header.Set("Authorization", "Bearer "+tokResp["access_token"].(string))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, syncReq)
+	if rec.Code != 401 {
+		t.Fatalf("an OAuth token must only open /mcp, got %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/oauth/register", strings.NewReader(`{"redirect_uris":["http://evil.example/cb"]}`)))
+	if rec.Code != 400 {
+		t.Fatalf("plain http redirect must be refused, got %d", rec.Code)
+	}
 }
 
 func TestStaticAndHealth(t *testing.T) {
@@ -988,7 +1000,7 @@ func TestPasswordLogin(t *testing.T) {
 	}
 }
 
-func TestEmbeddedPresetsLWWAndBackup(t *testing.T) {
+func TestEmbeddedPresetsAndBackup(t *testing.T) {
 	if p := findSchoolPreset("default"); p == nil || p.CanvasBaseURL != "https://instructure.com" {
 		t.Fatalf("default preset missing: %+v", p)
 	}
@@ -1002,23 +1014,6 @@ func TestEmbeddedPresetsLWWAndBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-
-	// Idempotent inbox dedup
-	if !store.RecordInboxMsgID("discord:123") || store.RecordInboxMsgID("discord:123") {
-		t.Fatal("expected second RecordInboxMsgID to return false")
-	}
-
-	// Entity-level LWW merge
-	base := &State{Tasks: []Task{{ID: "t1", Title: "Old", UpdatedAt: 100}, {ID: "t2", Title: "Keep", UpdatedAt: 200}}}
-	inc := &State{Tasks: []Task{{ID: "t1", Title: "New", UpdatedAt: 300}, {ID: "t2", Title: "Stale", UpdatedAt: 50}}}
-	merged := MergeLWWState(base, inc)
-	titles := map[string]string{}
-	for _, tk := range merged.Tasks {
-		titles[tk.ID] = tk.Title
-	}
-	if titles["t1"] != "New" || titles["t2"] != "Keep" {
-		t.Fatalf("unexpected LWW merge: %+v", titles)
-	}
 
 	// Zero-downtime SQLite backup via VACUUM INTO
 	if err := store.BackupOnce(filepath.Join(dir, "backups"), time.Now()); err != nil {
@@ -1100,14 +1095,15 @@ func TestOAuthAuthorizeUsernamePassword(t *testing.T) {
 	la, _ := time.LoadLocation("America/Los_Angeles")
 	s := NewServer(store, Config{
 		Token:     "secret-relay-tok",
-		RelayUser: "EverettS12",
-		RelayPass: "@Shopping20",
+		RelayUser: "testuser",
+		RelayPass: "testpass",
 	}, la, time.Now)
 	ts := httptest.NewServer(s.Routes())
 	defer ts.Close()
+	q := "client_id=" + s.oauthClientID([]string{"https://example.com/cb"}) + "&redirect_uri=https%3A%2F%2Fexample.com%2Fcb&state=st1&code_challenge=x&code_challenge_method=S256"
 
 	// GET renders username + password login form
-	resp, err := http.Get(ts.URL + "/oauth/authorize?client_id=c1&redirect_uri=https://example.com/cb&state=st1")
+	resp, err := http.Get(ts.URL + "/oauth/authorize?" + q)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1120,7 +1116,7 @@ func TestOAuthAuthorizeUsernamePassword(t *testing.T) {
 	// Wrong password returns 401
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	badResp, err := client.Post(ts.URL+"/oauth/authorize", "application/x-www-form-urlencoded",
-		strings.NewReader("client_id=c1&redirect_uri=https%3A%2F%2Fexample.com%2Fcb&state=st1&username=EverettS12&password=wrong"))
+		strings.NewReader(q+"&username=testuser&password=wrong"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1131,7 +1127,7 @@ func TestOAuthAuthorizeUsernamePassword(t *testing.T) {
 
 	// Correct credentials redirect with authorization code
 	okResp, err := client.Post(ts.URL+"/oauth/authorize", "application/x-www-form-urlencoded",
-		strings.NewReader("client_id=c1&redirect_uri=https%3A%2F%2Fexample.com%2Fcb&state=st1&username=EverettS12&password=%40Shopping20"))
+		strings.NewReader(q+"&username=testuser&password=testpass"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1141,6 +1137,23 @@ func TestOAuthAuthorizeUsernamePassword(t *testing.T) {
 	}
 	if loc := okResp.Header.Get("Location"); !strings.Contains(loc, "code=code-") || !strings.Contains(loc, "state=st1") {
 		t.Fatalf("unexpected redirect location: %q", loc)
+	}
+
+	// Nobody may swap in their own address, skip PKCE, or invent a client.
+	for _, bad := range []string{
+		strings.Replace(q, "example.com", "evil.example", 1),
+		strings.Replace(q, "S256", "plain", 1),
+		strings.Replace(q, "code_challenge=x", "code_challenge=", 1),
+		strings.Replace(q, "client_id=", "client_id=x", 1),
+	} {
+		r, err := client.Post(ts.URL+"/oauth/authorize", "application/x-www-form-urlencoded", strings.NewReader(bad+"&username=testuser&password=testpass"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: got %d, want 400", bad, r.StatusCode)
+		}
 	}
 }
 
@@ -1218,5 +1231,117 @@ func TestRetryAfterDelay(t *testing.T) {
 	future := time.Now().Add(5 * time.Second).UTC().Format(http.TimeFormat)
 	if got := retryAfterDelay(future, 0); got <= 0 || got > 6*time.Second {
 		t.Fatalf("http-date header: got %s", got)
+	}
+}
+
+func TestMCPClientOriginsAndOAuthDiscovery(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "secret-tok"})
+	h := s.Routes()
+
+	for _, origin := range []string{"https://chatgpt.com", "https://claude.ai", "https://gemini.google.com"} {
+		pre := httptest.NewRecorder()
+		req := httptest.NewRequest("OPTIONS", "/mcp", nil)
+		req.Header.Set("Origin", origin)
+		h.ServeHTTP(pre, req)
+		if pre.Code != http.StatusNoContent || pre.Header().Get("Access-Control-Allow-Origin") != origin {
+			t.Fatalf("preflight %s: code=%d acao=%q", origin, pre.Code, pre.Header().Get("Access-Control-Allow-Origin"))
+		}
+
+		rec := httptest.NewRecorder()
+		postReq := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		postReq.Header.Set("Origin", origin)
+		postReq.Header.Set("Authorization", "Bearer secret-tok")
+		h.ServeHTTP(rec, postReq)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /mcp from %s: %d %s", origin, rec.Code, rec.Body.String())
+		}
+	}
+
+	evil := httptest.NewRecorder()
+	evilReq := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	evilReq.Header.Set("Origin", "https://evil.example")
+	evilReq.Header.Set("Authorization", "Bearer secret-tok")
+	h.ServeHTTP(evil, evilReq)
+	if evil.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for untrusted origin, got %d", evil.Code)
+	}
+
+	for _, path := range []string{"/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp", "/.well-known/openid-configuration"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"authorization_endpoint"`) {
+			t.Fatalf("discovery %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestLoginPausesAfterWrongTries(t *testing.T) {
+	var l loginLimiter
+	now := time.Now()
+	for i := 0; i < 5; i++ {
+		if ok, wait := l.try(now, func() bool { return false }); ok || wait {
+			t.Fatalf("try %d: ok=%v wait=%v", i, ok, wait)
+		}
+	}
+	if ok, wait := l.try(now, func() bool { return true }); ok || !wait {
+		t.Fatal("6th try must wait, even with the right password")
+	}
+	if ok, _ := l.try(now.Add(31*time.Second), func() bool { return true }); !ok {
+		t.Fatal("should work again after the pause")
+	}
+}
+
+func TestTokenlessRelayRefusesOtherSites(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{LoopbackOnly: true, AllowedOrigins: []string{"https://ok.example"}})
+	h := s.Routes()
+	for _, c := range []struct {
+		host, origin string
+		want         int
+	}{
+		{"127.0.0.1:8000", "", 200},
+		{"127.0.0.1:8000", "http://localhost:5173", 200},
+		{"[::1]:8000", "http://[::1]:8000", 200},
+		{"localhost:8000", "https://ok.example", 200},
+		{"localhost:8000", "https://evil.example", 403},
+		{"localhost:8000", "null", 403},
+		{"evil.example:8000", "", 403},
+	} {
+		req := httptest.NewRequest("GET", "/api/sync", nil)
+		req.Host = c.host
+		if c.origin != "" {
+			req.Header.Set("Origin", c.origin)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != c.want {
+			t.Errorf("host %s origin %q: got %d, want %d", c.host, c.origin, rec.Code, c.want)
+		}
+	}
+}
+
+func TestTooLargeStateSaysSoAndLearnsNothing(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	v, st, _ := s.store.Get()
+	m := 60
+	st.Tasks[0].HumanMinutes, st.Tasks[0].EstSource = &m, "human"
+	st.Tasks[0].Description = strings.Repeat("x", maxStateBytes+1)
+	raw, _ := json.Marshal(map[string]any{"base_version": v, "state": st})
+	rec := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rec, httptest.NewRequest("POST", "/api/sync", bytes.NewReader(raw)))
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "too large") {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	if n := len(s.store.RecentCorrections("", 4)); n != 0 {
+		t.Fatalf("a refused save must not be learned from, got %d", n)
+	}
+}
+
+func TestDraftIsSentOnlyOnce(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	s.sending.Store("d1", true)
+	rec := httptest.NewRecorder()
+	s.Routes().ServeHTTP(rec, httptest.NewRequest("POST", "/api/email/send", strings.NewReader(`{"draft_id":"d1"}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("got %d, want 409", rec.Code)
 	}
 }

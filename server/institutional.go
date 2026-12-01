@@ -148,8 +148,8 @@ func (s *Server) toolApplyPreset(id string) (map[string]any, error) {
 	if found == nil {
 		return nil, fmt.Errorf("unknown preset %q", id)
 	}
-	if found.CanvasBaseURL != "" && s.cfg.CanvasBase == "https://instructure.com" {
-		s.cfg.CanvasBase = found.CanvasBaseURL
+	if found.CanvasBaseURL != "" && s.canvasBase() == "https://instructure.com" {
+		s.canvasURL.Store(found.CanvasBaseURL)
 	}
 	var out Rules
 	_, _, err := s.store.Update(func(st *State) error {

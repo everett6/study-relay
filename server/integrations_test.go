@@ -66,7 +66,7 @@ func TestCanvasExplore(t *testing.T) {
 	if out, isErr := callTool(t, h, "canvas_explore", map[string]any{"what": "grades"}); !isErr {
 		t.Fatalf("no server token should fail: %v", out)
 	}
-	s.integ.CanvasToken = "server-token"
+	s.integ().CanvasToken = "server-token"
 	out, isErr := callTool(t, h, "canvas_explore", map[string]any{"what": "grades"})
 	if isErr {
 		t.Fatal(out)
@@ -125,7 +125,7 @@ func TestDiscordPollAndPost(t *testing.T) {
 	}))
 	defer api.Close()
 	s, _, _ := newTestServer(t, Config{})
-	s.integ.Discord = DiscordConfig{BotToken: "bot-token", ChannelIDs: []string{"999"}, APIBase: api.URL, WebhookURL: api.URL + "/hook"}
+	s.integ().Discord = DiscordConfig{BotToken: "bot-token", ChannelIDs: []string{"999"}, APIBase: api.URL, WebhookURL: api.URL + "/hook"}
 	n, err := s.pollOnce(t.Context())
 	if err != nil || n != 1 {
 		t.Fatalf("poll: %d %v", n, err)
@@ -209,7 +209,7 @@ func TestEmailInbox(t *testing.T) {
 	spam := "From: Store <deals@shop.com>\r\nSubject: 50% off\r\nContent-Type: text/plain\r\n\r\nBuy now\r\n"
 	addr := fakeIMAP(t, map[string]string{"41": counselor, "42": spam})
 	s, _, _ := newTestServer(t, Config{})
-	s.integ.IMAP = IMAPConfig{Addr: addr, User: "me@school.org", Password: "app-pass", Plain: true,
+	s.integ().IMAP = IMAPConfig{Addr: addr, User: "me@school.org", Password: "app-pass", Plain: true,
 		Filters: []string{"esuhsd.org", "robotics"}, Counselor: []string{"counselor"}}
 	n, err := s.pollOnce(t.Context())
 	if err != nil || n != 1 {
@@ -221,7 +221,7 @@ func TestEmailInbox(t *testing.T) {
 		!strings.Contains(it.Text, "college list — thanks") || it.ReceivedAt != "2026-11-18T09:00:00-08:00" {
 		t.Fatalf("email item %+v", it)
 	}
-	s.integ.IMAP.Password = "wrong"
+	s.integ().IMAP.Password = "wrong"
 	if _, err := s.pollOnce(t.Context()); err == nil || !strings.Contains(err.Error(), "login") {
 		t.Fatalf("bad password should surface: %v", err)
 	}
@@ -288,7 +288,7 @@ func fakeSMTP(t *testing.T) (string, func() string) {
 func TestDraftsOnlySendWhenApproved(t *testing.T) {
 	addr, sent := fakeSMTP(t)
 	s, _, _ := newTestServer(t, Config{})
-	s.integ.SMTP = SMTPConfig{Addr: addr, User: "me@school.org", Password: "x", From: "me@school.org"}
+	s.integ().SMTP = SMTPConfig{Addr: addr, User: "me@school.org", Password: "x", From: "me@school.org"}
 	h := s.Routes()
 	out, isErr := callTool(t, h, "draft_email", map[string]any{"to": "rivera@esuhsd.org", "subject": "1:1 meeting",
 		"body": "Hi Ms. Rivera,\nCould we meet Thursday?\nThanks", "reason": "counselor asked to book a 1:1"})
@@ -358,9 +358,9 @@ func TestConnectionSelfTest(t *testing.T) {
 	smtpAddr, sent := fakeSMTP(t)
 	imapAddr := fakeIMAP(t, map[string]string{})
 	s, _, _ := newTestServer(t, Config{})
-	s.integ.Discord = DiscordConfig{BotToken: "good-token", ChannelIDs: []string{"111"}, APIBase: api.URL, WebhookURL: api.URL + "/hook"}
-	s.integ.IMAP = IMAPConfig{Addr: imapAddr, User: "me@school.org", Password: "app-pass", Plain: true, Filters: []string{"esuhsd.org"}}
-	s.integ.SMTP = SMTPConfig{Addr: smtpAddr, User: "me@school.org", Password: "app-pass", From: "Me <me@school.org>"}
+	s.integ().Discord = DiscordConfig{BotToken: "good-token", ChannelIDs: []string{"111"}, APIBase: api.URL, WebhookURL: api.URL + "/hook"}
+	s.integ().IMAP = IMAPConfig{Addr: imapAddr, User: "me@school.org", Password: "app-pass", Plain: true, Filters: []string{"esuhsd.org"}}
+	s.integ().SMTP = SMTPConfig{Addr: smtpAddr, User: "me@school.org", Password: "app-pass", From: "Me <me@school.org>"}
 
 	rec := httptest.NewRecorder()
 	s.Routes().ServeHTTP(rec, httptest.NewRequest("POST", "/api/integrations/test", nil))
@@ -385,9 +385,9 @@ func TestConnectionSelfTest(t *testing.T) {
 	}
 
 	// friendly failures
-	s.integ.Discord.BotToken = "bad"
-	s.integ.Discord.ChannelIDs = []string{"222"}
-	s.integ.IMAP.Password = "wrong"
+	s.integ().Discord.BotToken = "bad"
+	s.integ().Discord.ChannelIDs = []string{"222"}
+	s.integ().IMAP.Password = "wrong"
 	r2 := s.testIntegrations(t.Context())
 	if r2["discord_read"].OK || !strings.Contains(r2["discord_read"].Detail, "token rejected") {
 		t.Errorf("bad token: %+v", r2["discord_read"])
@@ -395,12 +395,48 @@ func TestConnectionSelfTest(t *testing.T) {
 	if r2["email_read"].OK || !strings.Contains(r2["email_read"].Detail, "app password") {
 		t.Errorf("bad password: %+v", r2["email_read"])
 	}
-	s.integ.Discord.BotToken = "good-token"
+	s.integ().Discord.BotToken = "good-token"
 	if r3 := s.testIntegrations(t.Context()); !strings.Contains(r3["discord_read"].Detail, "can't see it") {
 		t.Errorf("no access: %+v", r3["discord_read"])
 	}
-	s.integ.Discord = DiscordConfig{}
+	s.integ().Discord = DiscordConfig{}
 	if r4 := s.testIntegrations(t.Context()); r4["discord_read"].Configured || r4["discord_read"].Detail != "not set up" {
 		t.Errorf("unconfigured: %+v", r4["discord_read"])
+	}
+}
+
+func TestApproveAll(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	smtpAddr, sent := fakeSMTP(t)
+	s.integ().SMTP = SMTPConfig{Addr: smtpAddr, User: "me@school.org", Password: "secret", From: "me@school.org"}
+	_, _, err := s.store.Update(func(st *State) error {
+		st.Inbox = []InboxItem{
+			{ID: "i1", Source: "email", From: "a@school.org", Subject: "Hi", Status: "new"},
+			{ID: "i2", Source: "discord", From: "club", Subject: "Meeting", Status: "new"},
+			{ID: "i3", Source: "email", From: "old@school.org", Subject: "Old", Status: "dismissed"},
+		}
+		st.Drafts = []Draft{
+			{ID: "d1", To: "counselor@school.org", Subject: "1:1", Body: "Hello", Status: "draft"},
+			{ID: "d2", To: "already@school.org", Subject: "Done", Body: "Sent", Status: "sent"},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, isErr := callTool(t, s.Routes(), "approve_all", map[string]any{})
+	if isErr {
+		t.Fatalf("approve_all failed: %v", out)
+	}
+	if out["accepted_now"].(float64) != 2 {
+		t.Fatalf("unexpected counts: %v", out)
+	}
+	_, st, _ := s.store.Get()
+	if st.Inbox[0].Status != "accepted" || st.Inbox[1].Status != "accepted" || st.Inbox[2].Status != "dismissed" {
+		t.Fatalf("unexpected inbox statuses: %+v", st.Inbox)
+	}
+	// an AI tool must never send email
+	if st.Drafts[0].Status != "draft" || sent() != "" {
+		t.Fatalf("approve_all sent mail: %+v %q", st.Drafts, sent())
 	}
 }

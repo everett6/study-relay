@@ -1,0 +1,110 @@
+{
+  "title": "AIME Prep: Technique Sessions 1–12",
+  "folder": "",
+  "files": {},
+  "labels": {
+    "math": "Technique drills",
+    "lab": "Timed AIME set"
+  },
+  "phases": [
+    {
+      "days": [
+        1,
+        4
+      ],
+      "name": "Phase 1 · Number Theory & Algebra",
+      "goal": "Modular arithmetic, divisors and p-adic counting, Vieta and polynomial tricks, sequences and telescoping."
+    },
+    {
+      "days": [
+        5,
+        8
+      ],
+      "name": "Phase 2 · Counting, Probability & Geometry",
+      "goal": "Casework and bijections, expected value with linearity and states, triangle and circle tools."
+    },
+    {
+      "days": [
+        9,
+        12
+      ],
+      "name": "Phase 3 · Advanced Tools & Full Mock",
+      "goal": "Complex numbers and roots of unity, logs and trig identities, then a full timed AIME and an error-log review."
+    }
+  ],
+  "days": [
+    {
+      "day": 1,
+      "theme": "Modular Arithmetic & CRT",
+      "math": "Congruence rules, inverses mod n, Fermat's little theorem, Euler's theorem, Chinese Remainder Theorem, last-three-digits problems (mod 8 × mod 125)",
+      "lab": "5 AIME-style problems (#1–#8 difficulty) in 30 minutes, answers 000–999"
+    },
+    {
+      "day": 2,
+      "theme": "Divisors, GCD & Prime Powers",
+      "math": "τ(n) and σ(n) from factorization, gcd/lcm identities, Euclid's algorithm, Legendre's formula v_p(n!), counting trailing zeros",
+      "lab": "5 AIME-style problems in 30 minutes"
+    },
+    {
+      "day": 3,
+      "theme": "Polynomials & Vieta",
+      "math": "Vieta's formulas, sums of powers of roots (Newton), remainder and factor theorems, integer-root search, symmetric substitutions",
+      "lab": "5 AIME-style problems in 30 minutes"
+    },
+    {
+      "day": 4,
+      "theme": "Sequences, Telescoping & Recursions",
+      "math": "Arithmetic/geometric sums, partial fractions to telescope, linear recurrences with characteristic roots, periodic sequences, floor-function sums",
+      "lab": "5 AIME-style problems in 30 minutes"
+    },
+    {
+      "day": 5,
+      "theme": "Counting: Casework & Bijections",
+      "math": "Complementary counting, stars and bars, inclusion–exclusion, lattice paths, choosing with restrictions, bijection to a simpler set",
+      "lab": "5 AIME-style problems in 30 minutes"
+    },
+    {
+      "day": 6,
+      "theme": "Probability & Expected Value",
+      "math": "Linearity of expectation with indicators, conditional probability, states and recursion (random walks), geometric probability",
+      "lab": "5 AIME-style problems in 30 minutes"
+    },
+    {
+      "day": 7,
+      "theme": "Triangle Geometry",
+      "math": "Similar triangles, angle bisector theorem, Stewart's theorem, area formulas (Heron, ½ab sin C, rs, abc/4R), mass points",
+      "lab": "5 AIME-style problems in 30 minutes"
+    },
+    {
+      "day": 8,
+      "theme": "Circles, Power of a Point & Coordinates",
+      "math": "Inscribed angles, power of a point, Ptolemy, cyclic quadrilaterals, tangent lengths, coordinate bashing when synthetic stalls",
+      "lab": "5 AIME-style problems in 30 minutes"
+    },
+    {
+      "day": 9,
+      "theme": "Complex Numbers & Roots of Unity",
+      "math": "Polar form and De Moivre, roots of unity filter, products like ∏(x − ω^k), rotations in the plane, |z|² = z z̄",
+      "lab": "5 AIME-style problems (#6–#12 difficulty) in 35 minutes"
+    },
+    {
+      "day": 10,
+      "theme": "Logs, Exponents & Trig Identities",
+      "math": "Log rules and change of base, exponential equations, sum-to-product, double/triple angle, tan addition, telescoping trig sums",
+      "lab": "5 AIME-style problems (#6–#12 difficulty) in 35 minutes"
+    },
+    {
+      "day": 11,
+      "theme": "Full Timed AIME",
+      "mock": true,
+      "math": "Warm-up: 10 minutes of quick arithmetic and formula recall",
+      "lab": "15 problems in 3 hours under exam rules (split across blocks if needed), then score it"
+    },
+    {
+      "day": 12,
+      "theme": "Mock Review & Error Log",
+      "math": "Classify every miss (concept, setup, arithmetic, time), rework each without the solution first",
+      "lab": "Redo the 3 hardest misses timed; write one technique card per topic you missed"
+    }
+  ]
+}

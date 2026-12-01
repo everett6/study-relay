@@ -1,0 +1,226 @@
+// What the model is given, and how much room it takes. Context is treated as a budget: the lean
+// quick view for schedule edits, the long view (goals, weeks ahead, recent progress) for planning.
+// What doesn't fit is shortened or left out, oldest and least relevant first.
+
+import type { AIMemoryMessage, ChatDecision, State, StudentGoal } from "../core/types";
+import { SCHOOL } from "../core/types";
+import { isPianoItem } from "../core/schedule";
+import { addDays, fmtDate, parseLocal, startOfDay } from "../core/time";
+import { resolveBucket } from "./heuristics";
+import { undateRelative } from "./memory";
+
+/** Rough token count (about 3.5 characters each); the relay reports the real number afterwards. */
+export const estimateTokens = (s: string): number => Math.ceil(s.length / 3.5);
+
+export type Depth = "quick" | "long";
+export interface Budget { context: number; history: number }
+/** Token budgets. Keep context lean via vector retrieval so small/fast models stay sharp. */
+export const BUDGETS: Record<"relay" | "browser", Record<Depth, Budget>> = {
+  relay: { quick: { context: 3000, history: 800 }, long: { context: 3600, history: 1200 } },
+  browser: { quick: { context: 1200, history: 500 }, long: { context: 1800, history: 600 } },
+};
+
+/** Lightweight local cosine similarity over word + char-trigram vectors (for RAG retrieval). */
+export function vectorScore(query: string, doc: string): number {
+  const vec = (s: string) => {
+    const m = new Map<string, number>();
+    const norm = s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").trim();
+    for (const w of norm.split(/\s+/)) {
+      if (w.length < 2) continue;
+      m.set(w, (m.get(w) ?? 0) + 2);
+      for (let i = 0; i <= w.length - 3; i++) {
+        const g = w.slice(i, i + 3);
+        m.set(g, (m.get(g) ?? 0) + 1);
+      }
+    }
+    return m;
+  };
+  const a = vec(query), b = vec(doc);
+  if (!a.size || !b.size) return 0;
+  let dot = 0, na = 0, nb = 0;
+  for (const [k, v] of a) { na += v * v; dot += v * (b.get(k) ?? 0); }
+  for (const v of b.values()) nb += v * v;
+  return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1);
+}
+
+/** Messages that need the long view. */
+export const isPlanningRequest = (text: string): boolean => {
+  const simpleGoalLookup = /^(?:what|which|list|show|tell me|how many|how much)\b/i.test(text)
+    && /\b(goals?|targets?)\b/i.test(text)
+    && !/\b(plan|roadmap|progress|on track|strategy|advice|should|future|months?|years?|long[- ]term)\b/i.test(text);
+  if (simpleGoalLookup) return false;
+  return /\b(plan|planning|roadmap|timeline|goals?|on track|progress|prepare|prep|semester|summer|colleges?|applications?|admissions?|career|months?|years?|long[- ]term|explain|compare|financial aid|scholarship|future|guidance|advice|strategy|what should|how can|how am i)\b/i.test(text);
+};
+
+export interface Section {
+  name: string;
+  text: string;
+  /** higher is kept longer; Infinity is never touched */
+  keep: number;
+  /** a smaller version, tried before leaving the section out */
+  short?: () => string;
+}
+export interface SectionUse { name: string; tokens: number; state: "full" | "shortened" | "left out" }
+export interface Fitted { text: string; tokens: number; budget: number; sections: SectionUse[] }
+
+export function fitContext(sections: Section[], budget: number): Fitted {
+  const parts = sections.filter((s) => s.text).map((s) => ({ ...s, state: "full" as SectionUse["state"] }));
+  const total = () => parts.reduce((n, p) => n + (p.state === "left out" ? 0 : estimateTokens(p.text)), 0);
+  const weakest = parts.filter((p) => p.keep !== Infinity).sort((a, b) => a.keep - b.keep);
+  for (const p of weakest) {
+    if (total() <= budget) break;
+    if (p.short) { p.text = p.short(); p.state = "shortened"; }
+  }
+  for (const p of weakest) {
+    if (total() <= budget) break;
+    p.state = "left out";
+  }
+  return {
+    text: parts.filter((p) => p.state !== "left out" && p.text).map((p) => p.text).join("\n"),
+    tokens: total(), budget,
+    sections: parts.map((p) => ({ name: p.name, tokens: p.state === "left out" ? 0 : estimateTokens(p.text), state: p.state })),
+  };
+}
+
+/** Recent turns verbatim within the budget; older ones condensed to a line each (compaction). */
+export function fitHistory(history: AIMemoryMessage[], budget: number): { recent: AIMemoryMessage[]; earlier: string } {
+  let used = 0, from = history.length;
+  while (from > 0) {
+    const next = estimateTokens(history[from - 1].content);
+    if (history.length - from >= 2 && used + next > budget) break;
+    used += next;
+    from--;
+  }
+  while (from < history.length && history[from].role !== "user") from++;
+  // one long reply must not blow the budget on its own
+  const cap = Math.max(400, Math.floor(budget * 3.5 / 2));
+  const recent = history.slice(from).map((m) => (m.content.length > cap ? { role: m.role, content: `${m.content.slice(0, cap)} …` } : m));
+  const old = history.slice(0, from).filter((m) => m.role === "user").slice(-6)
+    .map((m) => `- ${m.content.replace(/\s+/g, " ").slice(0, 110)}`);
+  return { recent, earlier: old.length ? `Earlier in this chat the student also said:\n${old.join("\n")}` : "" };
+}
+
+export function goalLines(state: State, max = 20, now?: Date): string {
+  const left = (by: string) => {
+    if (!now) return "";
+    const weeks = Math.round((parseLocal(by).getTime() - startOfDay(now).getTime()) / (7 * 864e5));
+    return weeks < 0 ? " (date passed)" : weeks === 0 ? " (this week)" : ` (${weeks} week${weeks === 1 ? "" : "s"} left)`;
+  };
+  return (state.goals ?? []).slice(-max)
+    .map((g) => `- ${g.kind === "note" ? "(preference) " : ""}${undateRelative(g.text)}${g.by ? ` — by ${g.by}${left(g.by)}` : ""}${now && g.kind === "goal" ? goalPace(state, g, now) : ""}`).join("\n");
+}
+
+/** How the student's logged hours have kept up with a goal since it was saved, using the goal's weekly target. */
+export function goalPace(state: State, goal: StudentGoal, now: Date): string {
+  const key = resolveBucket(goal.text, state.buckets);
+  const bucket = key ? state.buckets.find((b) => b.key === key) : undefined;
+  if (!bucket || bucket.key === SCHOOL) return "";
+  const since = parseLocal(goal.added);
+  const days = (now.getTime() - since.getTime()) / 864e5;
+  if (!(days >= 7)) return ""; // too new to judge
+  const hours = state.sessions.filter((x) => x.bucket === bucket.key && new Date(x.ended_at) >= since)
+    .reduce((n, x) => n + x.actual_min / 60, 0);
+  const perWeek = hours / (days / 7);
+  const status = bucket.target_hours <= 0 ? "" : perWeek >= bucket.target_hours * 0.9 ? ", on pace"
+    : perWeek >= bucket.target_hours * 0.6 ? ", a little behind" : ", behind pace";
+  return ` [${bucket.key}: ${hours.toFixed(1)} h since it was saved, ${perWeek.toFixed(1)} h/week vs target ${bucket.target_hours}${status}]`;
+}
+
+/** What the server writes as "said" for changes made through an assistant's MCP tools. */
+export const MCP_SAID = "asked through the study assistant";
+
+/** Lasting changes the student asked for, newest last, so plans months later still respect them. */
+export function decisionLines(state: State, max = 12): string {
+  return (state.decisions ?? []).slice(-max)
+    .map((d) => `- ${d.date}: ${d.did} (${d.said === MCP_SAID ? MCP_SAID : `they said “${d.said}”`})`).join("\n");
+}
+
+const LASTING = new Set(["set_bucket_target", "set_goal_days", "set_schedule", "set_weekly_focus", "set_priority", "set_grade_target"]);
+/** Add a chat decision; a newer one about the same thing replaces the older. */
+export function recordDecision(list: ChatDecision[] | undefined, call: { tool: string; args: Record<string, unknown> }, did: string, said: string, date: string): ChatDecision[] {
+  const out = [...(list ?? [])];
+  if (!LASTING.has(call.tool)) return out;
+  // what it is about: the goal it names, else which settings it touches
+  const about = typeof call.args.bucket === "string" ? call.args.bucket : typeof call.args.course === "string" ? call.args.course
+    : Object.keys(call.args).filter((k) => call.args[k] != null).sort().join(",");
+  const key = `${call.tool}:${about}`;
+  return [...out.filter((d) => d.key !== key), { date, said: said.replace(/\s+/g, " ").slice(0, 120), did: did.slice(0, 160), key }].slice(-40);
+}
+
+/** Twelve weeks of logged hours per goal, oldest first, with the direction it's heading. */
+export function trendLines(state: State, now: Date, weeks = 12): string {
+  const start = addDays(startOfDay(now), -7 * weeks);
+  const hours = new Map<string, number[]>();
+  let oldest = Infinity;
+  for (const s of state.sessions) {
+    const at = new Date(s.ended_at);
+    if (at < start) continue;
+    oldest = Math.min(oldest, at.getTime());
+    const w = Math.min(weeks - 1, Math.floor((at.getTime() - start.getTime()) / (7 * 864e5)));
+    const row = hours.get(s.bucket) ?? Array<number>(weeks).fill(0);
+    row[w] += s.actual_min / 60;
+    hours.set(s.bucket, row);
+  }
+  if (!hours.size) return "";
+  // weeks before the first logged session are unknown, not zero
+  const first = Math.min(weeks - 1, Math.max(0, Math.floor((oldest - start.getTime()) / (7 * 864e5))));
+  return state.buckets.filter((b) => b.key !== SCHOOL && b.target_hours > 0).map((b) => {
+    const row = (hours.get(b.key) ?? Array<number>(weeks).fill(0)).slice(first);
+    const avg = (xs: number[]) => (xs.length ? xs.reduce((a, x) => a + x, 0) / xs.length : 0);
+    const recent = avg(row.slice(-4)), before = avg(row.slice(0, -4));
+    const dir = row.length < 6 ? "" : recent > before * 1.2 + 0.25 ? ", rising" : recent < before * 0.8 - 0.25 ? ", falling" : ", steady";
+    return `- ${b.key}: ${row.map((x) => x.toFixed(1)).join(" ")} h/week (target ${b.target_hours}, last 4 weeks avg ${recent.toFixed(1)}${dir})`;
+  }).join("\n");
+}
+
+/** Deadlines and events past the 7 days the plan shows, up to ten weeks out. */
+export function aheadLines(state: State, now: Date, max = 25): string {
+  const from = addDays(startOfDay(now), 7), to = addDays(from, 63);
+  const inRange = (iso: string) => { const d = parseLocal(iso); return d >= from && d < to; };
+  const items: [string, string][] = [];
+  for (const t of state.tasks) {
+    if (t.status === "open" && t.due_at && t.source !== "assistant" && !isPianoItem(t) && inRange(t.due_at)) {
+      items.push([t.due_at, `due ${t.course}: ${t.title.slice(0, 60)}`]);
+    }
+  }
+  for (const e of state.events) if (e.kind === "event" && !isPianoItem(e) && inRange(e.start)) items.push([e.start, e.title.slice(0, 60)]);
+  return items.sort((a, b) => a[0].localeCompare(b[0])).slice(0, max).map(([at, what]) => `- ${at.slice(0, 10)} ${what}`).join("\n");
+}
+
+/** What the student's own sessions show: how long work really takes and when it gets done.
+ *  Only with enough sessions to mean something; suggestions for the model, never silent changes. */
+export function patternLines(state: State, now: Date, min = 5): string {
+  const since = addDays(startOfDay(now), -42);
+  const recent = state.sessions.filter((s) => new Date(s.ended_at) >= since && s.actual_min >= 5);
+  const out: string[] = [];
+  for (const b of state.buckets) {
+    const mine = recent.filter((s) => s.bucket === b.key && s.planned_min > 0);
+    if (mine.length < min) continue;
+    const ratio = mine.reduce((n, s) => n + s.actual_min, 0) / mine.reduce((n, s) => n + s.planned_min, 0);
+    if (ratio > 1.2 || ratio < 0.8) out.push(`- ${b.key === SCHOOL ? "Homework" : b.key} sessions take about ${Math.round(ratio * 100)}% of the planned time (${mine.length} sessions)`);
+  }
+  if (recent.length >= min * 2) {
+    const parts = { morning: 0, afternoon: 0, evening: 0 };
+    for (const s of recent) { const h = new Date(new Date(s.ended_at).getTime() - s.actual_min * 60000).getHours(); parts[h < 12 ? "morning" : h < 17 ? "afternoon" : "evening"]++; }
+    const [part, n] = Object.entries(parts).sort((a, b) => b[1] - a[1])[0];
+    if (n / recent.length >= 0.5) out.push(`- ${Math.round(n / recent.length * 100)}% of finished sessions start in the ${part}`);
+  }
+  return out.join("\n");
+}
+
+/** Four weeks of what actually happened, summed up instead of listed. */
+export function progressDigest(state: State, now: Date): string {
+  const since = addDays(startOfDay(now), -28);
+  const done = new Map<string, number>();
+  for (const s of state.sessions) {
+    if (new Date(s.ended_at) >= since) done.set(s.bucket, (done.get(s.bucket) ?? 0) + s.actual_min);
+  }
+  const lines = state.buckets.filter((b) => b.key !== SCHOOL && b.target_hours > 0)
+    .map((b) => `- ${b.key}: ${((done.get(b.key) ?? 0) / 60).toFixed(1)}h logged in 4 weeks (target ${b.target_hours}h a week)`);
+  const events = (state.momentum?.events ?? []).filter((e) => parseLocal(e.at) >= since && e.kind !== "checkin");
+  if (events.length) lines.push(`- Planned blocks kept: ${events.filter((e) => e.kind === "hit").length} of ${events.length}`);
+  const open = state.tasks.filter((t) => t.status === "open" && !isPianoItem(t));
+  const late = open.filter((t) => t.due_at && parseLocal(t.due_at) < now).length;
+  lines.push(`- Open assignments: ${open.length}${late ? ` (${late} past due)` : ""}; week of ${fmtDate(now)}`);
+  return lines.join("\n");
+}

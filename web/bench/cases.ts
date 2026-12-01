@@ -238,7 +238,7 @@ export const EFFECT_CASES: EffectCase[] = [
     check: (after) => (after.grades ?? []).some((g) => /chem/i.test(g.course) && g.target === 93),
   },
   {
-    text: "school starts at 9 tomorrow",
+    text: "Change my regular school start time to 9 AM",
     expect: "school_start rule is 09:00",
     check: (after) => after.rules.school_start === "09:00",
   },

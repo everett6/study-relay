@@ -236,7 +236,7 @@ export function mergeTasks(existing: Task[], incoming: Task[]): { tasks: Task[];
   for (const t of incoming) {
     const old = byId.get(t.id);
     if (!old) { byId.set(t.id, t); added++; continue; }
-    byId.set(t.id, { ...old, title: t.title, course: t.course, description: t.description, comments: t.comments, due_at: t.due_at,
+    byId.set(t.id, { ...old, title: t.title, course: t.course, description: t.description, comments: t.comments, due_at: old.due_override ?? t.due_at,
       points: t.points, category: old.est_source === "human" ? old.category : t.category });
   }
   return { tasks: [...byId.values()], added };

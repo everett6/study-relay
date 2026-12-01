@@ -40,6 +40,7 @@ export function svg(markup: string): HTMLElement {
 const P = (d: string) => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
 export const ICON = {
   sun: P('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
+  board: P('<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16M15 4v16"/>'),
   week: P('<rect x="3" y="4" width="18" height="17" rx="3"/><path d="M3 9h18M8 2v4M16 2v4"/>'),
   tasks: P('<path d="M9 6h11M9 12h11M9 18h11"/><path d="m3 6 1.5 1.5L7 5M3 12l1.5 1.5L7 11M3 18l1.5 1.5L7 17"/>'),
   inbox: P('<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5h13l3.5 7v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-6z"/>'),
@@ -62,6 +63,7 @@ export const ICON = {
   cup: P('<path d="M4 8h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z"/><path d="M17 10h1.5a2.5 2.5 0 0 1 0 5H17"/><path d="M8 2v3M12 2v3"/>'),
   utensils: P('<path d="M6 2v8a2 2 0 0 0 4 0V2M8 10v12"/><path d="M18 22V2c-2.2 1.3-3 4-3 7v4h3"/>'),
   moon: P('<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a7 7 0 0 0 10.5 10.5z"/>'),
+  music: P('<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>'),
   ticket: P('<path d="M3 8a2 2 0 0 0 2-2h14a2 2 0 0 0 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 0-2 2H5a2 2 0 0 0-2-2v-2a2 2 0 0 0 0-4z"/><path d="M13 6v2M13 11v2M13 16v2"/>'),
   shirt: P('<path d="m8 3-5 3 2 5 3-1v11h8V10l3 1 2-5-5-3a4 4 0 0 1-8 0z"/>'),
   battery: P('<rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 11v2M6 11v2"/>'),
@@ -75,9 +77,10 @@ export const ICON = {
 };
 
 // ------------------------------------------------------------------ toasts
-export function toast(text: string, tone: "ok" | "warn" | "info" = "info", ms = 5200): void {
+export function toast(text: string, tone: "ok" | "warn" | "info" = "info", ms = 5200, action?: { label: string; run: () => void }): void {
   const host = document.getElementById("toasts")!;
   const el = h("div", { class: `toast ${tone}`, role: "status" }, text);
+  if (action) el.append(h("button", { type: "button", class: "toast-btn", onclick: () => action.run() }, action.label));
   host.appendChild(el);
   const close = () => { el.classList.add("out"); setTimeout(() => el.remove(), 320); };
   el.addEventListener("click", close);

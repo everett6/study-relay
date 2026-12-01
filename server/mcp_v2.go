@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -12,6 +14,27 @@ import (
 // Canvas ROI triage, competition problem-set tracking, and 1-call block swap.
 
 var mcpToolsV2 = []tool{
+	{
+		Name:        "approve_all",
+		Description: "Accept all new inbox items (status becomes \"accepted\"). Never sends email: drafts wait for the student to press Send in the web app.",
+		InputSchema: obj(map[string]any{
+			"replan": map[string]any{"type": "boolean", "description": "run server replan after (default true)"},
+		}),
+	},
+	{
+		Name: "set_daily_habit",
+		Description: "Add, change or remove a routine the student does every day or on set weekdays (\"Affecienta vocab 15 min every day\", " +
+			"\"30 min piano scales Mon/Wed/Fri\"). The planner puts exactly one block of that length on each of those days. " +
+			"Use this instead of a task for anything recurring. Ask the student first if the length or the days are unclear.",
+		InputSchema: obj(map[string]any{
+			"title":   str("what the routine is, e.g. Affecienta ACT vocab"),
+			"minutes": num("length of each day's block, 5-120"),
+			"days":    map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "ISO weekdays 1=Mon .. 7=Sun; omit for every day except rest days"},
+			"bucket":  str("weekly goal key it counts toward (AIME, USAAIO, RESEARCH, ACT, PHYSICS); optional"),
+			"start":   str("fixed start time HH:MM (24h) when the student named one, e.g. 15:00 for 3:00-3:30; omit to let the planner pick"),
+			"remove":  map[string]any{"type": "boolean", "description": "stop this routine"},
+		}, "title"),
+	},
 	{
 		Name:        "set_recurring_schedule",
 		Description: "Define recurring weekly environment windows (quiet_home_alone, family_dinner, recurring_class) and rest_days, then replan.",
@@ -168,6 +191,37 @@ func matchPlannedBlock(b *Block, blockID, match string) bool {
 	return match != "" && b.Status == "planned" && strings.Contains(strings.ToLower(b.Title+" "+b.Bucket), strings.ToLower(match))
 }
 
+// cancelBlock removes a planned block so that it stays removed: the web app re-plans after every
+// change, so the freed time is blacked out, and a goal with nothing else that day is kept off it.
+func (s *Server) cancelBlock(st *State, idx int) Block {
+	gone := st.Blocks[idx]
+	st.Blocks = append(st.Blocks[:idx], st.Blocks[idx+1:]...)
+	today := s.now().In(s.loc).Format(dateLayout)
+	if gone.Status != "planned" || gone.Date < today {
+		return gone
+	}
+	st.Events = append(st.Events, Event{ID: "cut-" + s.newID(), Title: "Removed block", Kind: "blackout", Start: gone.Start, End: gone.End})
+	key := gone.Bucket
+	if gone.Habit != "" { // a routine is skipped that day by its own id
+		key = gone.Habit
+	} else if gone.Kind != "bucket" || key == "" || slices.ContainsFunc(st.Blocks, func(b Block) bool {
+		return b.Date == gone.Date && b.Bucket == key && b.Kind == "bucket" && b.Status == "planned"
+	}) {
+		return gone
+	}
+	skip := map[string][]string{}
+	for date, goals := range st.Rules.SkipGoalDates {
+		if date >= today {
+			skip[date] = goals
+		}
+	}
+	if !slices.Contains(skip[gone.Date], key) {
+		skip[gone.Date] = append(skip[gone.Date], key)
+	}
+	st.Rules.SkipGoalDates = skip
+	return gone
+}
+
 func (s *Server) todaySnapshot(st *State, date string) map[string]any {
 	ds := date
 	if ds == "" {
@@ -184,6 +238,20 @@ func (s *Server) todaySnapshot(st *State, date string) map[string]any {
 
 func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, bool, error) {
 	switch name {
+	case "set_daily_habit":
+		var a struct {
+			Title   string `json:"title"`
+			Minutes int    `json:"minutes"`
+			Days    []int  `json:"days"`
+			Bucket  string `json:"bucket"`
+			Start   string `json:"start"`
+			Remove  bool   `json:"remove"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
+		res, err := s.toolSetHabit(a.Title, a.Minutes, a.Days, a.Bucket, a.Start, a.Remove)
+		return res, true, err
 	case "set_recurring_schedule":
 		var a struct {
 			Kind      string `json:"kind"`
@@ -317,6 +385,15 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 		_ = json.Unmarshal(raw, &a)
 		res, err := s.toolGetAssignmentDetails(a.TaskID, a.Match)
 		return res, true, err
+	case "approve_all":
+		var a struct {
+			Replan *bool `json:"replan"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
+		res, err := s.toolApproveAll(a.Replan == nil || *a.Replan)
+		return res, true, err
 	}
 	return nil, false, nil
 }
@@ -390,6 +467,7 @@ func (s *Server) toolSetRecurring(kind string, days []int, start, end, title str
 		if err := applyRecurringRule(st, now, s.newID, kind, days, start, end, title); err != nil {
 			return err
 		}
+		recordRecurring(st, now.In(s.loc), kind, days, start, end, title)
 		if replan {
 			ReplanServer(st, now, s.newID, s.loc)
 		} else {
@@ -485,8 +563,7 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				for i := range st.Blocks {
 					b := &st.Blocks[i]
 					if matchPlannedBlock(b, op.BlockID, op.Match) {
-						applied = append(applied, "cancel:"+b.Title)
-						st.Blocks = append(st.Blocks[:i], st.Blocks[i+1:]...)
+						applied = append(applied, "cancel:"+s.cancelBlock(st, i).Title)
 						break
 					}
 				}
@@ -699,7 +776,7 @@ func (s *Server) toolLogProblemSet(bucket, topic string, attempted, solved int, 
 				Title:    fmt.Sprintf("Review weak topic: %s (%d/%d, %s)", topic, solved, attempted, errType),
 				Category: "quiz", TaskType: "Quiz", DueAt: now.AddDate(0, 0, 2).Format(dateLayout) + "T21:00",
 				CognitiveLoad: 4, LLMMinutes: 30, EstMinutes: 30, Confidence: 0.9,
-				Blocks: []int{30}, EstSource: "mcp", Status: "open",
+				Blocks: []int{30}, EstSource: "mcp", Status: "open", ReviewGap: 2,
 			}
 			st.Tasks = append(st.Tasks, t)
 			reviewTask = &t
@@ -917,6 +994,10 @@ func (s *Server) toolPlanningContext(date string, days int) (map[string]any, err
 		"momentum":             mom,
 		"buckets":              st.Buckets,
 		"grades":               gradesSummary,
+		"goals":                st.Goals,     // the student's long-range goals and preferences
+		"decisions":            st.Decisions, // lasting decisions from chat/AI
+		"ai_notes":             st.AINotes,   // what the coach learned: profile facts, lessons from corrections, the student's slang
+		"ai_memory":            st.AIMemory,  // persistent agentic chat memory
 		"flags":                st.Flags,
 		"at_risk":              st.Meta.AtRisk,
 		"open_tasks":           openTasks,
@@ -1161,4 +1242,141 @@ func (s *Server) toolGetAssignmentDetails(taskID, match string) (map[string]any,
 		}
 	}
 	return map[string]any{"count": len(found), "assignments": found}, nil
+}
+
+// recordRecurring keeps a weekly routine change as a lasting decision (one per kind and set of days).
+// Days are 1-7 for Monday-Sunday (0 is also Sunday), as applyRecurringRule reads them.
+func recordRecurring(st *State, now time.Time, kind string, days []int, start, end, title string) {
+	names := []string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+	ds, keys := make([]string, 0, len(days)), make([]string, 0, len(days))
+	for _, d := range days {
+		if d >= 0 && d <= 7 {
+			ds = append(ds, names[d])
+			keys = append(keys, strconv.Itoa(d))
+		}
+	}
+	what := map[string]string{"quiet_home_alone": "quiet time at home", "family_dinner": "family dinner", "rest_days": "rest days"}[kind]
+	if t := strings.TrimSpace(title); t != "" {
+		what = t
+	} else if what == "" {
+		what = kind
+	}
+	did := "Weekly routine: " + what
+	if len(ds) > 0 {
+		did += " on " + strings.Join(ds, ", ")
+	}
+	if start != "" && end != "" {
+		did += fmt.Sprintf(" %s-%s", start, end)
+	} else if start != "" {
+		did += " at " + start
+	}
+	st.recordDecision("set_recurring:"+kind+":"+strings.Join(keys, ","), did, mcpSaid, now.Format("2006-01-02"))
+}
+
+// upsertHabit adds or changes the routine whose whole title matches (case-insensitive), or removes it.
+// It returns what changed in a few words.
+func upsertHabit(st *State, newID func() string, title string, minutes int, days []int, bucket, start string, remove bool) (string, error) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return "", fmt.Errorf("title required")
+	}
+	idx := slices.IndexFunc(st.Rules.Habits, func(h Habit) bool { return strings.EqualFold(h.Title, title) })
+	if remove {
+		if idx < 0 {
+			// part of a title is enough to remove a routine only when it names exactly one
+			for i, h := range st.Rules.Habits {
+				if !strings.Contains(strings.ToLower(h.Title), strings.ToLower(title)) {
+					continue
+				}
+				if idx >= 0 {
+					return "", fmt.Errorf("%q matches more than one routine; use the full title", title)
+				}
+				idx = i
+			}
+		}
+		if idx < 0 {
+			return "", fmt.Errorf("no routine called %q", title)
+		}
+		id := st.Rules.Habits[idx].ID
+		title = st.Rules.Habits[idx].Title
+		st.Rules.Habits = append(st.Rules.Habits[:idx], st.Rules.Habits[idx+1:]...)
+		kept := st.Blocks[:0]
+		for _, b := range st.Blocks {
+			if b.Habit == id && b.Status == "planned" {
+				continue
+			}
+			kept = append(kept, b)
+		}
+		st.Blocks = kept
+		return "Stopped " + title, nil
+	}
+	if minutes < 5 || minutes > 120 {
+		return "", fmt.Errorf("minutes must be 5-120")
+	}
+	ds := []int{}
+	for _, d := range days {
+		if d == 0 {
+			d = 7
+		}
+		if d >= 1 && d <= 7 && !slices.Contains(ds, d) {
+			ds = append(ds, d)
+		}
+	}
+	slices.Sort(ds)
+	start = strings.TrimSpace(start)
+	if start != "" {
+		t, err := time.Parse("15:04", start)
+		if err != nil {
+			return "", fmt.Errorf("start must be HH:MM (24h)")
+		}
+		start = t.Format("15:04") // "9:05" -> "09:05", the only form the planners read
+	}
+	h := Habit{Title: title, Minutes: minutes, Days: ds, Bucket: strings.ToUpper(strings.TrimSpace(bucket)), Start: start}
+	if idx >= 0 {
+		h.ID = st.Rules.Habits[idx].ID
+		st.Rules.Habits[idx] = h
+		// the old length or days no longer apply to planned blocks
+		kept := st.Blocks[:0]
+		for _, b := range st.Blocks {
+			if b.Habit == h.ID && b.Status == "planned" {
+				continue
+			}
+			kept = append(kept, b)
+		}
+		st.Blocks = kept
+	} else {
+		h.ID = "habit-" + newID()
+		st.Rules.Habits = append(st.Rules.Habits, h)
+	}
+	when := "every day"
+	if len(ds) > 0 {
+		names := []string{"", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+		parts := make([]string, len(ds))
+		for i, d := range ds {
+			parts[i] = names[d]
+		}
+		when = strings.Join(parts, ", ")
+	}
+	return fmt.Sprintf("%s: %d min %s", title, minutes, when), nil
+}
+
+func (s *Server) toolSetHabit(title string, minutes int, days []int, bucket, start string, remove bool) (map[string]any, error) {
+	now := s.now()
+	var snap map[string]any
+	_, st, err := s.store.Update(func(st *State) error {
+		did, err := upsertHabit(st, s.newID, title, minutes, days, bucket, start, remove)
+		if err != nil {
+			return err
+		}
+		st.recordDecision("set_daily_habit:"+strings.ToLower(strings.TrimSpace(title)), "Routine: "+did, mcpSaid, now.In(s.loc).Format("2006-01-02"))
+		ReplanServer(st, now, s.newID, s.loc)
+		snap = s.todaySnapshot(st, "")
+		snap["changed"] = did
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	snap["habits"] = st.Rules.Habits
+	return snap, nil
 }

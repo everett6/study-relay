@@ -16,3 +16,8 @@ bench/.profile/
 *.db-shm
 *.log
 .DS_Store
+
+# Local only: contest workbooks (copyrighted problems), graph cache, private Drive ids
+tools/workbooks/
+web/graphify-out/cache/
+web/src/core/drive-ids.json

@@ -111,7 +111,7 @@ func discordErr(status int, what string) string {
 func (s *Server) discordGet(ctx context.Context, u string, auth bool, out any) (int, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if auth {
-		req.Header.Set("Authorization", "Bot "+s.integ.Discord.BotToken)
+		req.Header.Set("Authorization", "Bot "+s.integ().Discord.BotToken)
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -127,7 +127,7 @@ func (s *Server) discordGet(ctx context.Context, u string, auth bool, out any) (
 // testIntegrations checks every configured connection without posting or sending anything.
 func (s *Server) testIntegrations(ctx context.Context) map[string]Check {
 	out := map[string]Check{}
-	d := s.integ.Discord
+	d := s.integ().Discord
 
 	// Discord bot: who am I, then read one message from each channel
 	c := Check{Configured: d.BotToken != "" && len(d.ChannelIDs) > 0}
@@ -191,7 +191,7 @@ func (s *Server) testIntegrations(ctx context.Context) map[string]Check {
 	out["discord_post"] = c
 
 	// IMAP: log in and open the inbox read-only
-	im := s.integ.IMAP
+	im := s.integ().IMAP
 	c = Check{Configured: im.Addr != "" && im.User != ""}
 	if c.Configured {
 		ic, err := dialIMAP(im)
@@ -222,7 +222,7 @@ func (s *Server) testIntegrations(ctx context.Context) map[string]Check {
 	out["email_read"] = c
 
 	// SMTP: connect, secure, log in, quit (no message is sent)
-	sm := s.integ.SMTP
+	sm := s.integ().SMTP
 	c = Check{Configured: sm.Addr != "" && sm.From != ""}
 	if c.Configured {
 		if cl, err := smtpDial(sm); err != nil {
@@ -234,10 +234,53 @@ func (s *Server) testIntegrations(ctx context.Context) map[string]Check {
 	}
 	out["email_send"] = c
 
+	// Relay AI / LLM: check /models endpoint and report active model pool + auto-route mode
+	baseURL, llmModel, _, llmKey := localLLMConfig(s.cfg)
+	llmConfigured := strings.TrimSpace(s.cfg.LocalLLMURL) != "" || strings.TrimSpace(os.Getenv("LOCAL_LLM_URL")) != "" || llmKey != ""
+	c = Check{Configured: llmConfigured}
+	if c.Configured {
+		if llmKey == "" && isCloudLLM(baseURL) {
+			c.Detail = "no API key yet: add it in Settings → Connections"
+		} else {
+			reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/models", nil)
+			if err == nil && llmKey != "" {
+				req.Header.Set("Authorization", "Bearer "+llmKey)
+				req.Header.Set("api-key", llmKey)
+			}
+			var resp *http.Response
+			if err == nil {
+				resp, err = s.client.Do(req)
+			}
+			cancel()
+			if err != nil {
+				c.Detail = "can't reach " + baseURL + ": " + err.Error()
+			} else {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+				resp.Body.Close()
+				if resp.StatusCode == http.StatusOK || (llmKey != "" && resp.StatusCode == http.StatusNotFound) {
+					routeMode := strings.ToLower(strings.TrimSpace(os.Getenv("LOCAL_LLM_AUTO_ROUTE")))
+					if routeMode == "" {
+						routeMode = "auto"
+					}
+					_, pool := selectAutoRouteModels(llmModel, os.Getenv("LOCAL_LLM_FALLBACKS"), routeMode, "")
+					if len(pool) > 1 {
+						c.OK, c.Detail = true, fmt.Sprintf("%s (%s across %d models: %s)", llmModel, routeMode, len(pool), strings.Join(pool, ", "))
+					} else {
+						c.OK, c.Detail = true, llmModel+" ("+routeMode+")"
+					}
+				} else {
+					c.Detail = fmt.Sprintf("LLM server returned HTTP %d", resp.StatusCode)
+				}
+			}
+		}
+	}
+	out["local_llm"] = c
+
 	for k, v := range out {
 		if v.Configured {
 			if v.OK {
-				s.integ.setErr(strings.SplitN(k, "_", 2)[0], nil)
+				s.integ().setErr(strings.SplitN(k, "_", 2)[0], nil)
 			}
 		} else {
 			v.Detail = "not set up"
@@ -256,21 +299,23 @@ func (s *Server) testHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getIntegrationsConfigHTTP(w http.ResponseWriter, _ *http.Request) {
 	baseURL, model, ctxLen, apiKey := localLLMConfig(s.cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"canvas_base_url":            s.cfg.CanvasBase,
-		"canvas_configured":          s.integ.CanvasToken != "",
-		"imap_addr":                  s.integ.IMAP.Addr,
-		"imap_user":                  s.integ.IMAP.User,
-		"imap_filters":               strings.Join(s.integ.IMAP.Filters, ","),
-		"imap_configured":            s.integ.IMAP.Addr != "" && s.integ.IMAP.User != "" && s.integ.IMAP.Password != "",
-		"smtp_addr":                  s.integ.SMTP.Addr,
-		"smtp_user":                  s.integ.SMTP.User,
-		"smtp_from":                  s.integ.SMTP.From,
-		"smtp_configured":            s.integ.SMTP.Addr != "" && s.integ.SMTP.Password != "",
-		"discord_channel_ids":        strings.Join(s.integ.Discord.ChannelIDs, ","),
-		"discord_bot_configured":     s.integ.Discord.BotToken != "",
-		"discord_webhook_configured": s.integ.Discord.WebhookURL != "",
+		"canvas_base_url":            s.canvasBase(),
+		"canvas_configured":          s.integ().CanvasToken != "",
+		"imap_addr":                  s.integ().IMAP.Addr,
+		"imap_user":                  s.integ().IMAP.User,
+		"imap_filters":               strings.Join(s.integ().IMAP.Filters, ","),
+		"imap_configured":            s.integ().IMAP.Addr != "" && s.integ().IMAP.User != "" && s.integ().IMAP.Password != "",
+		"smtp_addr":                  s.integ().SMTP.Addr,
+		"smtp_user":                  s.integ().SMTP.User,
+		"smtp_from":                  s.integ().SMTP.From,
+		"smtp_configured":            s.integ().SMTP.Addr != "" && s.integ().SMTP.Password != "",
+		"discord_channel_ids":        strings.Join(s.integ().Discord.ChannelIDs, ","),
+		"discord_bot_configured":     s.integ().Discord.BotToken != "",
+		"discord_webhook_configured": s.integ().Discord.WebhookURL != "",
 		"local_llm_url":              baseURL,
 		"local_llm_model":            model,
+		"local_llm_fallbacks":        strings.TrimSpace(os.Getenv("LOCAL_LLM_FALLBACKS")),
+		"local_llm_auto_route":       strings.TrimSpace(os.Getenv("LOCAL_LLM_AUTO_ROUTE")),
 		"local_llm_ctx":              ctxLen,
 		"local_llm_key_configured":   apiKey != "",
 		"openrouter_key_configured":  strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")) != "",
@@ -330,22 +375,24 @@ func cleanEnvVal(s string) string {
 
 func (s *Server) saveIntegrationsConfigHTTP(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		CanvasBaseURL   string `json:"canvas_base_url"`
-		CanvasAPIToken  string `json:"canvas_api_token"`
-		EmailProvider   string `json:"email_provider"`
-		EmailUser       string `json:"email_user"`
-		EmailPassword   string `json:"email_password"`
-		IMAPAddr        string `json:"imap_addr"`
-		IMAPFilters     string `json:"imap_filters"`
-		SMTPAddr        string `json:"smtp_addr"`
-		DiscordBotToken string `json:"discord_bot_token"`
-		DiscordChannels string `json:"discord_channel_ids"`
-		DiscordWebhook  string `json:"discord_webhook_url"`
-		LocalLLMURL     string `json:"local_llm_url"`
-		LocalLLMModel   string `json:"local_llm_model"`
-		LocalLLMCtx     int    `json:"local_llm_ctx"`
-		LocalLLMAPIKey  string `json:"local_llm_api_key"`
-		LLMProvider     string `json:"llm_provider"`
+		CanvasBaseURL     string  `json:"canvas_base_url"`
+		CanvasAPIToken    string  `json:"canvas_api_token"`
+		EmailProvider     string  `json:"email_provider"`
+		EmailUser         string  `json:"email_user"`
+		EmailPassword     string  `json:"email_password"`
+		IMAPAddr          string  `json:"imap_addr"`
+		IMAPFilters       string  `json:"imap_filters"`
+		SMTPAddr          string  `json:"smtp_addr"`
+		DiscordBotToken   string  `json:"discord_bot_token"`
+		DiscordChannels   string  `json:"discord_channel_ids"`
+		DiscordWebhook    string  `json:"discord_webhook_url"`
+		LocalLLMURL       string  `json:"local_llm_url"`
+		LocalLLMModel     string  `json:"local_llm_model"`
+		LocalLLMFallbacks *string `json:"local_llm_fallbacks"`
+		LocalLLMAutoRoute string  `json:"local_llm_auto_route"`
+		LocalLLMCtx       int     `json:"local_llm_ctx"`
+		LocalLLMAPIKey    string  `json:"local_llm_api_key"`
+		LLMProvider       string  `json:"llm_provider"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&in); err != nil {
 		httpError(w, http.StatusBadRequest, "invalid json")
@@ -391,6 +438,12 @@ func (s *Server) saveIntegrationsConfigHTTP(w http.ResponseWriter, r *http.Reque
 	set("DISCORD_WEBHOOK_URL", in.DiscordWebhook)
 	set("LOCAL_LLM_URL", in.LocalLLMURL)
 	set("LOCAL_LLM_MODEL", in.LocalLLMModel)
+	if in.LocalLLMFallbacks != nil {
+		updates["LOCAL_LLM_FALLBACKS"] = cleanEnvVal(*in.LocalLLMFallbacks)
+	}
+	if mode := strings.ToLower(cleanEnvVal(in.LocalLLMAutoRoute)); mode == "auto" || mode == "fallback" || mode == "pinned" {
+		updates["LOCAL_LLM_AUTO_ROUTE"] = mode
+	}
 	provider := strings.ToLower(strings.TrimSpace(in.LLMProvider))
 	switch provider {
 	case "openrouter":
@@ -415,25 +468,13 @@ func (s *Server) saveIntegrationsConfigHTTP(w http.ResponseWriter, r *http.Reque
 		_ = os.Setenv(k, v)
 	}
 	if v := updates["CANVAS_BASE_URL"]; v != "" {
-		s.cfg.CanvasBase = v
+		s.canvasURL.Store(v)
 	}
-	if v := updates["LOCAL_LLM_URL"]; v != "" {
-		s.cfg.LocalLLMURL = v
-	}
-	if v := updates["LOCAL_LLM_MODEL"]; v != "" {
-		s.cfg.LocalLLMModel = v
-	}
-	if v := updates["LOCAL_LLM_API_KEY"]; v != "" {
-		s.cfg.LocalLLMAPIKey = v
-	}
-	if in.LocalLLMCtx >= 1024 {
-		s.cfg.LocalLLMCtx = in.LocalLLMCtx
-	}
-	s.integ = IntegrationsFromEnv()
+	s.integPtr.Store(IntegrationsFromEnv())
 	keys := make([]string, 0, len(updates))
 	for k := range updates {
 		keys = append(keys, k)
 	}
 	s.store.LogAudit("http", "save_integrations", strings.Join(keys, ","))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.integ.Status()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.integ().Status()})
 }

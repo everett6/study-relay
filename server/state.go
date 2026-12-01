@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -27,6 +28,66 @@ type State struct {
 	Flags    []WorkFlag        `json:"flags,omitempty"`  // zeros and missing work found on Canvas
 	Problems []ProblemLog      `json:"problems,omitempty"`
 	AIMemory []AIMemoryMessage `json:"ai_memory"`
+	// Goals are the student's long-range goals and lasting preferences; the AI plans around them.
+	Goals []StudentGoal `json:"goals,omitempty"`
+	// Decisions are lasting changes the student asked for in chat (weekly hours, goal days, routine).
+	Decisions []ChatDecision `json:"decisions,omitempty"`
+	// AINotes is what the assistant learned about the student (profile, lessons, slang).
+	AINotes []AINote `json:"ai_notes,omitempty"`
+	// USAAIO is the browser-owned USAAIO roadmap progress ({"done":[1,2,...]}); kept as-is.
+	USAAIO json.RawMessage `json:"usaaio,omitempty"`
+	// Tracks is browser-owned progress for the other built-in session tracks (PHYSICS, AIME),
+	// one {"done":[...],"updated_at":n} blob per track key; merged per key.
+	Tracks map[string]json.RawMessage `json:"tracks,omitempty"`
+}
+
+// AINote is one remembered fact, lesson from a correction, or slang word.
+type AINote struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	Text    string `json:"text"`
+	Term    string `json:"term,omitempty"`
+	Meaning string `json:"meaning,omitempty"`
+	Date    string `json:"date"`
+	Source  string `json:"source"`
+	Hits    int    `json:"hits,omitempty"`
+}
+
+type ChatDecision struct {
+	Date string `json:"date"`
+	Said string `json:"said"`
+	Did  string `json:"did"`
+	Key  string `json:"key,omitempty"`
+}
+
+// mcpSaid marks decisions made through an assistant's MCP tools rather than the in-app chat.
+const mcpSaid = "asked through the study assistant"
+
+// recordDecision keeps a lasting change so plans months later still respect it. A newer decision
+// about the same thing (same key) replaces the older one; the list keeps the latest 40.
+func (st *State) recordDecision(key, did, said, date string) {
+	out := st.Decisions[:0:0]
+	for _, d := range st.Decisions {
+		if d.Key != key {
+			out = append(out, d)
+		}
+	}
+	if len(did) > 160 {
+		did = did[:160]
+	}
+	out = append(out, ChatDecision{Date: date, Said: said, Did: did, Key: key})
+	if len(out) > 40 {
+		out = out[len(out)-40:]
+	}
+	st.Decisions = out
+}
+
+type StudentGoal struct {
+	ID    string `json:"id"`
+	Text  string `json:"text"`
+	Kind  string `json:"kind"` // goal | note
+	By    string `json:"by,omitempty"`
+	Added string `json:"added"`
 }
 
 type AIMemoryMessage struct {
@@ -67,10 +128,37 @@ type Rules struct {
 	QuietByDay     map[string][]string `json:"quiet_by_day,omitempty"`
 	// GoalDays limits a weekly goal (bucket key) to these ISO weekdays; missing = any day.
 	GoalDays map[string][]int `json:"goal_days,omitempty"`
+	// GoalWindows limits a weekly goal (bucket key) to time-of-day windows (morning, afternoon, evening).
+	GoalWindows map[string][]string `json:"goal_windows,omitempty"`
 	// NoSchoolDates are one-off YYYY-MM-DD days without school (breaks, sick days).
 	NoSchoolDates []string `json:"no_school_dates,omitempty"`
+	// DailyStudyMin and DayCaps are the student's own study budget (minutes per day).
+	DailyStudyMin int            `json:"daily_study_min,omitempty"`
+	DayCaps       map[string]int `json:"day_caps,omitempty"`
+	// SkipGoalDates are goals the student removed from a given day.
+	SkipGoalDates map[string][]string `json:"skip_goal_dates,omitempty"`
 	// WeeklyFocus is the one thing that matters most this week; the planner protects time for it.
 	WeeklyFocus string `json:"weekly_focus,omitempty"`
+	// Habits are short things done every day (or on set days), one block each day.
+	Habits []Habit `json:"habits,omitempty"`
+}
+
+// Habit is a daily (or weekly-day) routine: one block of Minutes on each of Days.
+type Habit struct {
+	ID      string `json:"id"`
+	Title   string `json:"title"`
+	Minutes int    `json:"minutes"`
+	Days    []int  `json:"days,omitempty"`   // ISO weekdays 1=Mon .. 7=Sun; empty = every day except rest days
+	Bucket  string `json:"bucket,omitempty"` // weekly goal it counts toward
+	Start   string `json:"start,omitempty"`  // fixed start "HH:MM"; empty = the planner picks
+}
+
+// On reports whether the habit runs on ISO weekday wd.
+func (h Habit) On(wd int, rest []int) bool {
+	if len(h.Days) > 0 {
+		return slices.Contains(h.Days, wd)
+	}
+	return !slices.Contains(rest, wd)
 }
 
 type Bucket struct {
@@ -101,15 +189,28 @@ type Task struct {
 	Blocks        []int    `json:"recommended_45m_blocks"`
 	EstSource     string   `json:"est_source"` // llm | heuristic | human
 	EstWhy        string   `json:"est_why,omitempty"`
-	LoggedMinutes float64  `json:"logged_minutes"`
-	Status        string   `json:"status"` // open | done
-	PreclearBy    string   `json:"preclear_by,omitempty"`
-	FirstStep     string   `json:"first_step,omitempty"`
-	FirstStepDone bool     `json:"first_step_done,omitempty"`
+	// DueOverride is a due date the student changed by hand; Canvas sync keeps it.
+	DueOverride   string  `json:"due_override,omitempty"`
+	LoggedMinutes float64 `json:"logged_minutes"`
+	Status        string  `json:"status"` // open | done
+	PreclearBy    string  `json:"preclear_by,omitempty"`
+	FirstStep     string  `json:"first_step,omitempty"`
+	FirstStepDone bool    `json:"first_step_done,omitempty"`
+	// Steps are the ordered pieces the work was broken into; each gets its own calendar block.
+	Steps []WorkStep `json:"steps,omitempty"`
 	// Priority: high pulls work forward, low yields to everything else; empty = normal.
-	Priority  string `json:"priority,omitempty"`
-	UpdatedAt int64  `json:"updated_at,omitempty"`
-	DeletedAt int64  `json:"deleted_at,omitempty"`
+	Priority string `json:"priority,omitempty"`
+	// ReviewGap marks a spaced review: the planner keeps it off the days before it is due.
+	ReviewGap int   `json:"review_gap,omitempty"`
+	UpdatedAt int64 `json:"updated_at,omitempty"`
+	DeletedAt int64 `json:"deleted_at,omitempty"`
+}
+
+type WorkStep struct {
+	Title   string `json:"title"`
+	Minutes int    `json:"minutes"`
+	Load    int    `json:"load"`
+	Done    bool   `json:"done,omitempty"`
 }
 
 type Event struct {
@@ -129,6 +230,7 @@ type Block struct {
 	End       string `json:"end"`
 	Kind      string `json:"kind"` // task | bucket
 	TaskID    string `json:"task_id,omitempty"`
+	Habit     string `json:"habit,omitempty"`
 	Bucket    string `json:"bucket"`
 	Title     string `json:"title"`
 	Load      int    `json:"load"`
@@ -190,6 +292,8 @@ type Meta struct {
 	// PlanKey fingerprints the planner inputs the current plan was built from (set by the browser).
 	PlanKey        string `json:"plan_key,omitempty"`
 	LastCanvasSync string `json:"last_canvas_sync,omitempty"`
+	// PutID names the browser's last save, so a save whose reply was lost is not applied twice.
+	PutID string `json:"put_id,omitempty"`
 }
 
 const (

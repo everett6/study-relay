@@ -221,15 +221,15 @@ var (
 )
 
 func (s *Server) canvasGet(ctx context.Context, path string, out any) error {
-	if s.integ.CanvasToken == "" {
+	if s.integ().CanvasToken == "" {
 		return fmt.Errorf("no server-side Canvas token: set CANVAS_API_TOKEN in the relay's .env")
 	}
-	fullURL := strings.TrimRight(s.cfg.CanvasBase, "/") + path
+	fullURL := strings.TrimRight(s.canvasBase(), "/") + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.integ.CanvasToken)
+	req.Header.Set("Authorization", "Bearer "+s.integ().CanvasToken)
 	canvasETagMu.Lock()
 	cached, hasCached := canvasETags[fullURL]
 	canvasETagMu.Unlock()
@@ -329,7 +329,7 @@ func fetchCoursesParallel[T any](pick []canvasCourse, fn func(canvasCourse) ([]T
 // canvasExplore lets the AI dig through classes: courses+grades, assignments, announcements,
 // modules, syllabus. Output is condensed text-friendly JSON, cached for 90s with concurrent course fetches.
 func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]any, error) {
-	cacheKey := strings.ToLower(s.cfg.CanvasBase + "|" + a.What + "|" + a.Course + "|" + a.Search)
+	cacheKey := strings.ToLower(s.canvasBase() + "|" + a.What + "|" + a.Course + "|" + a.Search)
 	if !a.Refresh {
 		canvasCacheMu.Lock()
 		ent, ok := canvasCache[cacheKey]
@@ -341,7 +341,7 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 	var courses []canvasCourse
 	if !a.Refresh {
 		canvasCoursesCacheMu.Lock()
-		cent, ok := canvasCoursesCache[s.cfg.CanvasBase]
+		cent, ok := canvasCoursesCache[s.canvasBase()]
 		canvasCoursesCacheMu.Unlock()
 		if ok && time.Since(cent.at) < 60*time.Second {
 			courses = cent.courses
@@ -355,7 +355,7 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 		if len(canvasCoursesCache) > 20 {
 			canvasCoursesCache = map[string]canvasCoursesEntry{}
 		}
-		canvasCoursesCache[s.cfg.CanvasBase] = canvasCoursesEntry{at: time.Now(), courses: courses}
+		canvasCoursesCache[s.canvasBase()] = canvasCoursesEntry{at: time.Now(), courses: courses}
 		canvasCoursesCacheMu.Unlock()
 	}
 	pick := []canvasCourse{}
@@ -542,7 +542,7 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 // ------------------------------------------------------------------ Discord
 
 func (s *Server) pollDiscord(ctx context.Context) ([]InboxItem, error) {
-	d := s.integ.Discord
+	d := s.integ().Discord
 	if d.BotToken == "" || len(d.ChannelIDs) == 0 {
 		return nil, nil
 	}
@@ -585,14 +585,14 @@ func (s *Server) pollDiscord(ctx context.Context) ([]InboxItem, error) {
 }
 
 func (s *Server) postDiscord(ctx context.Context, content string) error {
-	if s.integ.Discord.WebhookURL == "" {
+	if s.integ().Discord.WebhookURL == "" {
 		return fmt.Errorf("DISCORD_WEBHOOK_URL is not set")
 	}
 	if len(content) > 1900 {
 		content = content[:1900] + "…"
 	}
 	body, _ := json.Marshal(map[string]any{"content": content, "allowed_mentions": map[string]any{"parse": []string{}}})
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.integ.Discord.WebhookURL, bytes.NewReader(body))
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.integ().Discord.WebhookURL, bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -693,7 +693,7 @@ func (ic *imapConn) cmd(format string, a ...any) ([][]byte, error) {
 }
 
 func (s *Server) pollEmail() ([]InboxItem, error) {
-	cfg := s.integ.IMAP
+	cfg := s.integ().IMAP
 	if cfg.Addr == "" || cfg.User == "" {
 		return nil, nil
 	}
@@ -842,7 +842,7 @@ func (l *lineStripper) Read(p []byte) (int, error) {
 var headerSafe = strings.NewReplacer("\r", " ", "\n", " ")
 
 func (s *Server) sendEmail(d Draft) error {
-	c := s.integ.SMTP
+	c := s.integ().SMTP
 	if c.Addr == "" || c.From == "" {
 		return fmt.Errorf("SMTP_ADDR / SMTP_FROM are not set")
 	}
@@ -868,29 +868,28 @@ func (s *Server) pollOnce(ctx context.Context) (int, error) {
 	var all []InboxItem
 	var firstErr error
 	if items, err := s.pollDiscord(ctx); err != nil {
-		s.integ.setErr("discord", err)
+		s.integ().setErr("discord", err)
 		firstErr = err
 	} else {
-		s.integ.setErr("discord", nil)
+		s.integ().setErr("discord", nil)
 		all = append(all, items...)
 	}
 	if items, err := s.pollEmail(); err != nil {
-		s.integ.setErr("email", err)
+		s.integ().setErr("email", err)
 		if firstErr == nil {
 			firstErr = err
 		}
 	} else {
-		s.integ.setErr("email", nil)
+		s.integ().setErr("email", nil)
 		all = append(all, items...)
 	}
-	s.integ.mu.Lock()
-	s.integ.lastPoll = s.now().Format(localLayout)
-	s.integ.mu.Unlock()
+	s.integ().mu.Lock()
+	s.integ().lastPoll = s.now().Format(localLayout)
+	s.integ().mu.Unlock()
 	if len(all) == 0 {
 		return 0, firstErr
 	}
 	added := 0
-	var addedMsgs []string
 	_, _, err := s.store.Update(func(st *State) error {
 		seen := map[string]bool{}
 		for _, it := range st.Inbox {
@@ -903,9 +902,6 @@ func (s *Server) pollOnce(ctx context.Context) (int, error) {
 			it.ID, it.Status = s.newID(), "new"
 			st.Inbox = append(st.Inbox, it)
 			seen[it.ExternalID] = true
-			if it.ExternalID != "" {
-				addedMsgs = append(addedMsgs, it.Source+":"+it.ExternalID)
-			}
 			added++
 		}
 		sort.SliceStable(st.Inbox, func(i, j int) bool { return st.Inbox[i].ReceivedAt < st.Inbox[j].ReceivedAt })
@@ -914,9 +910,6 @@ func (s *Server) pollOnce(ctx context.Context) (int, error) {
 		}
 		return nil
 	})
-	for _, k := range addedMsgs {
-		_ = s.store.RecordInboxMsgID(k)
-	}
 	if err == errNoChange {
 		err = nil
 	}
@@ -933,20 +926,15 @@ func (noChange) Error() string { return "no change" }
 var errNoChange error = noChange{}
 
 func (s *Server) pollLoop(ctx context.Context) {
-	st := s.integ.Status()
-	hasInbox := st["discord_read"].(bool) || st["email_read"].(bool)
-	hasCanvas := s.integ.CanvasToken != ""
-	if !hasInbox && !hasCanvas {
-		return
-	}
-	t := time.NewTicker(s.integ.PollEvery)
-	defer t.Stop()
 	for {
+		// Read the settings every round: they can be saved while the relay runs.
+		in := s.integ()
+		st := in.Status()
 		pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		if hasInbox {
+		if st["discord_read"].(bool) || st["email_read"].(bool) {
 			_, _ = s.pollOnce(pctx)
 		}
-		if s.integ.CanvasToken != "" {
+		if in.CanvasToken != "" {
 			_, _ = s.canvasExplore(pctx, exploreArgs{What: "courses", Refresh: true})
 			_, _ = s.canvasExplore(pctx, exploreArgs{What: "assignments", Refresh: true})
 		}
@@ -955,7 +943,7 @@ func (s *Server) pollLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-time.After(in.PollEvery):
 		}
 	}
 }

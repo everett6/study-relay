@@ -17,15 +17,14 @@ function fakeRelay() {
 }
 
 describe("store sync", () => {
-  it("adds the Self-improvement goal when normalizing older saved state", () => {
+  it("removes unlogged phantom SELF bucket when normalizing older saved state", () => {
     const old = defaultState();
-    old.buckets = old.buckets.filter((b) => b.key !== "SELF");
+    old.buckets.push({ key: "SELF", name: "Self-improvement", target_hours: 2, logged_minutes: 0, week: "", load: 3 });
     old.buckets[0].target_hours = 7;
 
     const migrated = normalize(old);
-    expect(migrated.buckets.find((b) => b.key === "SELF")).toMatchObject({ name: "Self-improvement", target_hours: 2 });
+    expect(migrated.buckets.find((b) => b.key === "SELF")).toBeUndefined();
     expect(migrated.buckets[0].target_hours).toBe(7);
-    expect(normalize(migrated).buckets.filter((b) => b.key === "SELF")).toHaveLength(1);
   });
 
   it("rebases local edits on a 409 instead of dropping either side", async () => {
@@ -47,5 +46,28 @@ describe("store sync", () => {
     await store.flush();
     expect(store.status).toBe("offline");
     expect(store.state.buckets[1].target_hours).toBe(2);
+  });
+
+  it("skips redundant emits on no-op polls but emits and bumps revision on remote changes", async () => {
+    const relay = fakeRelay();
+    const store = new Store(relay.t, false);
+    await store.load();
+    let emits = 0;
+    store.subscribe(() => { emits++; });
+    const revBefore = store.revision;
+
+    // No-op poll when already synced: no emit, no revision bump
+    const changed1 = await store.pull();
+    expect(changed1).toBe(false);
+    expect(emits).toBe(0);
+    expect(store.revision).toBe(revBefore);
+
+    // Remote MCP/relay write: emits and bumps revision
+    relay.write((s) => s.blocks.push({ id: "b1", date: "2026-11-19", start: "2026-11-19T16:00", end: "2026-11-19T16:45", kind: "task", title: "HW", bucket: "SCHOOL", load: 2, quiet: false, locked: false, status: "planned" }));
+    const changed2 = await store.pull();
+    expect(changed2).toBe(true);
+    expect(emits).toBe(1);
+    expect(store.revision).toBe(revBefore + 1);
+    expect(store.state.blocks).toHaveLength(1);
   });
 });
