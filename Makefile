@@ -3,18 +3,23 @@ GO ?= go
 NPM ?= npm
 BIN := study-relay
 
-.PHONY: all web test test-go test-web build pi run clean release
+.PHONY: all web test test-go test-web extension test-ext build pi run clean release
 
 all: web build
 
 web:
 	cd web && $(NPM) ci --no-audit --no-fund && $(NPM) run build   # writes server/dist
 
+extension:
+	cd extension && node scripts/build.mjs
+
 test: test-go test-web
 test-go:
 	cd server && $(GO) vet ./... && $(GO) test -count=1 ./...
 test-web:
 	cd web && $(NPM) test
+test-ext:
+	cd extension && PATH="$(CURDIR)/extension/node_modules/.bin:$(CURDIR)/web/node_modules/.bin:$$PATH" $(NPM) run typecheck && PATH="$(CURDIR)/extension/node_modules/.bin:$(CURDIR)/web/node_modules/.bin:$$PATH" $(NPM) test
 
 VERSION ?= 1.1.0
 LDFLAGS := -s -w -X main.version=$(VERSION)

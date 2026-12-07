@@ -1,18 +1,18 @@
 // App engine: owns the store, the CfC net and the LLM client, and turns user actions,
 // chat/voice commands and relay (MCP) edits into a consistent re-planned state.
 
-import type { Block, CalEvent, Draft, InboxItem, State, Task, WorkFlag } from "../core/types";
+import type { Block, CalEvent, Draft, InboxItem, Session, State, Subtimer, SubtimerStatus, Task, WorkFlag, WorkMode } from "../core/types";
 import { classify, type FlagIn } from "../core/canvas";
 import { TASK_TYPE } from "../ai/heuristics";
 import { SCHOOL } from "../core/types";
 import { addDays, fmtDate, fmtLocal, hm, hm12, isoWeek, parseLocal, startOfDay } from "../core/time";
 import { focusFor, matchCourse, recordGrades, subjectFocus } from "../core/grades";
-import { customTitle, fixedSpans, freeIntervals, isPianoItem, nextReviewGap, plan, splitChunks, studyWindow, validateBlock, type PaceFn, studyCap } from "../core/schedule";
+import { customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem, nextReviewGap, plan, splitChunks, studyWindow, validateBlock, type PaceFn, studyCap } from "../core/schedule";
 import { Store, api } from "../core/store";
 import { CfCScheduler, features } from "../ai/cfcScheduler";
 import { applyEstimate, heuristicEstimate, matchTasks, parseDate, resolveBucket, resolveTarget, validateSchedulePatch, type ToolCall } from "../ai/heuristics";
 import { needlessOverlapAsk, LLMClient, shortDue as shortDueText } from "../ai/llmClient";
-import { decide, decisionText, EFFORT_IMPACT, QUADRANT, rankTasks, type DecisionCriterion, type DecisionResult, type TaskRank } from "../core/matrix";
+import { decide, decisionText, EFFORT_IMPACT, QUADRANT, rankClasswork, rankTasks, type DecisionCriterion, type DecisionResult, type TaskRank } from "../core/matrix";
 import { resolveWork, schedulePieces, type WorkItem, type WorkPlan } from "./planWork";
 import { parseWorkList } from "../ai/heuristics";
 import { betterTry, canTry, failed, inventedTimes, previewOf } from "./turn";
@@ -38,6 +38,7 @@ function slashCommand(text: string, now: Date): { calls: ToolCall[]; reply: stri
   return { help: SLASH_HELP };
 }
 import { recordDecision } from "../ai/context";
+import { lookMine } from "./myData";
 import { addNote, autoLesson, expandSlang, isCorrection, removeNote, ungroundedClaims } from "../ai/memory";
 import { ADJUST, checkIn, emptyMomentum, reconcile, recordSession } from "../ai/momentum";
 
@@ -62,6 +63,7 @@ export const TRACE_ACTIONS: Record<ToolCall["tool"], string> = {
   set_load: "Adjust task effort",
   mark_done: "Mark task complete",
   ask_canvas: "Check Canvas",
+  look_up: "Look it up",
   timer: "Control focus timer",
   draft_email: "Draft an email",
   check_in: "Log a check-in",
@@ -104,8 +106,8 @@ export const TRACE_ACTIONS: Record<ToolCall["tool"], string> = {
 export function planKey(st: State): string {
   const pianoTaskIds = new Set(st.tasks.filter(isPianoItem).map((t) => t.id));
   const parts = JSON.stringify([
-    st.tasks.filter((t) => !isPianoItem(t)).map((t) => [t.id, t.status, t.due_at, t.estimated_minutes, t.human_minutes, t.cognitive_load, t.preclear_by, t.course]),
-    st.events.filter((e) => !isPianoItem(e)).map((e) => [e.id, e.kind, e.start, e.end]),
+    st.tasks.filter((t) => !isPianoItem(t)).map((t) => [t.id, t.status, t.due_at, t.estimated_minutes, t.human_minutes, t.cognitive_load, t.preclear_by, t.course, t.work_mode, t.title, t.description, t.category, t.priority, t.points, t.logged_minutes, t.review_gap]),
+    st.events.filter((e) => !isPianoItem(e)).map((e) => [e.id, e.kind, e.start, e.end, e.title]),
     st.buckets.map((b) => [b.key, b.target_hours, b.logged_minutes, b.load]),
     st.rules,
     st.blocks.filter((b) => !isPianoItem(b) && !(b.task_id && pianoTaskIds.has(b.task_id))
@@ -135,6 +137,126 @@ function keepOff(s: State, gone: Block[], today: string, goal: string | null = n
   s.rules.skip_goal_dates = skip;
 }
 
+/** Drop hidden removed/skipped slot holds overlapping `[s, e]` when the student puts work back there. */
+function clearHiddenHolds(events: CalEvent[], s: Date, e: Date): CalEvent[] {
+  return events.filter((ev) => !isHiddenHold(ev) || parseLocal(ev.end) <= s || parseLocal(ev.start) >= e);
+}
+
+/** Build initial per-problem / per-step stopwatches when starting a focus session. */
+export function buildDefaultSubtimers(
+  title: string,
+  bucket: string,
+  task?: Task,
+  uidFn: () => string = uid,
+): Subtimer[] {
+  const mk = (labels: string[]): Subtimer[] =>
+    labels.map((label) => ({ id: uidFn(), label, state: "idle", elapsed_sec: 0, status: "open" }));
+
+  if (task?.steps?.length) {
+    return mk(task.steps.map((s, i) => (s.title || `#${i + 1}`).trim().slice(0, 32) || `#${i + 1}`));
+  }
+
+  const effectiveTitle = title || task?.title || "";
+  const isProblemSet =
+    bucket === "AIME" ||
+    /\bthink\s*academy\b|thinkacademy|\baime\b/i.test(effectiveTitle) ||
+    /problem|drill|worksheet/i.test(effectiveTitle);
+
+  if (isProblemSet) {
+    const range =
+      effectiveTitle.match(/#(\d{1,2})\s*[-–—]\s*#?(\d{1,2})/) ??
+      effectiveTitle.match(/\bproblems?\s+#?(\d{1,2})\s*[-–—]\s*#?(\d{1,2})/i);
+    if (range) {
+      const a = Number(range[1]);
+      const b = Number(range[2]);
+      const count = b - a + 1;
+      if (a >= 1 && b >= a && count >= 1 && count <= 15) {
+        return mk(Array.from({ length: count }, (_, i) => `#${a + i}`));
+      }
+    }
+    const countMatch = effectiveTitle.match(/\b(\d{1,2})\s+problems?\b/i);
+    if (countMatch) {
+      const n = Number(countMatch[1]);
+      if (n >= 1 && n <= 15) {
+        return mk(Array.from({ length: n }, (_, i) => `#${i + 1}`));
+      }
+    }
+  }
+
+  return mk(["#1", "#2", "#3", "#4", "#5"]);
+}
+
+function isThinkAcademyEvent(e: CalEvent): boolean {
+  return !isHiddenHold(e) && /\bthink\s*academy\b|thinkacademy/i.test(e.title);
+}
+
+function isThinkAcademyHwTask(t: Task): boolean {
+  const hay = `${t.course} ${t.title}`;
+  if (/\bthink\s*academy\b|thinkacademy/i.test(hay)) return true;
+  if (t.course === "AIME" && (t.category === "homework" || /\b(hw|homework|class|problems?|worksheet)\b/i.test(t.title))) return true;
+  return /\baime\b.*\b(class|hw|homework|assignment|problems?)\b/i.test(hay);
+}
+
+function findMissingThinkAcademyWeek(st: State, now: Date): { classDate: string; dueAt: string } | null {
+  const horizonMs = now.getTime() + 7 * 86400000;
+  const upcoming = st.events
+    .filter(isThinkAcademyEvent)
+    .map((e) => ({ e, start: parseLocal(e.start) }))
+    .filter(({ start }) => !Number.isNaN(start.getTime()) && start.getTime() > now.getTime() && start.getTime() <= horizonMs)
+    .sort((a, b) => a.start.getTime() - b.start.getTime())[0];
+
+  if (!upcoming) return null;
+  const classDate = fmtDate(upcoming.start);
+  const classWeek = isoWeek(upcoming.start);
+  const dueAt = `${classDate}T17:30`;
+  const id = `ta-hw-${classDate}`;
+
+  const exists = st.tasks.some((t) => {
+    if (t.id === id) return true;
+    if (!isThinkAcademyHwTask(t)) return false;
+    if (t.status === "open") {
+      if (!t.due_at) return true;
+      const due = parseLocal(t.due_at);
+      if (isoWeek(due) === classWeek) return true;
+      return Math.abs(due.getTime() - upcoming.start.getTime()) <= 4 * 86400000;
+    }
+    return !!t.due_at && isoWeek(parseLocal(t.due_at)) === classWeek;
+  });
+
+  return exists ? null : { classDate, dueAt };
+}
+
+/**
+ * Ensures an open weekly Think Academy AIME homework task exists whenever a ThinkAcademy
+ * class event falls within the next 7 days and no open AIME homework task covers that class week.
+ */
+export function ensureThinkAcademyWeeklyHomework(st: State, now: Date): boolean {
+  const missing = findMissingThinkAcademyWeek(st, now);
+  if (!missing) return false;
+  const task: Task = {
+    id: `ta-hw-${missing.classDate}`,
+    source: "manual",
+    course: "AIME",
+    title: "Think Academy AIME Homework (10 problems: 2×5 spaced)",
+    description: "Weekly Think Academy AIME homework: 2 spaced sessions of 5 problems each before Wednesday class.",
+    category: "homework",
+    task_type: "HW",
+    due_at: missing.dueAt,
+    cognitive_load: 5,
+    llm_minutes: 90,
+    estimated_minutes: 90,
+    confidence: 0.9,
+    recommended_45m_blocks: splitChunks(90, st.rules.block_min, st.rules.min_block_min),
+    est_source: "human",
+    est_why: "Think Academy weekly AIME homework (2×5 spaced)",
+    logged_minutes: 0,
+    status: "open",
+    priority: "high",
+  };
+  st.tasks.push(task);
+  return true;
+}
+
 export class Engine {
   cfc: CfCScheduler;
   clock: () => Date;
@@ -157,9 +279,11 @@ export class Engine {
     const now = this.clock();
     const pendingMiss = s.blocks.some((b) => b.status === "planned" && parseLocal(b.end).getTime() + 20 * 60000 < now.getTime());
     const changed = planKey(s) !== s.meta.plan_key; // e.g. Claude edited a task over MCP, or another device did
-    if (force || changed || s.feedback.length || s.meta.needs_replan || pendingMiss || !s.momentum) {
+    const needsTaHw = !!findMissingThinkAcademyWeek(s, now);
+    if (force || changed || s.feedback.length || s.meta.needs_replan || pendingMiss || !s.momentum || needsTaHw) {
       this.store.update((st) => {
         this.consumeFeedback(st);
+        ensureThinkAcademyWeeklyHomework(st, now);
         this.replanInto(st, now);
       });
     }
@@ -372,12 +496,51 @@ export class Engine {
     this.store.update((st) => { const t = st.tasks.find((x) => x.id === taskId); if (t) t.cognitive_load = load; this.replanInto(st); });
   }
 
+  /** Set whether a task is done in class (`classwork`) or at home (`homework`) and replan. */
+  setTaskWorkMode(taskId: string, mode: WorkMode): void {
+    const t = this.state.tasks.find((x) => x.id === taskId);
+    if (!t) return;
+    const now = this.clock();
+    this.manual(`${mode === "classwork" ? "Mark classwork" : "Mark homework"}: ${t.title}`, (st) => {
+      const tk = st.tasks.find((x) => x.id === taskId);
+      if (!tk) return;
+      tk.work_mode = mode;
+      if (mode === "classwork") {
+        st.blocks = st.blocks.filter((b) => !(b.task_id === taskId && b.status === "planned" && !b.locked && parseLocal(b.end) > now));
+      }
+    });
+  }
+
+  /** Apply a probability threshold (0..1) from the Classwork Probability Matrix to open tasks. */
+  applyClassworkThreshold(threshold: number, setRestHomework = false): { classwork: number; homework: number } {
+    const now = this.clock();
+    const evals = rankClasswork(this.state, now, this.state.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
+    const cwIds = new Set<string>();
+    const hwIds = new Set<string>();
+    for (const ev of evals) {
+      if (ev.prob >= threshold) cwIds.add(ev.task.id);
+      else if (setRestHomework) hwIds.add(ev.task.id);
+    }
+    this.manual(`Classwork selection (>= ${Math.round(threshold * 100)}%)`, (st) => {
+      for (const tk of st.tasks) {
+        if (cwIds.has(tk.id)) tk.work_mode = "classwork";
+        else if (hwIds.has(tk.id)) tk.work_mode = "homework";
+      }
+      st.blocks = st.blocks.filter((b) => !(b.task_id && cwIds.has(b.task_id) && b.status === "planned" && !b.locked && parseLocal(b.end) > now));
+    });
+    return { classwork: cwIds.size, homework: hwIds.size };
+  }
+
   markDone(taskId: string, done = true): void {
     this.store.update((st) => {
       const t = st.tasks.find((x) => x.id === taskId);
       if (t?.review_gap && done && t.status === "open") this.queueReview(st, t, false);
       if (t?.review_gap && !done) st.tasks = st.tasks.filter((x) => x.id !== `rev-${t.id}`); // undo takes its follow-up back
       if (t) t.status = done ? "done" : "open";
+      if (done) { // done work gives its future slots back right away, so the replan below reassigns them on the spot
+        const now = this.clock();
+        st.blocks = st.blocks.filter((b) => !(b.task_id === taskId && b.status === "planned" && parseLocal(b.end) > now));
+      }
       this.replanInto(st);
     });
   }
@@ -410,6 +573,7 @@ export class Engine {
     if (s >= ws && s < we) {
       let maxEnd = we.getTime();
       for (const f of fixedSpans(this.state.rules, s, this.state.events)) {
+        if (isHiddenHold(f)) continue;
         if (s >= f.s && s < f.e) { maxEnd = s.getTime(); break; }
         if (f.s > s && f.s.getTime() < maxEnd) maxEnd = f.s.getTime();
       }
@@ -431,6 +595,7 @@ export class Engine {
     const err = validateBlock(this.state.rules, this.state.events, fmtLocal(s), fmtLocal(e));
     if (err === "block must start and end on the same day") return err;
     this.manual(`Move ${b.title}`, (st) => {
+      st.events = clearHiddenHolds(st.events, s, e);
       const x = st.blocks.find((y) => y.id === id);
       if (x) Object.assign(x, { date, start: fmtLocal(s), end: fmtLocal(e), locked: true, updated_at: Date.now() });
     });
@@ -462,6 +627,7 @@ export class Engine {
       for (const m of made) {
         const { date, ...when } = m;
         if (spec.kind !== "study") { s.events.push({ ...when, title: title || (spec.kind === "event" ? "Event" : "Busy"), kind: spec.kind === "event" ? "event" : "blackout" }); continue; }
+        s.events = clearHiddenHolds(s.events, parseLocal(when.start), parseLocal(when.end));
         s.blocks.push({ ...when, date, quiet: false, locked: true, status: "planned",
           ...(task ? { kind: "task" as const, task_id: task.id, bucket: SCHOOL, title: title || `${task.course}: ${task.title}`, load: task.cognitive_load }
             : { kind: "bucket" as const, bucket: goal?.key ?? SCHOOL, title: title || goal?.name || "Study", load: goal?.load ?? 3 }) });
@@ -487,6 +653,7 @@ export class Engine {
     if (title) next.title = title;
     if (isPianoItem(next)) return "Piano isn't planned here, so it can't be used as a name.";
     this.manual(`Edit ${cur.title}`, (s) => {
+      s.events = clearHiddenHolds(s.events, parseLocal(when.start), parseLocal(when.end));
       // the relay may have re-planned meanwhile: the student's version replaces or rejoins the plan
       const i = s.blocks.findIndex((x) => x.id === id);
       if (i >= 0) s.blocks[i] = structuredClone(next); else if (next.locked) s.blocks.push(structuredClone(next));
@@ -550,7 +717,7 @@ export class Engine {
 
   /** Put several pieces of work on the calendar as kept blocks (see planWork.ts). Each piece is
    *  broken into ordered steps first: by the model from the assignment's directions, or a template. */
-  async planWork(items: WorkItem[], date: string | null, window: string | null, now = this.clock()): Promise<WorkPlan> {
+  async planWork(items: WorkItem[], date: string | null, window: string | null, now = this.clock(), override = false): Promise<WorkPlan> {
     const { pieces, tasks } = resolveWork(this.state, items, uid);
     const minStep = this.state.rules.min_block_min;
     await Promise.all(pieces.map(async (p) => {
@@ -558,7 +725,7 @@ export class Engine {
       const subject = p.task ?? { course: p.bucket ?? "", title: p.title, category: "homework" as const };
       p.steps = (await this.llm.breakDown(subject, p.minutes, p.load, minStep)).steps;
     }));
-    const plan = schedulePieces(this.state, pieces, tasks, { date, window }, now, uid);
+    const plan = schedulePieces(this.state, pieces, tasks, { date, window, override }, now, uid);
     if (plan.blocks.length) {
       const replaced = new Set(plan.replaces);
       this.store.update((s) => {
@@ -628,11 +795,8 @@ export class Engine {
   removeBlock(id: string): void {
     const b = this.state.blocks.find((x) => x.id === id);
     if (!b) return;
-    const hold: CalEvent = { id: uid(), title: "Skipped block", kind: "blackout", start: b.start, end: b.end, updated_at: Date.now() };
     this.manual(`Skip ${b.title}`, (st) => {
       st.blocks = st.blocks.filter((x) => x.id !== id);
-      // keep the planner from just putting it back today: blackout its slot
-      st.events.push({ ...hold });
       keepOff(st, [b], fmtDate(this.clock()));
     });
   }
@@ -649,35 +813,266 @@ export class Engine {
     if (e) this.manual(`Delete ${e.title}`, (st) => { st.events = st.events.filter((x) => x.id !== id); });
   }
 
-  // ------------------------------------------------------------------ timer
+  // ------------------------------------------------------------------ timer & subtimers
+  private pauseRunningSubtimers(timer: State["timer"], now: Date): void {
+    if (!timer.subtimers) return;
+    for (const sub of timer.subtimers) {
+      if (sub.state === "running") {
+        sub.elapsed_sec = this.subtimerElapsed(sub, now);
+        sub.state = "paused";
+        delete sub.started_at;
+      }
+    }
+  }
+
   timerStart(opts: { blockId?: string; taskId?: string; bucket?: string; minutes?: number }): void {
     const now = this.clock();
     this.store.update((st) => {
       const b = opts.blockId ? st.blocks.find((x) => x.id === opts.blockId) : undefined;
+      const taskId = opts.taskId ?? b?.task_id;
+      const task = taskId ? st.tasks.find((x) => x.id === taskId) : undefined;
+      const bucket = opts.bucket ?? b?.bucket ?? SCHOOL;
       const planned = opts.minutes ?? (b ? (parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000 : st.rules.block_min);
-      st.timer = { state: "running", block_id: b?.id, task_id: opts.taskId ?? b?.task_id, bucket: opts.bucket ?? b?.bucket ?? SCHOOL,
-        planned_min: Math.round(planned), started_at: now.toISOString(), elapsed_sec: 0 };
+      const bucketName = st.buckets.find((x) => x.key === bucket)?.name;
+      const title = b?.title ?? task?.title ?? bucketName ?? bucket;
+      const subtimers = buildDefaultSubtimers(title, bucket, task);
+      if (subtimers.length) {
+        subtimers[0].state = "running";
+        subtimers[0].started_at = now.toISOString();
+      }
+      st.timer = {
+        state: "running",
+        block_id: b?.id,
+        task_id: taskId,
+        bucket,
+        planned_min: Math.round(planned),
+        started_at: now.toISOString(),
+        elapsed_sec: 0,
+        ...(subtimers.length ? { subtimers, active_subtimer_id: subtimers[0].id } : {}),
+      };
     });
     this.onTimer(this.state.timer);
   }
 
-  timerElapsed(t = this.state.timer): number {
+  timerElapsed(t = this.state.timer, at = this.clock()): number {
     if (t.state !== "running" || !t.started_at) return t.elapsed_sec;
-    return t.elapsed_sec + (this.clock().getTime() - new Date(t.started_at).getTime()) / 1000;
+    return t.elapsed_sec + (at.getTime() - new Date(t.started_at).getTime()) / 1000;
+  }
+
+  subtimerElapsed(sub: Subtimer, at = this.clock()): number {
+    if (sub.state !== "running" || !sub.started_at) return sub.elapsed_sec;
+    return sub.elapsed_sec + Math.max(0, (at.getTime() - new Date(sub.started_at).getTime()) / 1000);
+  }
+
+  subtimerSelect(id: string): void {
+    const cur = this.state.timer;
+    if (cur.state === "idle" || !cur.subtimers?.some((s) => s.id === id)) return;
+    const now = this.clock();
+    this.store.update((st) => {
+      const subs = st.timer.subtimers;
+      const target = subs?.find((s) => s.id === id);
+      if (!subs || !target || st.timer.state === "idle") return;
+      for (const s of subs) {
+        if (s.id !== id && s.state === "running") {
+          s.elapsed_sec = this.subtimerElapsed(s, now);
+          s.state = "paused";
+          delete s.started_at;
+        }
+      }
+      st.timer.active_subtimer_id = id;
+      if (st.timer.state === "running") {
+        if (target.state !== "running") {
+          target.state = "running";
+          target.started_at = now.toISOString();
+        }
+      } else {
+        if (target.state === "running") target.elapsed_sec = this.subtimerElapsed(target, now);
+        target.state = "paused";
+        delete target.started_at;
+      }
+    });
+    this.onTimer(this.state.timer);
+  }
+
+  subtimerToggle(id: string): void {
+    const cur = this.state.timer;
+    if (cur.state === "idle" || !cur.subtimers?.some((s) => s.id === id)) return;
+    const now = this.clock();
+    this.store.update((st) => {
+      const subs = st.timer.subtimers;
+      const target = subs?.find((s) => s.id === id);
+      if (!subs || !target || st.timer.state === "idle") return;
+      if (target.state === "running") {
+        target.elapsed_sec = this.subtimerElapsed(target, now);
+        target.state = "paused";
+        delete target.started_at;
+        st.timer.active_subtimer_id = id;
+      } else {
+        for (const s of subs) {
+          if (s.id !== id && s.state === "running") {
+            s.elapsed_sec = this.subtimerElapsed(s, now);
+            s.state = "paused";
+            delete s.started_at;
+          }
+        }
+        st.timer.active_subtimer_id = id;
+        if (st.timer.state === "paused") {
+          st.timer.state = "running";
+          st.timer.started_at = now.toISOString();
+        }
+        target.state = "running";
+        target.started_at = now.toISOString();
+      }
+    });
+    this.onTimer(this.state.timer);
+  }
+
+  subtimerNext(outcome: "solved" | "review" = "solved"): void {
+    const cur = this.state.timer;
+    if (cur.state === "idle" || !cur.subtimers?.length) return;
+    const now = this.clock();
+    this.store.update((st) => {
+      const subs = st.timer.subtimers;
+      if (!subs?.length || st.timer.state === "idle") return;
+      const activeIdx = st.timer.active_subtimer_id
+        ? subs.findIndex((s) => s.id === st.timer.active_subtimer_id)
+        : 0;
+      const idx = activeIdx >= 0 ? activeIdx : 0;
+      const active = subs[idx];
+      if (active) {
+        if (active.state === "running") active.elapsed_sec = this.subtimerElapsed(active, now);
+        active.state = "done";
+        active.status = outcome;
+        delete active.started_at;
+      }
+      this.pauseRunningSubtimers(st.timer, now);
+      const next =
+        subs.slice(idx + 1).find((s) => s.id !== active?.id && s.state !== "done") ??
+        subs.slice(0, idx).find((s) => s.id !== active?.id && s.state !== "done");
+      if (next) {
+        st.timer.active_subtimer_id = next.id;
+        if (st.timer.state === "running") {
+          next.state = "running";
+          next.started_at = now.toISOString();
+        } else {
+          next.state = "paused";
+          delete next.started_at;
+        }
+      } else if (active) {
+        st.timer.active_subtimer_id = active.id;
+      }
+    });
+    this.onTimer(this.state.timer);
+  }
+
+  subtimerMark(id: string, status: SubtimerStatus): void {
+    const cur = this.state.timer;
+    if (cur.state === "idle" || !cur.subtimers?.some((s) => s.id === id)) return;
+    this.store.update((st) => {
+      const sub = st.timer.subtimers?.find((s) => s.id === id);
+      if (!sub) return;
+      sub.status = status;
+      if (status === "open" && sub.state === "done") sub.state = "paused";
+    });
+    this.onTimer(this.state.timer);
+  }
+
+  subtimerRename(id: string, label: string): void {
+    const cur = this.state.timer;
+    if (cur.state === "idle" || !cur.subtimers?.some((s) => s.id === id)) return;
+    this.store.update((st) => {
+      const subs = st.timer.subtimers;
+      const idx = subs?.findIndex((s) => s.id === id) ?? -1;
+      if (!subs || idx < 0) return;
+      const cleaned = label.trim().slice(0, 40);
+      subs[idx].label = cleaned || `#${idx + 1}`;
+    });
+    this.onTimer(this.state.timer);
+  }
+
+  subtimerAdd(label?: string): string {
+    if (this.state.timer.state === "idle") return "";
+    const now = this.clock();
+    let createdId = "";
+    this.store.update((st) => {
+      if (st.timer.state === "idle") return;
+      const subs = (st.timer.subtimers ??= []);
+      const maxNum = subs.reduce((m, s) => {
+        const hit = s.label.match(/^#(\d+)$/);
+        return hit ? Math.max(m, Number(hit[1])) : m;
+      }, subs.length);
+      const nextIndex = maxNum + 1;
+      const text = label?.trim().slice(0, 40) || `#${nextIndex}`;
+      const running = st.timer.state === "running";
+      if (running) this.pauseRunningSubtimers(st.timer, now);
+      createdId = uid();
+      subs.push({
+        id: createdId,
+        label: text,
+        state: running ? "running" : "paused",
+        elapsed_sec: 0,
+        status: "open",
+        ...(running ? { started_at: now.toISOString() } : {}),
+      });
+      st.timer.active_subtimer_id = createdId;
+    });
+    this.onTimer(this.state.timer);
+    return createdId;
+  }
+
+  subtimerReset(id: string): void {
+    const cur = this.state.timer;
+    if (cur.state === "idle" || !cur.subtimers?.some((s) => s.id === id)) return;
+    const now = this.clock();
+    this.store.update((st) => {
+      const sub = st.timer.subtimers?.find((s) => s.id === id);
+      if (!sub || st.timer.state === "idle") return;
+      const wasRunning = sub.state === "running";
+      sub.elapsed_sec = 0;
+      delete sub.started_at;
+      sub.status = "open";
+      if (wasRunning && st.timer.state === "running") {
+        sub.state = "running";
+        sub.started_at = now.toISOString();
+      } else if (sub.state === "running" || sub.state === "done") {
+        sub.state = "paused";
+      }
+    });
+    this.onTimer(this.state.timer);
   }
 
   timerPause(): void {
+    const now = this.clock();
     this.store.update((st) => {
       if (st.timer.state !== "running") return;
-      st.timer.elapsed_sec = this.timerElapsed(st.timer);
+      st.timer.elapsed_sec = this.timerElapsed(st.timer, now);
       st.timer.state = "paused";
       delete st.timer.started_at;
+      this.pauseRunningSubtimers(st.timer, now);
     });
     this.onTimer(this.state.timer);
   }
 
   timerResume(): void {
-    this.store.update((st) => { if (st.timer.state === "paused") { st.timer.state = "running"; st.timer.started_at = this.clock().toISOString(); } });
+    const now = this.clock();
+    this.store.update((st) => {
+      if (st.timer.state !== "paused") return;
+      st.timer.state = "running";
+      st.timer.started_at = now.toISOString();
+      const subs = st.timer.subtimers;
+      if (subs?.length) {
+        const active = st.timer.active_subtimer_id
+          ? subs.find((s) => s.id === st.timer.active_subtimer_id && s.state !== "done")
+          : undefined;
+        const target = active ?? subs.find((s) => s.state !== "done");
+        if (target) {
+          this.pauseRunningSubtimers(st.timer, now);
+          target.state = "running";
+          target.started_at = now.toISOString();
+          st.timer.active_subtimer_id = target.id;
+        }
+      }
+    });
     this.onTimer(this.state.timer);
   }
 
@@ -701,15 +1096,34 @@ export class Engine {
     this.store.update((st) => {
       const t = st.timer;
       if (t.state === "idle") return;
-      const actual = Math.max(1, Math.round(this.timerElapsed(t) / 60));
+      const actual = Math.max(1, Math.round(this.timerElapsed(t, now) / 60));
       const planned = t.planned_min ?? st.rules.block_min;
       const wk = isoWeek(now); // a tab left open since last week still holds last week's totals
       for (const b of st.buckets) if (b.week !== wk) Object.assign(b, { week: wk, logged_minutes: 0 });
       const bucket = st.buckets.find((b) => b.key === (t.bucket ?? SCHOOL));
       if (bucket) bucket.logged_minutes += actual;
+      const frozen: Subtimer[] = (t.subtimers ?? []).map((sub) => ({
+        id: sub.id,
+        label: sub.label,
+        state: sub.state === "running" ? "paused" : sub.state,
+        elapsed_sec: this.subtimerElapsed(sub, now),
+        ...(sub.status ? { status: sub.status } : {}),
+      }));
       const note = fb.note?.trim() || undefined;
-      st.sessions.push({ id: uid(), bucket: t.bucket ?? SCHOOL, task_id: t.task_id, planned_min: planned, actual_min: actual,
-        energy: fb.energy, outcome: fb.outcome, ...(fb.confidence ? { confidence: fb.confidence } : {}), ...(note ? { note } : {}), ended_at: now.toISOString() });
+      const session: Session = {
+        id: uid(),
+        bucket: t.bucket ?? SCHOOL,
+        task_id: t.task_id,
+        planned_min: planned,
+        actual_min: actual,
+        energy: fb.energy,
+        outcome: fb.outcome,
+        ...(fb.confidence ? { confidence: fb.confidence } : {}),
+        ...(note ? { note } : {}),
+        ...(frozen.length ? { subtimers: frozen } : {}),
+        ended_at: fmtLocal(now), // local wall clock, like every other stored time
+      };
+      st.sessions.push(session);
       const block = t.block_id ? st.blocks.find((b) => b.id === t.block_id) : undefined;
       if (block) block.status = "done";
       const task = t.task_id ? st.tasks.find((x) => x.id === t.task_id) : undefined;
@@ -732,6 +1146,12 @@ export class Engine {
       }
       if (task?.review_gap) { if (fb.outcome === "done") this.queueReview(st, task, fb.confidence === 1); }
       else if (fb.confidence === 1 && note) this.queueReview(st, { id: uid(), course: task?.course || (t.bucket ?? "Review"), title: note.slice(0, 80) }, true);
+      else if (fb.confidence === 1) {
+        const reviewSubs = frozen.filter((s) => s.status === "review").map((s) => s.label);
+        if (reviewSubs.length) {
+          this.queueReview(st, { id: uid(), course: task?.course || (t.bucket ?? "Review"), title: `${t.bucket ?? "Review"}: ${reviewSubs.join(", ")}`.slice(0, 80) }, true);
+        }
+      }
       recordSession(st, now, { blockId: block?.id, planned, actual, energy: fb.energy });
       st.timer = { state: "idle", elapsed_sec: 0 };
       st.cfc = this.cfc.toJSON();
@@ -1098,9 +1518,12 @@ export class Engine {
       out.push(result);
       results.push(result);
     }
-    this.pushUndo(before, todo.map((c) => TRACE_ACTIONS[c.tool]).join(", "),
-      { device: this.llm.lastOnDevice ? [...new Set(todo.map((c) => c.tool))] : undefined });
-    this.lastTrace.push("Undo is available for this change.");
+    // lookups change nothing, so they get no undo step (it would hide the real last change)
+    if (!todo.every((c) => c.tool === "look_up" || c.tool === "ask_canvas")) {
+      this.pushUndo(before, todo.map((c) => TRACE_ACTIONS[c.tool]).join(", "),
+        { device: this.llm.lastOnDevice ? [...new Set(todo.map((c) => c.tool))] : undefined });
+      this.lastTrace.push("Undo is available for this change.");
+    }
     if (down) out.unshift({ tone: "info", text: this.llm.lastOnDevice
       ? `${down} OpenRouter couldn't answer, so ${this.llm.lastBy} handled the request; check the result.`
       : `${down} I used the built-in rules instead; check the result.` });
@@ -1114,7 +1537,8 @@ export class Engine {
     const unbacked = reply && via === "llm" ? ungroundedClaims(reply, worked) : [];
     const invented = reply && via === "llm" && !unbacked.length ? inventedTimes(reply, results, text, this.state, now) : [];
     if (invented.length) this.lastTrace.push(`The AI's reply named ${invented.join(" and ")}, which nothing is set to; its reply was hidden.`);
-    const showReply = reply && via === "llm" && !unbacked.length && !invented.length && (out.some((o) => o.tone !== "warn") || !CLAIMS_CHANGE.test(reply));
+    const looked = todo.some((c) => c.tool === "look_up");
+    const showReply = reply && via === "llm" && !looked && !unbacked.length && !invented.length && (out.some((o) => o.tone !== "warn") || !CLAIMS_CHANGE.test(reply));
     if (unbacked.length) {
       this.lastTrace.push(`The AI's reply said it ${unbacked.join(" and ")}, but nothing did that; its reply was hidden.`);
       out.push({ tone: "warn", text: `Not done: the AI said it ${unbacked.join(" and ")}, but it didn't. Say that part again and I'll do it.` });
@@ -1319,8 +1743,10 @@ export class Engine {
           && t.title.toLowerCase() === title.toLowerCase()
           && t.due_at?.slice(0, 10) === dueDate;
         if (st.tasks.some(duplicate)) return { tone: "info", text: `“${title}” is already tracked for ${dueDate}.` };
+        const workMode = a.work_mode === "classwork" || a.work_mode === "homework" ? a.work_mode : undefined;
         const milestone: Task = {
           id: uid(), source: "assistant", course, title, description, category: "project", task_type: "Project",
+          ...(workMode ? { work_mode: workMode } : {}),
           due_at: dueAt, cognitive_load: 3, llm_minutes: estimate, estimated_minutes: estimate, human_minutes: null,
           confidence: 0.6, recommended_45m_blocks: splitChunks(estimate, st.rules.block_min, st.rules.min_block_min),
           est_source: "heuristic", logged_minutes: 0, status: "open",
@@ -1571,7 +1997,8 @@ export class Engine {
         if (!source) return { tone: "warn", text: `I couldn't find a planned ${key ?? task!.title} block${fromDate ? ` on ${fromDate}` : ""} in the calendar, so nothing was changed.` };
         const fromDay = source.date;
         const ranges: Record<string, [string, string]> = { morning: ["06:00", "12:00"], afternoon: ["12:00", "18:30"], evening: ["18:30", "23:59"] };
-        const [ws, we] = ranges[a.window as string] ?? ranges.afternoon;
+        const winKey = typeof a.window === "string" && a.window in ranges ? a.window : null;
+        const [ws, we] = winKey ? ranges[winKey] : ["00:00", "23:59"];
         const day = parseLocal(`${a.to_date}T00:00`);
         if (!(day.getTime() > 0) || String(a.to_date) < fmtDate(now)) return { tone: "warn", text: `${a.to_date} has already passed (or isn't a date), so nothing was moved.` };
         // the whole sitting moves: same subject, back to back (only breaks between) on that day
@@ -1584,15 +2011,23 @@ export class Engine {
         }
         const ids = new Set(run.map((b) => b.id));
         const t0 = parseLocal(source.start).getTime();
-        const busy = st.blocks.filter((b) => !ids.has(b.id) && b.date === a.to_date && (b.locked || b.status === "done"))
+        const override = c.args.override === true || /\boverride\b/i.test(original);
+        const busy = st.blocks.filter((b) => !ids.has(b.id) && b.date === a.to_date
+          && (override ? b.status === "done" : (b.locked || b.status === "done")))
           .map((b) => [parseLocal(b.start), parseLocal(b.end)] as [Date, Date]);
         const len = Math.round((parseLocal(run[run.length - 1].end).getTime() - t0) / 60000);
         // minutes from that day's midnight (a free stretch can end at 24:00, which getHours() reads as 0)
         const ofDay = (d: Date) => Math.round((d.getTime() - day.getTime()) / 60000);
-        const slot = freeIntervals(st.rules, day, st.events, busy, now).find((iv) =>
-          Math.min(ofDay(iv.e), hm(we)) - Math.max(ofDay(iv.s), hm(ws)) >= len);
-        if (!slot) return { tone: "warn", text: `No free ${len}-minute slot that ${a.window ?? "afternoon"} on ${a.to_date}.` };
-        const sMin = Math.max(ofDay(slot.s), hm(ws));
+        const pickGap = (includeSoftBuffers: boolean, loMin: number, hiMin: number) =>
+          freeIntervals(st.rules, day, st.events, busy, now, { includeSoftBuffers }).find((iv) =>
+            Math.min(ofDay(iv.e), hiMin) - Math.max(ofDay(iv.s), loMin) >= len);
+        const slot = pickGap(false, hm(ws), hm(we))
+          ?? (winKey ? pickGap(false, 0, 24 * 60) : undefined)
+          ?? pickGap(true, hm(ws), hm(we))
+          ?? (winKey ? pickGap(true, 0, 24 * 60) : undefined);
+        if (!slot) return { tone: "warn", text: `No free ${len}-minute slot${winKey ? ` that ${winKey}` : ""} on ${a.to_date}.` };
+        const loMin = Math.min(ofDay(slot.e), hm(we)) - Math.max(ofDay(slot.s), hm(ws)) >= len ? hm(ws) : 0;
+        const sMin = Math.max(ofDay(slot.s), loMin);
         const s0 = new Date(day.getTime() + sMin * 60000), e0 = new Date(s0.getTime() + len * 60000);
         let moved = false;
         void e0;
@@ -1692,7 +2127,8 @@ export class Engine {
       }
       case "plan_work": {
         const items = (c.args.items as { what: string; minutes?: unknown }[]).map((x) => ({ what: x.what, minutes: x.minutes == null ? null : Number(x.minutes) }));
-        const r = await this.planWork(items, (a.date as string) ?? null, (a.window as string) ?? null, now);
+        const override = c.args.override === true || /\b(override|force)\b/i.test(original);
+        const r = await this.planWork(items, (a.date as string) ?? null, (a.window as string) ?? null, now, override);
         if (!r.lines.length) return { tone: "warn", text: `I couldn't find free time for that in the next 7 days.${r.notes.length ? ` ${r.notes.join(". ")}.` : ""}` };
         return { tone: r.notes.length ? "warn" : "ok", text: `On your calendar:\n${r.lines.join("\n")}${r.notes.length ? `\n${r.notes.join(". ")}.` : ""}` };
       }
@@ -1744,7 +2180,6 @@ export class Engine {
             if (exact.type === "event") s.events = s.events.filter((e) => !ids.has(e.id));
             else {
               s.blocks = s.blocks.filter((b) => !ids.has(b.id));
-              for (const b of exact.run) s.events.push({ id: uid(), title: "Removed block", kind: "blackout", start: b.start, end: b.end });
               keepOff(s, exact.run, fmtDate(now));
             }
             this.replanInto(s, now);
@@ -1763,8 +2198,6 @@ export class Engine {
         const ids = new Set(gone.map((b) => b.id));
         this.store.update((s) => {
           s.blocks = s.blocks.filter((b) => !ids.has(b.id));
-          // blackout the freed slots so the planner doesn't immediately put the same work back there
-          for (const b of gone) s.events.push({ id: uid(), title: "Removed block", kind: "blackout", start: b.start, end: b.end });
           keepOff(s, gone, fmtDate(now), date && key ? key : null);
           this.replanInto(s, now);
         });
@@ -1867,8 +2300,16 @@ export class Engine {
       case "mark_done": {
         const t = findTask(a.task_query);
         if (!t) return { tone: "warn", text: `I couldn't find “${a.task_query}”.` };
+        const slotKey = (b: Block) => `${b.date}T${b.start}`;
+        const before = new Map(st.blocks.filter((b) => b.status === "planned" && parseLocal(b.end) > now).map((b) => [slotKey(b), b]));
         this.markDone(t.id);
-        return { tone: "ok", text: `Nice, ${t.title} is done. 🎉` };
+        // markDone frees the task's future slots and reassigns them on the spot: name what moved in
+        const reassigned = this.state.blocks.filter((b) => b.status === "planned" && parseLocal(b.end) > now)
+          .filter((b) => { const old = before.get(slotKey(b)); return !old || old.title !== b.title; })
+          .map((b) => b.title).filter((x, i, a) => !!x && a.indexOf(x) === i);
+        const filled = reassigned.length
+          ? ` Its freed time went to ${reassigned.slice(0, 3).join(", ")}${reassigned.length > 3 ? " and more" : ""}.` : "";
+        return { tone: "ok", text: `Nice, ${t.title} is done. 🎉${filled}` };
       }
       case "ask_canvas": {
         const q = new URLSearchParams({ what: String(a.what) });
@@ -1880,6 +2321,27 @@ export class Engine {
           return { tone: "info", text: smart || summarizeCanvas(String(a.what), data), data };
         } catch (e) {
           return { tone: "warn", text: `Canvas lookup failed: ${String((e as Error).message ?? e)}` };
+        }
+      }
+      case "look_up": {
+        const query = String(a.query ?? "").trim();
+        if (a.source === "mine") {
+          const data = lookMine(st, a.topic == null ? null : String(a.topic), query || original, now);
+          const smart = data.records.length ? await this.llm.summarize(original, data, 4000) : "";
+          return { tone: data.records.length ? "info" : "warn", text: smart || data.summary, data };
+        }
+        const site = String(a.site);
+        const name = ({ maa: "the MAA site", usaaio: "the USAAIO site", wikipedia: "Wikipedia" } as Record<string, string>)[site] ?? site;
+        // models often guess the wrong year ("AIME 2025"): keep only years the student typed
+        const q = site === "wikipedia" ? query : query.replace(/\b(?:19|20)\d\d\b/g, (y) => original.includes(y) ? y : "").replace(/\s+/g, " ").trim();
+        try {
+          const data = await api<{ results?: { title: string; url: string; text: string }[] } | null>(`/api/lookup?${new URLSearchParams({ q: q || query, site })}`);
+          if (!data?.results?.length) return { tone: "warn", text: `I found nothing about “${query}” on ${name}.` };
+          const smart = await this.llm.summarize(original, data);
+          const sources = [...new Set(data.results.map((r) => r.url))].slice(0, 3).join(" , ");
+          return { tone: "info", text: `${smart || data.results.slice(0, 3).map((r) => r.text).join(" ")}\nSource: ${sources}`, data };
+        } catch (e) {
+          return { tone: "warn", text: `Couldn't look that up on ${name}: ${String((e as Error).message ?? e)}` };
         }
       }
       case "timer": {
@@ -1908,13 +2370,20 @@ export class Engine {
       case "delete_task": {
         const task = findTask(String(a.task_query));
         if (!task) return { tone: "warn", text: `I couldn't find a task matching “${a.task_query}”.` };
+        const slotKey = (b: Block) => `${b.date}T${b.start}`;
+        const before = new Map(st.blocks.filter((b) => b.status === "planned" && parseLocal(b.end) > now).map((b) => [slotKey(b), b]));
         this.store.update((s) => {
           if (task.source === "canvas") for (const t of s.tasks) { if (t.id === task.id) t.status = "dismissed"; } // removed, the next sync would add it again
           else s.tasks = s.tasks.filter((t) => t.id !== task.id);
-          s.blocks = s.blocks.filter((b) => b.task_id !== task.id);
+          s.blocks = s.blocks.filter((b) => !(b.task_id === task.id && b.status === "planned")); // keep "done" history, free only planned time
           this.replanInto(s, now);
         });
-        return { tone: "ok", text: `Deleted “${task.title}” and updated your schedule.` };
+        const reassigned = this.state.blocks.filter((b) => b.status === "planned" && parseLocal(b.end) > now)
+          .filter((b) => { const old = before.get(slotKey(b)); return !old || old.title !== b.title; })
+          .map((b) => b.title).filter((x, i, a) => !!x && a.indexOf(x) === i);
+        const filled = reassigned.length
+          ? ` Its freed time went to ${reassigned.slice(0, 3).join(", ")}${reassigned.length > 3 ? " and more" : ""}.` : "";
+        return { tone: "ok", text: `Deleted “${task.title}” and updated your schedule.${filled}` };
       }
       case "delete_event": {
         const q = String(a.title).toLowerCase().trim();
@@ -1937,6 +2406,7 @@ export class Engine {
           if (typeof a.title === "string" && a.title.trim() && this.lookUp(said, null, null, now).length) return this.chatEditBlock({ target: said, title: a.title }, now);
           return { tone: "warn", text: `I couldn't find “${a.task_query}” in your tasks or on your calendar.` };
         }
+        let updatedMode: WorkMode | undefined;
         this.store.update((s) => {
           const t = s.tasks.find((x) => x.id === task.id);
           if (!t) return;
@@ -1946,10 +2416,23 @@ export class Engine {
             t.category = a.category as Task["category"];
             t.task_type = ({ homework: "HW", quiz: "Quiz", test: "Exam", lab: "Lab", project: "Project" } as const)[t.category];
           }
+          if (a.work_mode === "homework" || a.work_mode === "classwork") {
+            t.work_mode = a.work_mode;
+            updatedMode = a.work_mode;
+            if (t.work_mode === "classwork") {
+              s.blocks = s.blocks.filter((b) => !(b.task_id === t.id && b.status === "planned" && !b.locked && parseLocal(b.end) > now));
+            }
+          }
           if (typeof a.first_step === "string") t.first_step = a.first_step.trim();
           this.replanInto(s, now);
         });
-        return { tone: "ok", text: `Updated “${a.title ? String(a.title).trim() : task.title}”.` };
+        const label = a.title ? String(a.title).trim() : task.title;
+        if (updatedMode) {
+          return { tone: "ok", text: updatedMode === "classwork"
+            ? `Marked “${label}” as classwork (done in class, skipped in home study blocks) and updated your schedule.`
+            : `Marked “${label}” as homework and updated your schedule.` };
+        }
+        return { tone: "ok", text: `Updated “${label}”.` };
       }
       case "triage_inbox": {
         const act = String(a.action);

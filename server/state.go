@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"study-relay/drivepdf"
 )
 
 // State is the single JSON document shared by the browser client and the relay.
@@ -40,6 +42,12 @@ type State struct {
 	// Tracks is browser-owned progress for the other built-in session tracks (PHYSICS, AIME),
 	// one {"done":[...],"updated_at":n} blob per track key; merged per key.
 	Tracks map[string]json.RawMessage `json:"tracks,omitempty"`
+	// Worksheets are the student's worksheet library (local vault + Drive sync).
+	Worksheets []Worksheet `json:"worksheets"`
+	// DriveFolders are the connected Google Drive folders for worksheet sync.
+	DriveFolders []DriveFolder `json:"drive_folders"`
+	// BrowserUsage tracks synced focus guard settings and domain-only browser habits.
+	BrowserUsage *BrowserUsage `json:"browser_usage,omitempty"`
 }
 
 // AINote is one remembered fact, lesson from a correction, or slang word.
@@ -178,8 +186,9 @@ type Task struct {
 	Title         string   `json:"title"`
 	Description   string   `json:"description,omitempty"`
 	Comments      []string `json:"comments,omitempty"`
-	Category      string   `json:"category"`  // homework | quiz | test | lab | project
-	TaskType      string   `json:"task_type"` // HW | Quiz | Exam | Project | Lab
+	Category      string   `json:"category"`            // homework | quiz | test | lab | project
+	TaskType      string   `json:"task_type"`           // HW | Quiz | Exam | Project | Lab
+	WorkMode      string   `json:"work_mode,omitempty"` // homework | classwork
 	Points        *float64 `json:"points,omitempty"`
 	DueAt         string   `json:"due_at,omitempty"`
 	CognitiveLoad int      `json:"cognitive_load"`
@@ -205,6 +214,10 @@ type Task struct {
 	ReviewGap int   `json:"review_gap,omitempty"`
 	UpdatedAt int64 `json:"updated_at,omitempty"`
 	DeletedAt int64 `json:"deleted_at,omitempty"`
+	// Worksheet linkage
+	WorksheetID string `json:"worksheet_id,omitempty"`
+	DownloadURL string `json:"download_url,omitempty"`
+	DriveURL    string `json:"drive_url,omitempty"`
 }
 
 type WorkStep struct {
@@ -242,28 +255,40 @@ type Block struct {
 	DeletedAt int64  `json:"deleted_at,omitempty"`
 }
 
+type Subtimer struct {
+	ID         string  `json:"id"`
+	Label      string  `json:"label"`
+	State      string  `json:"state"` // idle | running | paused | done
+	ElapsedSec float64 `json:"elapsed_sec"`
+	StartedAt  string  `json:"started_at,omitempty"`
+	Status     string  `json:"status,omitempty"` // open | solved | review
+}
+
 type Timer struct {
-	State      string  `json:"state"` // idle | running | paused
-	Bucket     string  `json:"bucket,omitempty"`
-	TaskID     string  `json:"task_id,omitempty"`
-	BlockID    string  `json:"block_id,omitempty"`
-	PlannedMin int     `json:"planned_min,omitempty"`
-	StartedAt  string  `json:"started_at,omitempty"` // RFC3339 of the current running stretch
-	ElapsedSec float64 `json:"elapsed_sec"`          // accumulated before StartedAt
-	NextAction string  `json:"next_action,omitempty"`
+	State            string     `json:"state"` // idle | running | paused
+	Bucket           string     `json:"bucket,omitempty"`
+	TaskID           string     `json:"task_id,omitempty"`
+	BlockID          string     `json:"block_id,omitempty"`
+	PlannedMin       int        `json:"planned_min,omitempty"`
+	StartedAt        string     `json:"started_at,omitempty"` // RFC3339 of the current running stretch
+	ElapsedSec       float64    `json:"elapsed_sec"`          // accumulated before StartedAt
+	NextAction       string     `json:"next_action,omitempty"`
+	Subtimers        []Subtimer `json:"subtimers,omitempty"`
+	ActiveSubtimerID string     `json:"active_subtimer_id,omitempty"`
 }
 
 type Session struct {
-	ID         string  `json:"id"`
-	Bucket     string  `json:"bucket"`
-	TaskID     string  `json:"task_id,omitempty"`
-	PlannedMin int     `json:"planned_min"`
-	ActualMin  float64 `json:"actual_min"`
-	Energy     string  `json:"energy"`
-	Outcome    string  `json:"outcome"`
-	Confidence int     `json:"confidence,omitempty"`
-	Note       string  `json:"note,omitempty"`
-	EndedAt    string  `json:"ended_at"`
+	ID         string     `json:"id"`
+	Bucket     string     `json:"bucket"`
+	TaskID     string     `json:"task_id,omitempty"`
+	PlannedMin int        `json:"planned_min"`
+	ActualMin  float64    `json:"actual_min"`
+	Energy     string     `json:"energy"`
+	Outcome    string     `json:"outcome"`
+	Confidence int        `json:"confidence,omitempty"`
+	Note       string     `json:"note,omitempty"`
+	Subtimers  []Subtimer `json:"subtimers,omitempty"`
+	EndedAt    string     `json:"ended_at"`
 }
 
 type Feedback struct {
@@ -295,6 +320,55 @@ type Meta struct {
 	LastCanvasSync string `json:"last_canvas_sync,omitempty"`
 	// PutID names the browser's last save, so a save whose reply was lost is not applied twice.
 	PutID string `json:"put_id,omitempty"`
+	// LastDriveSync is the timestamp of the last successful Drive sync.
+	LastDriveSync string `json:"last_drive_sync,omitempty"`
+}
+
+// Problem is a single worksheet problem, matching drivepdf.Problem and worksheetsApi.ts WorksheetProblem.
+type Problem = drivepdf.Problem
+
+// Worksheet represents a worksheet item in the vault, matching worksheetsApi.ts WorksheetItem JSON keys
+// plus internal sync tracking fields.
+type Worksheet struct {
+	ID             string    `json:"id"`
+	Title          string    `json:"title"`
+	Course         string    `json:"course,omitempty"`
+	Track          string    `json:"track,omitempty"`
+	Subtitle       string    `json:"subtitle,omitempty"`
+	Format         string    `json:"format,omitempty"`
+	MimeType       string    `json:"mime_type,omitempty"`
+	Content        string    `json:"content,omitempty"`
+	Problems       []Problem `json:"problems,omitempty"`
+	SizeBytes      int64     `json:"size_bytes,omitempty"`
+	LocalExt       string    `json:"local_ext,omitempty"`
+	HasPDF         bool      `json:"has_pdf,omitempty"`
+	HasMD          bool      `json:"has_md,omitempty"`
+	HasHTML        bool      `json:"has_html,omitempty"`
+	DriveFolderID  string    `json:"drive_folder_id,omitempty"`
+	DriveFileID    string    `json:"drive_file_id,omitempty"`
+	DriveFilename  string    `json:"drive_filename,omitempty"`
+	DriveURL       string    `json:"drive_url,omitempty"`
+	DriveModTime   string    `json:"drive_mod_time,omitempty"`
+	DownloadURL    string    `json:"download_url,omitempty"`
+	SyncStatus     string    `json:"sync_status,omitempty"`
+	SyncError      string    `json:"sync_error,omitempty"`
+	AssignedTaskID string    `json:"assigned_task_id,omitempty"`
+	CreatedAt      string    `json:"created_at,omitempty"`
+	UpdatedAt      string    `json:"updated_at,omitempty"`
+	// Internal sync tracking (persisted so MD5 state survives restarts)
+	RemoteMD5 string `json:"remote_md5,omitempty"`
+	LocalHash string `json:"local_hash,omitempty"`
+}
+
+// DriveFolder represents a connected Google Drive folder.
+type DriveFolder struct {
+	Key       string `json:"key"`
+	Name      string `json:"name"`
+	FolderID  string `json:"folder_id"`
+	DriveURL  string `json:"drive_url,omitempty"`
+	LastSync  string `json:"last_sync,omitempty"`
+	Error     string `json:"error,omitempty"`
+	FileCount int    `json:"file_count"`
 }
 
 const (
@@ -322,6 +396,7 @@ func DefaultState() *State {
 		},
 		Tasks: []Task{}, Events: []Event{}, Blocks: []Block{}, Sessions: []Session{},
 		Feedback: []Feedback{}, Timer: Timer{State: "idle"}, Inbox: []InboxItem{}, Drafts: []Draft{},
+		Worksheets: []Worksheet{}, DriveFolders: []DriveFolder{},
 	}
 }
 
@@ -338,6 +413,12 @@ func (s *State) normalizeWeek(now time.Time) {
 			s.Buckets[i].Week = wk
 			s.Buckets[i].LoggedMinutes = 0
 		}
+	}
+	if s.Worksheets == nil {
+		s.Worksheets = []Worksheet{}
+	}
+	if s.DriveFolders == nil {
+		s.DriveFolders = []DriveFolder{}
 	}
 }
 
@@ -417,6 +498,12 @@ func (s *State) fillDefaults() {
 	}
 	if s.Drafts == nil {
 		s.Drafts = []Draft{}
+	}
+	if s.Worksheets == nil {
+		s.Worksheets = []Worksheet{}
+	}
+	if s.DriveFolders == nil {
+		s.DriveFolders = []DriveFolder{}
 	}
 	if len(s.Inbox) > 200 {
 		s.Inbox = s.Inbox[len(s.Inbox)-200:]

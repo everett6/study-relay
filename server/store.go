@@ -116,7 +116,16 @@ func (s *Store) Reset() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// correction_history is a table older versions filled
-	_, err := s.db.Exec("DELETE FROM llm_usage; DROP TABLE IF EXISTS correction_history; DELETE FROM state")
+	if _, err := s.db.Exec("DELETE FROM llm_usage; DROP TABLE IF EXISTS correction_history"); err != nil {
+		return err
+	}
+	// The plan is replaced, not deleted: the version keeps counting up, so a device that slept
+	// through the reset can't mistake its old copy for the current one and save it back.
+	v, _, err := s.getLocked()
+	if err != nil {
+		return err
+	}
+	_, err = s.putLocked(v, DefaultState())
 	return err
 }
 

@@ -1,0 +1,1246 @@
+import { computeInsights } from "../shared/analytics";
+import {
+  detectBrowser,
+  type ExtensionApi,
+  type ExtensionMessageSender,
+  type ExtensionTab,
+  getActiveFocusedTab,
+  getExtensionApi,
+  storageGet,
+  storageSet,
+} from "../shared/browserApi";
+import {
+  computeBadgeState,
+  evaluateBlock,
+  isDomainCoveredByDnr,
+  isFocusActiveNow,
+  syncDnrRules,
+} from "../shared/blocker";
+import {
+  classifyDomain,
+  domainMatches,
+  extractDomain,
+  normalizeDomainList,
+  normalizeDomainPattern,
+} from "../shared/classifier";
+import {
+  fetchRelayStatus,
+  pushBrowserUsage,
+  sanitizeRelayUrl,
+  toBrowserFocusConfig,
+} from "../shared/relayClient";
+import {
+  flushSessionSeconds,
+  isDomainIgnored,
+  pruneExpiredBypasses,
+  recordDomainBlocked,
+  recordDomainBypass,
+  recordDomainVisit,
+} from "../shared/tracker";
+import {
+  type ActiveBypass,
+  type ActiveSession,
+  type BrowserUsageDay,
+  DEFAULT_RELAY_URL,
+  DEFAULT_SETTINGS,
+  type ErrorResponse,
+  type ExtensionSettings,
+  type ExtMessage,
+  type FocusMode,
+  type PendingDeltas,
+  type PopupStateResponse,
+  type RelayStatusSnapshot,
+  type TestConnectionResponse,
+} from "../shared/types";
+
+const ALARM_TICK = "studyflow-tick";
+const ALARM_SYNC = "studyflow-sync";
+const ALARM_PAUSE = "studyflow-pause";
+const ALARM_BYPASS_PREFIX = "studyflow-bypass:";
+const BLOCKED_PATH = "blocked/blocked.html";
+
+const STORAGE_KEYS = {
+  settings: "sf_settings",
+  activeSession: "sf_active_session",
+  localDays: "sf_local_days",
+  pendingDeltas: "sf_pending_deltas",
+  activeBypasses: "sf_active_bypasses",
+  relayStatus: "sf_relay_status",
+  lastBlockedDomain: "sf_last_blocked_domain",
+  lastSyncAtMs: "sf_last_sync_ms",
+  lastSyncError: "sf_last_sync_error",
+  idleState: "sf_idle_state",
+  configDirty: "sf_config_dirty",
+  configUpdatedAt: "sf_config_updated_at",
+  serverConfigAppliedAt: "sf_server_config_applied_at",
+} as const;
+
+type IdleState = "active" | "idle" | "locked";
+
+interface StoredRuntimeState {
+  settings: ExtensionSettings;
+  activeSession: ActiveSession | null;
+  localDays: Record<string, BrowserUsageDay>;
+  pendingDeltas: Record<string, PendingDeltas>;
+  activeBypasses: ActiveBypass[];
+  relayStatus: RelayStatusSnapshot | null;
+  lastBlockedDomain: string | null;
+  lastSyncAtMs: number;
+  lastSyncError: string;
+  idleState: IdleState;
+  configDirty: boolean;
+  configUpdatedAt: string;
+  serverConfigAppliedAt: string;
+}
+
+const VALID_MODES = new Set<FocusMode>(["study_blocks", "strict_study", "always", "off"]);
+
+let queueTail: Promise<void> = Promise.resolve();
+let syncQueueTail: Promise<void> = Promise.resolve();
+
+// Ephemeral incognito tab bypasses live only in memory and are NEVER written to storage.local or synced.
+const incognitoBypasses = new Map<string, number>();
+
+function grantEphemeralIncognitoBypass(tabId: number | undefined, domain: string, expiresAtMs: number): void {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  incognitoBypasses.set(`${tabId}:${domain}`, expiresAtMs);
+}
+
+function hasEphemeralIncognitoBypass(
+  tabId: number | undefined,
+  domain: string | null,
+  nowMs: number
+): boolean {
+  for (const [k, exp] of incognitoBypasses.entries()) {
+    if (exp <= nowMs) incognitoBypasses.delete(k);
+  }
+  if (typeof tabId !== "number" || tabId < 0 || !domain) return false;
+  for (const [k, exp] of incognitoBypasses.entries()) {
+    const colon = k.indexOf(":");
+    if (colon <= 0) continue;
+    const keyTabId = Number(k.slice(0, colon));
+    const keyDomain = k.slice(colon + 1);
+    if (keyTabId === tabId && exp > nowMs && domainMatches(domain, keyDomain)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function withLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = queueTail;
+  let release!: () => void;
+  queueTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+async function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = syncQueueTail;
+  let release!: () => void;
+  syncQueueTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+function normalizeSettings(raw: Partial<ExtensionSettings> | undefined): ExtensionSettings {
+  const merged: ExtensionSettings = {
+    ...DEFAULT_SETTINGS,
+    ...(raw ?? {}),
+  };
+  merged.relayUrl = sanitizeRelayUrl(merged.relayUrl) ?? DEFAULT_RELAY_URL;
+  merged.relayToken = typeof merged.relayToken === "string" ? merged.relayToken.trim() : "";
+  merged.mode = VALID_MODES.has(merged.mode) ? merged.mode : DEFAULT_SETTINGS.mode;
+  merged.blockYTShorts = Boolean(merged.blockYTShorts);
+  merged.blockYouTubeAll = Boolean(merged.blockYouTubeAll);
+  merged.customBlocklist = normalizeDomainList(merged.customBlocklist);
+  merged.customAllowlist = normalizeDomainList(merged.customAllowlist);
+  merged.ignoredDomains = normalizeDomainList(merged.ignoredDomains);
+  merged.pauseUntilMs =
+    typeof merged.pauseUntilMs === "number" && Number.isFinite(merged.pauseUntilMs)
+      ? Math.max(0, merged.pauseUntilMs)
+      : 0;
+  merged.syncEnabled = typeof raw?.syncEnabled === "boolean" ? raw.syncEnabled : true;
+  return merged;
+}
+
+async function loadRuntimeState(
+  api: ExtensionApi,
+  nowMs: number
+): Promise<StoredRuntimeState> {
+  const raw = await storageGet<unknown>(Object.values(STORAGE_KEYS), api);
+  const settings = normalizeSettings(
+    raw[STORAGE_KEYS.settings] as Partial<ExtensionSettings> | undefined
+  );
+  if (settings.pauseUntilMs > 0 && settings.pauseUntilMs <= nowMs) {
+    settings.pauseUntilMs = 0;
+  }
+  const bypassesRaw = Array.isArray(raw[STORAGE_KEYS.activeBypasses])
+    ? (raw[STORAGE_KEYS.activeBypasses] as ActiveBypass[])
+    : [];
+
+  return {
+    settings,
+    activeSession: (raw[STORAGE_KEYS.activeSession] as ActiveSession | null) ?? null,
+    localDays: (raw[STORAGE_KEYS.localDays] as Record<string, BrowserUsageDay>) ?? {},
+    pendingDeltas: (raw[STORAGE_KEYS.pendingDeltas] as Record<string, PendingDeltas>) ?? {},
+    activeBypasses: pruneExpiredBypasses(bypassesRaw, nowMs),
+    relayStatus: (raw[STORAGE_KEYS.relayStatus] as RelayStatusSnapshot | null) ?? null,
+    lastBlockedDomain:
+      typeof raw[STORAGE_KEYS.lastBlockedDomain] === "string"
+        ? (raw[STORAGE_KEYS.lastBlockedDomain] as string)
+        : null,
+    lastSyncAtMs:
+      typeof raw[STORAGE_KEYS.lastSyncAtMs] === "number"
+        ? (raw[STORAGE_KEYS.lastSyncAtMs] as number)
+        : 0,
+    lastSyncError:
+      typeof raw[STORAGE_KEYS.lastSyncError] === "string"
+        ? (raw[STORAGE_KEYS.lastSyncError] as string)
+        : "",
+    idleState:
+      raw[STORAGE_KEYS.idleState] === "idle" || raw[STORAGE_KEYS.idleState] === "locked"
+        ? (raw[STORAGE_KEYS.idleState] as IdleState)
+        : "active",
+    configDirty: Boolean(raw[STORAGE_KEYS.configDirty]),
+    configUpdatedAt:
+      typeof raw[STORAGE_KEYS.configUpdatedAt] === "string"
+        ? (raw[STORAGE_KEYS.configUpdatedAt] as string)
+        : "",
+    serverConfigAppliedAt:
+      typeof raw[STORAGE_KEYS.serverConfigAppliedAt] === "string"
+        ? (raw[STORAGE_KEYS.serverConfigAppliedAt] as string)
+        : "",
+  };
+}
+
+async function saveRuntimeState(api: ExtensionApi, state: StoredRuntimeState): Promise<void> {
+  await storageSet(
+    {
+      [STORAGE_KEYS.settings]: state.settings,
+      [STORAGE_KEYS.activeSession]: state.activeSession,
+      [STORAGE_KEYS.localDays]: state.localDays,
+      [STORAGE_KEYS.pendingDeltas]: state.pendingDeltas,
+      [STORAGE_KEYS.activeBypasses]: state.activeBypasses,
+      [STORAGE_KEYS.relayStatus]: state.relayStatus,
+      [STORAGE_KEYS.lastBlockedDomain]: state.lastBlockedDomain,
+      [STORAGE_KEYS.lastSyncAtMs]: state.lastSyncAtMs,
+      [STORAGE_KEYS.lastSyncError]: state.lastSyncError,
+      [STORAGE_KEYS.idleState]: state.idleState,
+      [STORAGE_KEYS.configDirty]: state.configDirty,
+      [STORAGE_KEYS.configUpdatedAt]: state.configUpdatedAt,
+      [STORAGE_KEYS.serverConfigAppliedAt]: state.serverConfigAppliedAt,
+    },
+    api
+  );
+}
+
+async function ensureAlarms(api: ExtensionApi): Promise<void> {
+  if (!api.alarms?.create) return;
+  try {
+    const existingTick = api.alarms.get ? await api.alarms.get(ALARM_TICK) : undefined;
+    if (!existingTick) {
+      await api.alarms.create(ALARM_TICK, { delayInMinutes: 1, periodInMinutes: 1 });
+    }
+    const existingSync = api.alarms.get ? await api.alarms.get(ALARM_SYNC) : undefined;
+    if (!existingSync) {
+      await api.alarms.create(ALARM_SYNC, { delayInMinutes: 2, periodInMinutes: 2 });
+    }
+  } catch {
+    // Some restricted environments may throttle or omit alarms.get.
+  }
+}
+
+async function updateBadge(
+  api: ExtensionApi,
+  state: StoredRuntimeState,
+  nowMs: number
+): Promise<void> {
+  if (!api.action) return;
+  const badge = computeBadgeState(state.settings, state.relayStatus, nowMs);
+  try {
+    if (api.action.setBadgeText) {
+      await api.action.setBadgeText({ text: badge.text });
+    }
+    if (api.action.setBadgeBackgroundColor) {
+      await api.action.setBadgeBackgroundColor({ color: badge.color });
+    }
+    if (api.action.setTitle) {
+      await api.action.setTitle({ title: badge.title });
+    }
+  } catch {
+    // Ignore action badge failures on unsupported platforms.
+  }
+}
+
+async function refreshEnforcement(
+  api: ExtensionApi,
+  state: StoredRuntimeState,
+  nowMs: number
+): Promise<void> {
+  await syncDnrRules(
+    state.settings,
+    state.relayStatus,
+    state.activeBypasses,
+    nowMs,
+    `/${BLOCKED_PATH}`,
+    api
+  );
+  await updateBadge(api, state, nowMs);
+}
+
+function buildBlockedPageUrl(
+  api: ExtensionApi,
+  domain: string,
+  reason: string,
+  fromBackground = true
+): string {
+  const base = api.runtime.getURL(BLOCKED_PATH);
+  const srcParam = fromBackground ? "&src=bg" : "";
+  return `${base}?domain=${encodeURIComponent(domain)}&reason=${encodeURIComponent(reason)}${srcParam}`;
+}
+
+function flushActiveSessionInState(state: StoredRuntimeState, nowMs: number): void {
+  if (!state.activeSession) return;
+  const flushed = flushSessionSeconds(
+    state.localDays,
+    state.pendingDeltas,
+    state.activeSession,
+    nowMs,
+    state.settings
+  );
+  state.localDays = flushed.localDays;
+  state.pendingDeltas = flushed.pendingDeltas;
+  state.activeSession = flushed.session;
+}
+
+async function redirectTabToBlocked(
+  api: ExtensionApi,
+  state: StoredRuntimeState,
+  tab: ExtensionTab,
+  domain: string,
+  reason: string,
+  nowMs: number
+): Promise<void> {
+  if (typeof tab.id !== "number") return;
+  if (isDomainIgnored(domain, state.settings)) return;
+  if (!tab.incognito) {
+    state.lastBlockedDomain = domain;
+    const blockedRes = recordDomainBlocked(
+      state.localDays,
+      state.pendingDeltas,
+      domain,
+      state.settings,
+      nowMs
+    );
+    state.localDays = blockedRes.localDays;
+    state.pendingDeltas = blockedRes.pendingDeltas;
+  }
+  if (state.activeSession?.tabId === tab.id) {
+    state.activeSession = null;
+  }
+  try {
+    await api.tabs.update(tab.id, {
+      url: buildBlockedPageUrl(api, domain, reason, true),
+    });
+  } catch {
+    // Tab may have closed concurrently.
+  }
+}
+
+async function inspectAndTrackTab(
+  api: ExtensionApi,
+  state: StoredRuntimeState,
+  tab: ExtensionTab | null,
+  nowMs: number,
+  options: { countVisitIfNew?: boolean } = {}
+): Promise<void> {
+  flushActiveSessionInState(state, nowMs);
+
+  if (!tab || tab.incognito) {
+    state.activeSession = null;
+    return;
+  }
+
+  const url = tab.url;
+  const domain = extractDomain(url);
+  if (domain && isDomainIgnored(domain, state.settings)) {
+    state.activeSession = null;
+    return;
+  }
+
+  const decision = evaluateBlock(
+    url,
+    state.settings,
+    state.relayStatus,
+    state.activeBypasses,
+    nowMs
+  );
+
+  if (decision.blocked && decision.domain) {
+    await redirectTabToBlocked(api, state, tab, decision.domain, decision.reason, nowMs);
+    return;
+  }
+
+  if (state.idleState !== "active") {
+    state.activeSession = null;
+    return;
+  }
+
+  if (!domain) {
+    state.activeSession = null;
+    return;
+  }
+
+  const category = classifyDomain(domain, state.settings);
+  const sameDomain =
+    state.activeSession?.tabId === tab.id && state.activeSession?.domain === domain;
+
+  if (!sameDomain) {
+    if (options.countVisitIfNew) {
+      const visited = recordDomainVisit(
+        state.localDays,
+        state.pendingDeltas,
+        domain,
+        state.settings,
+        nowMs
+      );
+      state.localDays = visited.localDays;
+      state.pendingDeltas = visited.pendingDeltas;
+    }
+    state.activeSession = {
+      tabId: tab.id ?? -1,
+      windowId: tab.windowId,
+      domain,
+      category,
+      startedAtMs: nowMs,
+      lastTickMs: nowMs,
+    };
+  } else if (state.activeSession) {
+    state.activeSession = {
+      ...state.activeSession,
+      category,
+      lastTickMs: nowMs,
+    };
+  }
+}
+
+function shouldAdoptServerConfig(
+  state: StoredRuntimeState,
+  serverUpdatedAt: string | undefined
+): boolean {
+  if (!serverUpdatedAt || state.configDirty) return false;
+  return serverUpdatedAt !== state.serverConfigAppliedAt;
+}
+
+function clonePendingDeltasMap(
+  src: Record<string, PendingDeltas>
+): Record<string, PendingDeltas> {
+  const out: Record<string, PendingDeltas> = {};
+  for (const [dateKey, p] of Object.entries(src)) {
+    const deltas: PendingDeltas["deltas"] = {};
+    for (const [domain, stat] of Object.entries(p.deltas ?? {})) {
+      deltas[domain] = { ...stat };
+    }
+    out[dateKey] = {
+      date: p.date,
+      deltas,
+      hourly_study_sec: { ...(p.hourly_study_sec ?? {}) },
+      hourly_dist_sec: { ...(p.hourly_dist_sec ?? {}) },
+      blocked_attempts: p.blocked_attempts ?? 0,
+      bypasses: p.bypasses ?? 0,
+      bypass_logs: (p.bypass_logs ?? []).map((log) => ({ ...log })),
+    };
+  }
+  return out;
+}
+
+function subtractPendingDelta(
+  current: PendingDeltas | undefined,
+  sent: PendingDeltas
+): PendingDeltas | undefined {
+  if (!current) return undefined;
+
+  const nextDeltas: PendingDeltas["deltas"] = {};
+  for (const [domain, curStat] of Object.entries(current.deltas ?? {})) {
+    const sentStat = sent.deltas?.[domain];
+    if (!sentStat) {
+      nextDeltas[domain] = { ...curStat };
+      continue;
+    }
+    const seconds = Math.max(0, curStat.seconds - sentStat.seconds);
+    const visits = Math.max(0, curStat.visits - sentStat.visits);
+    const blocked = Math.max(0, curStat.blocked - sentStat.blocked);
+    if (seconds > 0 || visits > 0 || blocked > 0) {
+      nextDeltas[domain] = {
+        category: curStat.category,
+        seconds,
+        visits,
+        blocked,
+      };
+    }
+  }
+
+  const subtractHourly = (
+    curMap: Record<string, number> | undefined,
+    sentMap: Record<string, number> | undefined
+  ): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const [hour, curSec] of Object.entries(curMap ?? {})) {
+      const rem = Math.max(0, curSec - (sentMap?.[hour] ?? 0));
+      if (rem > 0) out[hour] = rem;
+    }
+    return out;
+  };
+
+  const nextHourlyStudy = subtractHourly(current.hourly_study_sec, sent.hourly_study_sec);
+  const nextHourlyDist = subtractHourly(current.hourly_dist_sec, sent.hourly_dist_sec);
+  const nextBlockedAttempts = Math.max(
+    0,
+    (current.blocked_attempts ?? 0) - (sent.blocked_attempts ?? 0)
+  );
+  const nextBypasses = Math.max(0, (current.bypasses ?? 0) - (sent.bypasses ?? 0));
+
+  const sentLogCounts = new Map<string, number>();
+  for (const log of sent.bypass_logs ?? []) {
+    const key = `${log.at}|${log.domain}|${log.min}|${log.reason}`;
+    sentLogCounts.set(key, (sentLogCounts.get(key) ?? 0) + 1);
+  }
+  const nextBypassLogs = (current.bypass_logs ?? []).filter((log) => {
+    const key = `${log.at}|${log.domain}|${log.min}|${log.reason}`;
+    const count = sentLogCounts.get(key) ?? 0;
+    if (count > 0) {
+      sentLogCounts.set(key, count - 1);
+      return false;
+    }
+    return true;
+  });
+
+  const isEmpty =
+    Object.keys(nextDeltas).length === 0 &&
+    Object.keys(nextHourlyStudy).length === 0 &&
+    Object.keys(nextHourlyDist).length === 0 &&
+    nextBlockedAttempts === 0 &&
+    nextBypasses === 0 &&
+    nextBypassLogs.length === 0;
+
+  if (isEmpty) return undefined;
+
+  return {
+    date: current.date,
+    deltas: nextDeltas,
+    hourly_study_sec: nextHourlyStudy,
+    hourly_dist_sec: nextHourlyDist,
+    blocked_attempts: nextBlockedAttempts,
+    bypasses: nextBypasses,
+    bypass_logs: nextBypassLogs,
+  };
+}
+
+async function syncWithRelay(
+  api: ExtensionApi,
+  force = false,
+  options: { inspectActiveTab?: boolean; countVisitIfNew?: boolean } = {}
+): Promise<{ state: StoredRuntimeState; nowMs: number }> {
+  return await withSyncLock(async () => {
+    // Lock #1: snapshot pending deltas and settings quickly without holding lock across network I/O.
+    const pre = await withLock(async () => {
+      const nowMs = Date.now();
+      const state = await loadRuntimeState(api, nowMs);
+      if (!force && !state.settings.syncEnabled) {
+        if (options.inspectActiveTab) {
+          const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+          await inspectAndTrackTab(api, state, activeTab, nowMs, {
+            countVisitIfNew: options.countVisitIfNew,
+          });
+          await refreshEnforcement(api, state, nowMs);
+          await saveRuntimeState(api, state);
+        }
+        return { skip: true as const, state, nowMs };
+      }
+
+      flushActiveSessionInState(state, nowMs);
+      await saveRuntimeState(api, state);
+
+      return {
+        skip: false as const,
+        nowMs,
+        relayUrl: state.settings.relayUrl,
+        relayToken: state.settings.relayToken,
+        browser: detectBrowser(api),
+        pendingSnapshot: clonePendingDeltasMap(state.pendingDeltas),
+        configUpdatedAt: state.configUpdatedAt,
+        configPayload: state.configDirty
+          ? toBrowserFocusConfig(
+              state.settings,
+              state.configUpdatedAt || new Date(nowMs).toISOString()
+            )
+          : undefined,
+      };
+    });
+
+    if (pre.skip) {
+      return { state: pre.state, nowMs: pre.nowMs };
+    }
+
+    // Unlocked network I/O: push pending usage snapshots and fetch relay status.
+    const pendingDates = Object.keys(pre.pendingSnapshot).sort();
+    const succeededDates: string[] = [];
+    let configSent = false;
+    let configServerUpdatedAt = "";
+    let pushFailed = false;
+    let pushError = "";
+
+    for (const dateKey of pendingDates) {
+      const delta = pre.pendingSnapshot[dateKey];
+      if (!delta) continue;
+      const includeConfig = Boolean(pre.configPayload && !configSent);
+      const pushRes = await pushBrowserUsage(pre.relayUrl, pre.relayToken, {
+        browser: pre.browser,
+        date: delta.date,
+        deltas: delta.deltas,
+        hourly_study_sec: delta.hourly_study_sec,
+        hourly_dist_sec: delta.hourly_dist_sec,
+        blocked_attempts: delta.blocked_attempts,
+        bypasses: delta.bypasses,
+        bypass_logs: delta.bypass_logs,
+        ...(includeConfig ? { config: pre.configPayload } : {}),
+      });
+      if (!pushRes.ok) {
+        pushError = pushRes.error;
+        pushFailed = true;
+        break;
+      }
+      succeededDates.push(dateKey);
+      if (includeConfig) {
+        configSent = true;
+        configServerUpdatedAt =
+          pushRes.data.config?.updated_at ?? pre.configUpdatedAt ?? "";
+      }
+    }
+
+    if (!pushFailed && pre.configPayload && !configSent) {
+      const pushRes = await pushBrowserUsage(pre.relayUrl, pre.relayToken, {
+        browser: pre.browser,
+        config: pre.configPayload,
+      });
+      if (!pushRes.ok) {
+        pushError = pushRes.error;
+      } else {
+        configSent = true;
+        configServerUpdatedAt =
+          pushRes.data.config?.updated_at ?? pre.configUpdatedAt ?? "";
+      }
+    }
+
+    const statusRes = await fetchRelayStatus(pre.relayUrl, pre.relayToken);
+
+    // Lock #2: subtract only the exact synced deltas and apply fresh relay state.
+    return await withLock(async () => {
+      const finishNowMs = Date.now();
+      const freshState = await loadRuntimeState(api, finishNowMs);
+
+      for (const dateKey of succeededDates) {
+        const sent = pre.pendingSnapshot[dateKey];
+        if (!sent) continue;
+        const remaining = subtractPendingDelta(freshState.pendingDeltas[dateKey], sent);
+        if (remaining) {
+          freshState.pendingDeltas[dateKey] = remaining;
+        } else {
+          delete freshState.pendingDeltas[dateKey];
+        }
+      }
+
+      if (
+        configSent &&
+        freshState.configDirty &&
+        freshState.configUpdatedAt === pre.configUpdatedAt
+      ) {
+        freshState.configDirty = false;
+        freshState.serverConfigAppliedAt = configServerUpdatedAt;
+      }
+
+      if (!statusRes.ok) {
+        freshState.lastSyncError = pushError || statusRes.error;
+      } else {
+        freshState.relayStatus = statusRes.data;
+        freshState.lastSyncAtMs = finishNowMs;
+        freshState.lastSyncError = pushError || "";
+
+        const fc = statusRes.data.focus_config;
+        if (fc && shouldAdoptServerConfig(freshState, fc.updated_at)) {
+          if (VALID_MODES.has(fc.mode)) {
+            freshState.settings.mode = fc.mode;
+          }
+          freshState.settings.customBlocklist = normalizeDomainList(fc.blocklist);
+          freshState.settings.customAllowlist = normalizeDomainList(fc.allowlist);
+          freshState.settings.blockYTShorts = Boolean(fc.block_yt_shorts);
+          freshState.settings.blockYouTubeAll = Boolean(fc.block_youtube_all);
+          freshState.serverConfigAppliedAt = fc.updated_at ?? "";
+        }
+      }
+
+      if (options.inspectActiveTab) {
+        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+        await inspectAndTrackTab(api, freshState, activeTab, finishNowMs, {
+          countVisitIfNew: options.countVisitIfNew,
+        });
+      }
+      await refreshEnforcement(api, freshState, finishNowMs);
+      await saveRuntimeState(api, freshState);
+      return { state: freshState, nowMs: finishNowMs };
+    });
+  });
+}
+
+async function resolveTabForState(
+  api: ExtensionApi,
+  tabId?: number
+): Promise<ExtensionTab | null> {
+  if (typeof tabId === "number" && api.tabs.get) {
+    try {
+      return await api.tabs.get(tabId);
+    } catch {
+      // Fall back to active tab lookup if tabId no longer exists.
+    }
+  }
+  return await getActiveFocusedTab(api, { requireFocused: false });
+}
+
+async function buildPopupState(
+  api: ExtensionApi,
+  state: StoredRuntimeState,
+  nowMs: number,
+  tabId?: number,
+  fromIncognito = false,
+  includeToken = false
+): Promise<PopupStateResponse> {
+  const tab = fromIncognito ? null : await resolveTabForState(api, tabId);
+  const activeTabDomain = tab && !tab.incognito ? extractDomain(tab.url) : null;
+  const activeTabCategory = activeTabDomain
+    ? classifyDomain(activeTabDomain, state.settings)
+    : null;
+  const focusActiveNow = isFocusActiveNow(state.settings, state.relayStatus, nowMs);
+  const safeSettings: ExtensionSettings = includeToken
+    ? state.settings
+    : { ...state.settings, relayToken: "" };
+
+  return {
+    ok: true,
+    browser: detectBrowser(api),
+    settings: safeSettings,
+    relay: state.relayStatus,
+    focusActiveNow,
+    activeTabDomain,
+    activeTabCategory,
+    todayInsights: computeInsights(state.localDays, nowMs),
+    activeBypasses: state.activeBypasses,
+    lastBlockedDomain: fromIncognito ? null : state.lastBlockedDomain,
+    lastSyncAtMs: state.lastSyncAtMs,
+    lastSyncError: state.lastSyncError,
+    incognitoTab: fromIncognito,
+  };
+}
+
+function markConfigDirty(state: StoredRuntimeState, nowMs: number): void {
+  state.configDirty = true;
+  state.configUpdatedAt = new Date(nowMs).toISOString();
+}
+
+function fireBackgroundSync(api: ExtensionApi): void {
+  void syncWithRelay(api, false, { inspectActiveTab: false });
+}
+
+async function handleMessage(
+  api: ExtensionApi,
+  msg: ExtMessage,
+  sender?: ExtensionMessageSender
+): Promise<PopupStateResponse | TestConnectionResponse | ErrorResponse> {
+  if (!msg || typeof msg !== "object" || !("type" in msg)) {
+    return { ok: false, error: "Invalid message" };
+  }
+
+  if (msg.type === "TEST_CONNECTION") {
+    const start = Date.now();
+    const res = await fetchRelayStatus(msg.relayUrl, msg.relayToken);
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    return {
+      ok: true,
+      relay: res.data,
+      latencyMs: Math.max(0, Date.now() - start),
+    };
+  }
+
+  const fromIncognito = Boolean(sender?.tab?.incognito);
+
+  if (msg.type === "SYNC_NOW") {
+    const { state, nowMs } = await syncWithRelay(api, true, { inspectActiveTab: true });
+    const popupState = await buildPopupState(api, state, nowMs, undefined, fromIncognito);
+    return state.lastSyncError
+      ? { ...popupState, error: state.lastSyncError }
+      : popupState;
+  }
+
+  if (msg.type === "UPDATE_SETTINGS") {
+    const pre = await withLock(async () => {
+      const nowMs = Date.now();
+      const state = await loadRuntimeState(api, nowMs);
+      const nextSettings = normalizeSettings({
+        ...state.settings,
+        ...msg.patch,
+      });
+      const rulesChanged =
+        nextSettings.mode !== state.settings.mode ||
+        nextSettings.blockYTShorts !== state.settings.blockYTShorts ||
+        nextSettings.blockYouTubeAll !== state.settings.blockYouTubeAll ||
+        JSON.stringify(nextSettings.customBlocklist) !==
+          JSON.stringify(state.settings.customBlocklist) ||
+        JSON.stringify(nextSettings.customAllowlist) !==
+          JSON.stringify(state.settings.customAllowlist);
+
+      state.settings = nextSettings;
+      if (rulesChanged) {
+        markConfigDirty(state, nowMs);
+      }
+      const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+      await inspectAndTrackTab(api, state, activeTab, nowMs);
+      await refreshEnforcement(api, state, nowMs);
+      await saveRuntimeState(api, state);
+      return {
+        shouldSync: state.settings.syncEnabled,
+        popupState: state.settings.syncEnabled
+          ? null
+          : await buildPopupState(api, state, nowMs, undefined, fromIncognito),
+      };
+    });
+
+    if (!pre.shouldSync && pre.popupState) {
+      return pre.popupState;
+    }
+    const { state, nowMs } = await syncWithRelay(api, false, { inspectActiveTab: true });
+    return await buildPopupState(api, state, nowMs, undefined, fromIncognito);
+  }
+
+  return await withLock(async () => {
+    const nowMs = Date.now();
+    const state = await loadRuntimeState(api, nowMs);
+
+    switch (msg.type) {
+      case "GET_STATE": {
+        flushActiveSessionInState(state, nowMs);
+        await saveRuntimeState(api, state);
+        return await buildPopupState(
+          api,
+          state,
+          nowMs,
+          msg.tabId,
+          fromIncognito,
+          Boolean(msg.includeToken)
+        );
+      }
+
+      case "SET_MODE": {
+        if (!VALID_MODES.has(msg.mode)) {
+          return { ok: false, error: "Invalid focus mode" };
+        }
+        state.settings.mode = msg.mode;
+        state.settings.pauseUntilMs = 0;
+        if (api.alarms?.clear) {
+          await api.alarms.clear(ALARM_PAUSE);
+        }
+        markConfigDirty(state, nowMs);
+        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+        await inspectAndTrackTab(api, state, activeTab, nowMs);
+        await refreshEnforcement(api, state, nowMs);
+        await saveRuntimeState(api, state);
+        if (state.settings.syncEnabled) {
+          fireBackgroundSync(api);
+        }
+        return await buildPopupState(api, state, nowMs);
+      }
+
+      case "PAUSE_GUARD": {
+        const mins = Number(msg.minutes);
+        if (Number.isFinite(mins) && mins > 0) {
+          const clamped = Math.min(240, Math.max(1, Math.round(mins)));
+          const untilMs = nowMs + clamped * 60_000;
+          state.settings.pauseUntilMs = untilMs;
+          if (api.alarms?.create) {
+            await api.alarms.create(ALARM_PAUSE, { when: untilMs });
+          }
+        } else {
+          state.settings.pauseUntilMs = 0;
+          if (api.alarms?.clear) {
+            await api.alarms.clear(ALARM_PAUSE);
+          }
+          const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+          await inspectAndTrackTab(api, state, activeTab, nowMs);
+        }
+        await refreshEnforcement(api, state, nowMs);
+        await saveRuntimeState(api, state);
+        return await buildPopupState(api, state, nowMs);
+      }
+
+      case "QUICK_DOMAIN_ACTION": {
+        const domain = normalizeDomainPattern(msg.domain);
+        if (!domain) {
+          return { ok: false, error: "Invalid domain" };
+        }
+        if (msg.action === "block") {
+          state.settings.customAllowlist = state.settings.customAllowlist.filter(
+            (d) => d !== domain
+          );
+          if (!state.settings.customBlocklist.includes(domain)) {
+            state.settings.customBlocklist = [...state.settings.customBlocklist, domain];
+          }
+        } else if (msg.action === "allow") {
+          state.settings.customBlocklist = state.settings.customBlocklist.filter(
+            (d) => d !== domain
+          );
+          if (!state.settings.customAllowlist.includes(domain)) {
+            state.settings.customAllowlist = [...state.settings.customAllowlist, domain];
+          }
+        } else if (msg.action === "reset") {
+          state.settings.customBlocklist = state.settings.customBlocklist.filter(
+            (d) => d !== domain
+          );
+          state.settings.customAllowlist = state.settings.customAllowlist.filter(
+            (d) => d !== domain
+          );
+        }
+        markConfigDirty(state, nowMs);
+        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+        await inspectAndTrackTab(api, state, activeTab, nowMs);
+        await refreshEnforcement(api, state, nowMs);
+        await saveRuntimeState(api, state);
+        if (state.settings.syncEnabled) {
+          fireBackgroundSync(api);
+        }
+        return await buildPopupState(api, state, nowMs);
+      }
+
+      case "GRANT_BYPASS": {
+        const domain = normalizeDomainPattern(msg.domain);
+        if (!domain) {
+          return { ok: false, error: "Invalid domain for bypass" };
+        }
+        const reason = typeof msg.reason === "string" ? msg.reason.trim() : "";
+        if (reason.length < 3) {
+          return {
+            ok: false,
+            error: "Please enter a brief study reason (at least 3 characters)",
+          };
+        }
+        const minutes = Math.min(60, Math.max(1, Math.round(Number(msg.minutes) || 5)));
+        const expiresAtMs = nowMs + minutes * 60_000;
+
+        if (fromIncognito) {
+          const hasDnr = Boolean(
+            api.declarativeNetRequest?.getDynamicRules &&
+              api.declarativeNetRequest?.updateDynamicRules
+          );
+          if (
+            hasDnr &&
+            isDomainCoveredByDnr(
+              domain,
+              state.settings,
+              state.relayStatus,
+              state.activeBypasses,
+              nowMs
+            )
+          ) {
+            return {
+              ok: false,
+              error: "Temporary passes are disabled in private windows to keep browsing private",
+            };
+          }
+          grantEphemeralIncognitoBypass(sender?.tab?.id, domain, expiresAtMs);
+          return await buildPopupState(api, state, nowMs, undefined, true);
+        }
+
+        state.activeBypasses = [
+          ...state.activeBypasses.filter((b) => b.domain !== domain),
+          { domain, expiresAtMs, reason: reason.slice(0, 120) },
+        ];
+        if (api.alarms?.create) {
+          await api.alarms.create(`${ALARM_BYPASS_PREFIX}${domain}`, { when: expiresAtMs });
+        }
+        const bypassLogRes = recordDomainBypass(
+          state.localDays,
+          state.pendingDeltas,
+          domain,
+          reason,
+          minutes,
+          detectBrowser(api),
+          nowMs,
+          state.settings
+        );
+        state.localDays = bypassLogRes.localDays;
+        state.pendingDeltas = bypassLogRes.pendingDeltas;
+        await refreshEnforcement(api, state, nowMs);
+        await saveRuntimeState(api, state);
+        if (state.settings.syncEnabled) {
+          fireBackgroundSync(api);
+        }
+        return await buildPopupState(api, state, nowMs);
+      }
+
+      case "CLEAR_LOCAL_DATA": {
+        state.localDays = {};
+        state.pendingDeltas = {};
+        state.activeBypasses = [];
+        state.lastBlockedDomain = null;
+        state.activeSession = null;
+        await refreshEnforcement(api, state, nowMs);
+        await saveRuntimeState(api, state);
+        return await buildPopupState(api, state, nowMs);
+      }
+
+      default:
+        return { ok: false, error: "Unknown message type" };
+    }
+  });
+}
+
+async function handleNavigationUrl(
+  api: ExtensionApi,
+  tabId: number,
+  url: string | undefined,
+  tab: ExtensionTab,
+  isUrlChange: boolean
+): Promise<void> {
+  if (!url) return;
+  const blockedBase = api.runtime.getURL(BLOCKED_PATH);
+  await withLock(async () => {
+    const nowMs = Date.now();
+    const state = await loadRuntimeState(api, nowMs);
+
+    if (url.startsWith(blockedBase)) {
+      if (isUrlChange && !tab.incognito) {
+        try {
+          const parsed = new URL(url);
+          if (parsed.searchParams.get("src") !== "bg") {
+            const domain = normalizeDomainPattern(parsed.searchParams.get("domain"));
+            if (domain && !isDomainIgnored(domain, state.settings)) {
+              state.lastBlockedDomain = domain;
+              const blockedRes = recordDomainBlocked(
+                state.localDays,
+                state.pendingDeltas,
+                domain,
+                state.settings,
+                nowMs
+              );
+              state.localDays = blockedRes.localDays;
+              state.pendingDeltas = blockedRes.pendingDeltas;
+            }
+          }
+        } catch {
+          // Ignore malformed blocked URL params.
+        }
+      }
+      if (state.activeSession?.tabId === tabId) {
+        flushActiveSessionInState(state, nowMs);
+        state.activeSession = null;
+      }
+      await saveRuntimeState(api, state);
+      await updateBadge(api, state, nowMs);
+      return;
+    }
+
+    const navDomain = extractDomain(url);
+    if (navDomain && isDomainIgnored(navDomain, state.settings)) {
+      if (state.activeSession?.tabId === tabId) {
+        flushActiveSessionInState(state, nowMs);
+        state.activeSession = null;
+      }
+      await saveRuntimeState(api, state);
+      await updateBadge(api, state, nowMs);
+      return;
+    }
+
+    if (tab.active && !tab.incognito) {
+      await inspectAndTrackTab(api, state, { ...tab, id: tabId, url }, nowMs, {
+        countVisitIfNew: true,
+      });
+    } else if (!(tab.incognito && hasEphemeralIncognitoBypass(tabId, navDomain, nowMs))) {
+      const decision = evaluateBlock(
+        url,
+        state.settings,
+        state.relayStatus,
+        state.activeBypasses,
+        nowMs
+      );
+      if (decision.blocked && decision.domain) {
+        await redirectTabToBlocked(
+          api,
+          state,
+          { ...tab, id: tabId, url },
+          decision.domain,
+          decision.reason,
+          nowMs
+        );
+      }
+    }
+
+    await saveRuntimeState(api, state);
+    await updateBadge(api, state, nowMs);
+  });
+}
+
+export function registerBackgroundListeners(api: ExtensionApi): void {
+  api.runtime.onInstalled?.addListener(() => {
+    void (async () => {
+      await withLock(async () => {
+        await ensureAlarms(api);
+      });
+      await syncWithRelay(api, false, { inspectActiveTab: true, countVisitIfNew: true });
+    })();
+  });
+
+  api.runtime.onStartup?.addListener(() => {
+    void (async () => {
+      await withLock(async () => {
+        const nowMs = Date.now();
+        const state = await loadRuntimeState(api, nowMs);
+        state.activeSession = null;
+        await ensureAlarms(api);
+        await saveRuntimeState(api, state);
+      });
+      await syncWithRelay(api, false, { inspectActiveTab: true, countVisitIfNew: true });
+    })();
+  });
+
+  api.alarms?.onAlarm?.addListener((alarm) => {
+    if (alarm.name === ALARM_SYNC) {
+      void (async () => {
+        await withLock(async () => {
+          await ensureAlarms(api);
+        });
+        await syncWithRelay(api, false, { inspectActiveTab: true });
+      })();
+      return;
+    }
+
+    void withLock(async () => {
+      const nowMs = Date.now();
+      const state = await loadRuntimeState(api, nowMs);
+      await ensureAlarms(api);
+
+      if (alarm.name === ALARM_TICK) {
+        if (api.idle?.queryState) {
+          try {
+            state.idleState = await api.idle.queryState(60);
+          } catch {
+            // Keep existing idleState on failure.
+          }
+        }
+        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+        await inspectAndTrackTab(api, state, activeTab, nowMs);
+        await refreshEnforcement(api, state, nowMs);
+      } else if (alarm.name === ALARM_PAUSE || alarm.name.startsWith(ALARM_BYPASS_PREFIX)) {
+        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+        await inspectAndTrackTab(api, state, activeTab, nowMs);
+        await refreshEnforcement(api, state, nowMs);
+      }
+
+      await saveRuntimeState(api, state);
+    });
+  });
+
+  api.tabs.onActivated?.addListener((activeInfo) => {
+    void withLock(async () => {
+      const nowMs = Date.now();
+      const state = await loadRuntimeState(api, nowMs);
+      let tab: ExtensionTab | null = null;
+      if (api.tabs.get) {
+        try {
+          tab = await api.tabs.get(activeInfo.tabId);
+        } catch {
+          tab = null;
+        }
+      }
+      if (!tab) {
+        tab = await getActiveFocusedTab(api, { requireFocused: false });
+      }
+      await inspectAndTrackTab(api, state, tab, nowMs, { countVisitIfNew: true });
+      await saveRuntimeState(api, state);
+      await updateBadge(api, state, nowMs);
+    });
+  });
+
+  api.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
+    const isUrlChange = Boolean(changeInfo.url);
+    const targetUrl = changeInfo.url ?? (changeInfo.status === "complete" ? tab.url : undefined);
+    if (!targetUrl) return;
+    void handleNavigationUrl(api, tabId, targetUrl, tab, isUrlChange);
+  });
+
+  api.windows?.onFocusChanged?.addListener((windowId) => {
+    void withLock(async () => {
+      const nowMs = Date.now();
+      const state = await loadRuntimeState(api, nowMs);
+      const noneId = api.windows?.WINDOW_ID_NONE ?? -1;
+      if (windowId === noneId) {
+        flushActiveSessionInState(state, nowMs);
+        state.activeSession = null;
+      } else {
+        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+        await inspectAndTrackTab(api, state, activeTab, nowMs, { countVisitIfNew: true });
+      }
+      await saveRuntimeState(api, state);
+    });
+  });
+
+  if (api.idle?.onStateChanged) {
+    api.idle.setDetectionInterval?.(60);
+    api.idle.onStateChanged.addListener((newState) => {
+      void withLock(async () => {
+        const nowMs = Date.now();
+        const state = await loadRuntimeState(api, nowMs);
+        state.idleState = newState;
+        if (newState === "idle" || newState === "locked") {
+          flushActiveSessionInState(state, nowMs);
+          state.activeSession = null;
+        } else {
+          const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+          await inspectAndTrackTab(api, state, activeTab, nowMs);
+        }
+        await saveRuntimeState(api, state);
+      });
+    });
+  }
+
+  api.runtime.onMessage?.addListener((rawMsg, sender, sendResponse) => {
+    void (async () => {
+      try {
+        const response = await handleMessage(api, rawMsg as ExtMessage, sender);
+        sendResponse(response);
+      } catch (err) {
+        sendResponse({
+          ok: false,
+          error: err instanceof Error ? err.message : "Background handler failed",
+        });
+      }
+    })();
+    return true;
+  });
+}
+
+const extensionApi = getExtensionApi();
+if (extensionApi) {
+  registerBackgroundListeners(extensionApi);
+}

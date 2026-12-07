@@ -186,11 +186,42 @@ func (s *Server) saveGradesFromCourses(list []map[string]any) {
 		return
 	}
 	now := s.now()
+	replanned := false
 	if _, _, err := s.store.Update(func(st *State) error {
+		prev := make(map[string]float64, len(st.Grades))
+		for _, g := range st.Grades {
+			if g.Score != nil {
+				prev[normCourseName(g.Course)] = *g.Score
+			}
+		}
 		st.Grades = recordGrades(st.Grades, fresh, now)
+		changed := false
+		for _, g := range st.Grades {
+			if g.Score == nil || g.Ignore {
+				continue
+			}
+			old, existed := prev[normCourseName(g.Course)]
+			if !existed || math.Abs(old-*g.Score) >= 0.1 {
+				changed = true
+				break
+			}
+		}
+		if changed {
+			for _, f := range courseGradeFocusMap(st, now) {
+				if f.Gap >= 2 || f.Trend <= -2 || f.Boost > 1 {
+					st.Meta.NeedsReplan = true // the page re-plans on next open; a Pi-side re-plan would be reshuffled again
+					replanned = true
+					break
+				}
+			}
+		}
 		return nil
 	}); err == nil {
-		s.store.LogAudit("relay", "grades", fmt.Sprintf("saved %d course grades", len(fresh)))
+		msg := fmt.Sprintf("saved %d course grades", len(fresh))
+		if replanned {
+			msg += " and flagged a re-plan"
+		}
+		s.store.LogAudit("relay", "grades", msg)
 	}
 }
 

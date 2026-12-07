@@ -63,6 +63,55 @@ export function isPianoItem(item: { title: string; course?: string }): boolean {
   return /\bpiano\b/i.test(`${item.course ?? ""} ${item.title}`);
 }
 
+export function isThinkAcademyOrAIME(item: { bucket?: string; course?: string; title?: string }): boolean {
+  if (item.bucket === "AIME" || item.course === "AIME") return true;
+  return /\bthink\s*academy\b|\baime\b/i.test(`${item.course ?? ""} ${item.title ?? ""}`);
+}
+
+function dayNumber(day: string): number {
+  const [y, m, d] = day.split("-").map(Number);
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+}
+
+/** True when `day` is distinct from `usedDays` and spaced at least `minGapDays` calendar days apart. */
+export function aimeGapOk(day: string, usedDays: Set<string>, minGapDays: number): boolean {
+  if (usedDays.has(day)) return false;
+  if (minGapDays <= 1) return true;
+  const target = dayNumber(day);
+  for (const used of usedDays) {
+    if (Math.abs(target - dayNumber(used)) < minGapDays) return false;
+  }
+  return true;
+}
+
+function splitAimeSessions(minutes: number, blockMin: number, minBlockMin: number): number[] {
+  const mins = Math.round(minutes);
+  if (mins <= 120) {
+    const first = Math.ceil(mins / 2 / 5) * 5;
+    const second = mins - first;
+    if (first >= minBlockMin && second >= minBlockMin && first <= 60 && second <= 60) {
+      return [first, second];
+    }
+  }
+  return splitChunks(mins, Math.max(blockMin, 45), minBlockMin);
+}
+
+export const HIDDEN_HOLD_RE = /^((skipped|removed) block|late start)$/i;
+export function isHiddenHold(f: { kind: string; title: string }): boolean {
+  return f.kind === "blackout" && HIDDEN_HOLD_RE.test(f.title.trim());
+}
+
+/** Holds created only by older remove/skip block actions — never allowed to swallow free time. */
+export const SLOT_HOLD_RE = /^(skipped|removed) block$/i;
+export function isSlotHold(f: { kind: string; title: string }): boolean {
+  return f.kind === "blackout" && SLOT_HOLD_RE.test(f.title.trim());
+}
+
+/** Non-hard buffers (dinner, after-school decompress, event prep) that act as overridable recommendations. */
+export function isRecommendationSpan(f: { kind: string }): boolean {
+  return f.kind === "dinner" || f.kind === "buffer" || f.kind === "prep";
+}
+
 /** Sleep cutoff in minutes. A cutoff after midnight ("00:30") would empty the whole day, so the
  *  planner caps it at midnight (it plans one calendar day at a time). */
 export const sleepMin = (r: Rules): number => { const m = hm(r.sleep_cutoff || "22:30"); return m < 12 * 60 ? 24 * 60 : m; };
@@ -110,11 +159,13 @@ function quietRanges(r: Rules, day: Date): [Date, Date][] {
   return list.map((x) => { const [a, b] = x.split("-"); return [atMin(day, hm(a)), atMin(day, hm(b))] as [Date, Date]; });
 }
 
-export function freeIntervals(r: Rules, day: Date, events: CalEvent[], busy: [Date, Date][], now?: Date): Interval[] {
+export function freeIntervals(r: Rules, day: Date, events: CalEvent[], busy: [Date, Date][], now?: Date,
+  opts?: { includeSoftBuffers?: boolean }): Interval[] {
   if ((r.rest_days ?? []).includes(isoDow(day))) return [];
   const [ws, we] = studyWindow(r, day);
   let pieces: [Date, Date][] = [[ws, we]];
-  const blockers: [Date, Date][] = fixedSpans(r, day, events).map((f) => [f.s, f.e] as [Date, Date]).concat(busy);
+  const spans = fixedSpans(r, day, events).filter((f) => !isSlotHold(f) && !(opts?.includeSoftBuffers && isRecommendationSpan(f)));
+  const blockers: [Date, Date][] = spans.map((f) => [f.s, f.e] as [Date, Date]).concat(busy);
   if (now && fmtDate(now) === fmtDate(day)) {
     const rounded = new Date(Math.ceil(now.getTime() / 300000) * 300000);
     blockers.push([startOfDay(day), rounded]);
@@ -128,7 +179,7 @@ export function freeIntervals(r: Rules, day: Date, events: CalEvent[], busy: [Da
     }
     pieces = next;
   }
-  const q = quietRanges(r, day);
+  const q = opts?.includeSoftBuffers ? [] : quietRanges(r, day);
   return pieces.sort((a, b) => a[0].getTime() - b[0].getTime())
     .filter(([s, e]) => minutesBetween(s, e) >= r.min_block_min)
     .map(([s, e]) => ({ s, e, quiet: q, pace: 1 }));
@@ -174,7 +225,8 @@ class Pool {
     return { s, e, quiet };
   }
 
-  take(days: string[], minutes: number, deadline: Date | null, preferQuiet: boolean | null, usePace = false, windows?: ("morning" | "afternoon" | "evening")[]):
+  take(days: string[], minutes: number, deadline: Date | null, preferQuiet: boolean | null, usePace = false,
+    windows?: ("morning" | "afternoon" | "evening")[], requireFull = false):
     { s: Date; e: Date; quiet: boolean } | null {
     const mb = this.minBlock;
     const ranges = windows?.length ? windows.map((w) => WINDOW[w]) : [[0, 24 * 60] as const];
@@ -187,7 +239,7 @@ class Pool {
         let dur = Math.min(minutes, avail);
         if (usePace && iv.pace > 1.3 && dur > 30) dur = 30; // CfC expects a slow slot: shorter block
         if (dur < minutes && minutes - dur < mb) dur = minutes - mb;
-        if (dur >= Math.min(minutes, mb)) cands.push({ iv, s, dur });
+        if (dur >= (requireFull ? minutes : Math.min(minutes, mb))) cands.push({ iv, s, dur });
       }
       if (!cands.length) continue;
       const rank = (c: { iv: Interval; s: Date; dur: number }) => {
@@ -264,12 +316,35 @@ export function plan(state: State, now: Date,
   const horizonEnd = addDays(today, horizon);
 
   const pianoTaskIds = new Set(state.tasks.filter(isPianoItem).map((t) => t.id));
-  const kept = state.blocks.filter((b) => !(b.task_id && pianoTaskIds.has(b.task_id))
+  const taskById = new Map(state.tasks.map((t) => [t.id, t]));
+  // A future planned block only keeps its slot while its task still deserves the time: a task
+  // that is gone, finished, dismissed or moved to classwork frees the slot — even a locked one.
+  // Done blocks and time already past are always kept (history and the block under way).
+  const staleHold = (b: Block): boolean => {
+    if (!b.task_id || b.status !== "planned" || parseLocal(b.end) <= now) return false;
+    const t = taskById.get(b.task_id);
+    return !t || t.status !== "open" || t.work_mode === "classwork";
+  };
+  const kept = state.blocks.filter((b) => !(b.task_id && pianoTaskIds.has(b.task_id)) && !staleHold(b)
     && (b.status === "done" || b.locked || parseLocal(b.start) < now));
   const futureLocked = kept.filter((b) => b.status === "planned" && b.locked && parseLocal(b.start) >= now);
   const busy = new Map<string, [Date, Date][]>();
   const lockedTask = new Map<string, number>();
   const lockedBucketWeek = new Map<string, number>();
+  const aimeDaysUsed = new Set<string>();
+  const tier1AimeWeek = new Map<string, number>();
+  for (const b of kept) {
+    if (b.status === "missed") continue;
+    const t = b.task_id ? taskById.get(b.task_id) : undefined;
+    if (isThinkAcademyOrAIME(b) || (t && isThinkAcademyOrAIME(t))) {
+      const s = parseLocal(b.start), e = parseLocal(b.end);
+      aimeDaysUsed.add(b.date || fmtDate(s));
+      if (b.kind === "task") {
+        const wk = isoWeek(s);
+        tier1AimeWeek.set(wk, (tier1AimeWeek.get(wk) ?? 0) + minutesBetween(s, e));
+      }
+    }
+  }
   const brkMs = r.break_min * 60000;
   // a block already under way keeps its time: nothing new is planned on top of it
   for (const b of kept) {
@@ -324,7 +399,7 @@ export function plan(state: State, now: Date,
   const reqs: Req[] = [];
   for (const t of state.tasks) {
     if (isPianoItem(t)) continue;
-    if (t.status !== "open") continue;
+    if (t.status !== "open" || t.work_mode === "classwork") continue;
     let mins = effMinutes(t) - t.logged_minutes - (lockedTask.get(t.id) ?? 0);
     if (opts.pace && t.human_minutes == null) mins = Math.round((mins * opts.pace(now, t.task_type, mins, t.course)) / 5) * 5;
     const fb = t.human_minutes == null ? focusFor(focus, t.course)?.boost ?? 1 : 1;
@@ -355,34 +430,62 @@ export function plan(state: State, now: Date,
   const between = (a: Date, b: Date) => dayKeys.filter((_k, i) => days[i] >= startOfDay(a) && days[i] <= startOfDay(b));
 
   const placeTask = ({ t, mins, deadline, hard, due, urgent, preclear, late }: Req) => {
-    const chunks = splitChunks(mins, r.block_min, r.min_block_min);
+    const isAimeTask = isThinkAcademyOrAIME(t);
+    const isAimeHw = isAimeTask && mins >= 50;
+    const chunks = isAimeHw ? splitAimeSessions(mins, r.block_min, r.min_block_min) : splitChunks(mins, r.block_min, r.min_block_min);
     const weak = focusFor(focus, t.course)?.level === "focus";
     // a review waits until the day before it is due; a test gets one block a day, over more days
     const test = t.category === "test";
-    const first = t.review_gap && !late ? addDays(startOfDay(deadline), t.review_gap > 1 ? -1 : 0) : urgent ? today : t.category && MULTI_DAY.has(t.category)
+    const first = isAimeHw ? addDays(startOfDay(deadline), -Math.max(4, chunks.length * 2 + 1))
+      : t.review_gap && !late ? addDays(startOfDay(deadline), t.review_gap > 1 ? -1 : 0) : urgent ? today : t.category && MULTI_DAY.has(t.category)
       ? addDays(startOfDay(deadline), -((test ? chunks.length : Math.ceil(chunks.length / 2)) + 1 + (weak ? 1 : 0)))
       : addDays(startOfDay(deadline), weak ? -4 : -3);
     const window = between(first < today ? today : first, deadline);
     const prefer = t.cognitive_load >= 4 || weak ? true : (urgent ? null : false);
     let unplaced = 0;
     const title = t.course ? `${t.course}: ${t.title}` : t.title;
-    const put = (c: number, win: string[], dl: Date, useCaps: boolean): boolean => {
-      let got = null;
+    const takeFromPool = (daysPool: string[], c: number, dl: Date, useCaps: boolean, requireFull = false) => {
+      if (!daysPool.length) return null;
+      let g = null;
       if (useCaps) {
-        const spread = win.filter((d) => !MULTI_DAY.has(t.category) || (taskDay.get(`${t.id}|${d}`) ?? 0) < (test ? 1 : 2) * r.block_min);
-        got = pool.take(spread.filter((d) => (tier1Day.get(d) ?? 0) + c <= studyCap(r, d, dailyCap)), c, dl, prefer);
+        const spread = isAimeHw ? daysPool : daysPool.filter((d) => !MULTI_DAY.has(t.category) || (taskDay.get(`${t.id}|${d}`) ?? 0) < (test ? 1 : 2) * r.block_min);
+        g = pool.take(spread.filter((d) => (tier1Day.get(d) ?? 0) + c <= studyCap(r, d, dailyCap)), c, dl, prefer, false, undefined, requireFull);
         // a second sitting on the same day is worth less than a slightly fuller day (unless the student set that limit)
-        if (test) got ??= pool.take(spread.filter((d) => r.day_caps?.[d] == null || (tier1Day.get(d) ?? 0) + c <= r.day_caps[d]), c, dl, prefer);
+        if (test) g ??= pool.take(spread.filter((d) => r.day_caps?.[d] == null || (tier1Day.get(d) ?? 0) + c <= r.day_caps[d]), c, dl, prefer, false, undefined, requireFull);
       }
       // a day the student asked to keep light takes extra work only when nowhere else can
-      got ??= pool.take(win.filter((d) => r.day_caps?.[d] == null || (tier1Day.get(d) ?? 0) + c <= r.day_caps[d]), c, dl, prefer);
-      got ??= pool.take(win, c, dl, prefer);
+      g ??= pool.take(daysPool.filter((d) => r.day_caps?.[d] == null || (tier1Day.get(d) ?? 0) + c <= r.day_caps[d]), c, dl, prefer, false, undefined, requireFull);
+      g ??= pool.take(daysPool, c, dl, prefer, false, undefined, requireFull);
+      return g;
+    };
+    const put = (c: number, win: string[], dl: Date, useCaps: boolean): boolean => {
+      let got = null;
+      if (isAimeHw) {
+        const spaced = win.filter((d) => aimeGapOk(d, aimeDaysUsed, 2));
+        const distinct = win.filter((d) => aimeGapOk(d, aimeDaysUsed, 1));
+        const notThisTaskDay = win.filter((d) => (taskDay.get(`${t.id}|${d}`) ?? 0) === 0);
+        const allowSameDay = fmtDate(dl) === fmtDate(now) || late;
+        got = takeFromPool(spaced, c, dl, useCaps, true)
+          ?? takeFromPool(spaced, c, dl, useCaps, false)
+          ?? takeFromPool(distinct, c, dl, useCaps, true)
+          ?? takeFromPool(distinct, c, dl, useCaps, false)
+          ?? takeFromPool(notThisTaskDay, c, dl, useCaps, true)
+          ?? takeFromPool(notThisTaskDay, c, dl, useCaps, false)
+          ?? (allowSameDay ? (takeFromPool(win, c, dl, useCaps, true) ?? takeFromPool(win, c, dl, useCaps, false)) : null);
+      } else {
+        got = takeFromPool(win, c, dl, useCaps, false);
+      }
       if (!got) return false;
       const dur = minutesBetween(got.s, got.e);
       if (dur < c) chunks.unshift(c - dur);
       const d = fmtDate(got.s);
       tier1Day.set(d, (tier1Day.get(d) ?? 0) + dur);
       taskDay.set(`${t.id}|${d}`, (taskDay.get(`${t.id}|${d}`) ?? 0) + dur);
+      if (isAimeTask) {
+        aimeDaysUsed.add(d);
+        const wk = isoWeek(got.s);
+        tier1AimeWeek.set(wk, (tier1AimeWeek.get(wk) ?? 0) + dur);
+      }
       emit(got.s, got.e, got.quiet, { kind: "task", task_id: t.id, bucket: SCHOOL, title, load: t.cognitive_load });
       return true;
     };
@@ -441,6 +544,7 @@ export function plan(state: State, now: Date,
       const target = Math.round((b.target_hours * 60 * t2) / 5) * 5;
       let remaining = wk === thisWeek && b.week === thisWeek ? target - b.logged_minutes : target;
       remaining -= lockedBucketWeek.get(`${b.key}|${wk}`) ?? 0;
+      if (b.key === "AIME") remaining -= tier1AimeWeek.get(wk) ?? 0;
       const chunks = splitChunks(Math.max(0, remaining), r.block_min, r.min_block_min);
       if (!chunks.length) continue;
       // a session = up to two back-to-back blocks of the same goal (one sitting, one subject)
@@ -468,6 +572,7 @@ export function plan(state: State, now: Date,
       usedTime.set(k, usedTime.get(k)! + span(ses) + r.break_min);
       usedStudy.set(k, usedStudy.get(k)! + study(ses));
       subj.get(k)!.add(ses.b.key);
+      if (ses.b.key === "AIME") aimeDaysUsed.add(k);
       (queue.get(k) ?? queue.set(k, []).get(k)!).push(...ses.cs.map((c) => ({ b: ses.b, c })));
     };
     const pickDay = (ses: (typeof sessions)[number]) => {
@@ -478,6 +583,12 @@ export function plan(state: State, now: Date,
         (!allowed?.length || allowed.includes(isoDow(parseLocal(`${k}T12:00:00`))));
       const pick = (ok: (k: string) => boolean) =>
         elig.filter((k) => okDay(k) && fits(k) && ok(k)).sort((a, z) => load(a) - load(z) || a.localeCompare(z))[0];
+      if (ses.b.key === "AIME") {
+        return pick((d) => aimeGapOk(d, aimeDaysUsed, 2) && subj.get(d)!.size < maxSubj(d))
+          ?? pick((d) => aimeGapOk(d, aimeDaysUsed, 2))
+          ?? pick((d) => !aimeDaysUsed.has(d) && subj.get(d)!.size < maxSubj(d))
+          ?? pick((d) => !aimeDaysUsed.has(d));
+      }
       return pick((d) => !subj.get(d)!.has(ses.b.key) && subj.get(d)!.size < maxSubj(d))
         ?? pick((d) => subj.get(d)!.has(ses.b.key) || subj.get(d)!.size < maxSubj(d))
         ?? pick(() => true);
@@ -496,7 +607,9 @@ export function plan(state: State, now: Date,
     }
     let carry: { b: (typeof buckets)[number]; c: number }[] = [];
     for (const k of [...new Set([...queue.keys(), ...wdays.map(fmtDate)])].sort()) {
-      const items = carry.concat(queue.get(k) ?? []);
+      const queued = queue.get(k) ?? [];
+      const fromQueue = new Set(queued);
+      const items = carry.concat(queued);
       carry = [];
       if (!byDay.has(k)) continue;
       // One subject at a time (its blocks back to back): reviews first, then hardest goal.
@@ -506,8 +619,9 @@ export function plan(state: State, now: Date,
       const ordered = [...grouped.values()]
         .sort((a, z) => Number(!a[0].b.key.startsWith("REVIEW:")) - Number(!z[0].b.key.startsWith("REVIEW:")) || z[0].b.load - a[0].b.load)
         .flat();
-      for (const { b, c } of ordered) {
-        if (skipped(r, k, b.key)) { carry.push({ b, c }); continue; }
+      for (const item of ordered) {
+        const { b, c } = item;
+        if (skipped(r, k, b.key) || (b.key === "AIME" && !fromQueue.has(item) && aimeDaysUsed.has(k))) { carry.push({ b, c }); continue; }
         let left = c;
         while (left >= r.min_block_min) {
           const usedToday = tier1Day.get(k) ?? 0;
@@ -518,6 +632,7 @@ export function plan(state: State, now: Date,
           const placed = minutesBetween(got.s, got.e);
           left -= placed;
           tier1Day.set(k, usedToday + placed);
+          if (b.key === "AIME") aimeDaysUsed.add(k);
           emit(got.s, got.e, got.quiet, { kind: "bucket", bucket: b.key.startsWith("REVIEW:") ? SCHOOL : b.key, title: b.name, load: b.load });
         }
         if (left >= r.min_block_min) carry.push({ b, c: left });
@@ -538,6 +653,6 @@ export function validateBlock(r: Rules, events: CalEvent[], start: string, end: 
   if (e <= s || fmtDate(s) !== fmtDate(e)) return "block must start and end on the same day";
   const [ws, we] = studyWindow(r, s);
   if (s < ws || e > we) return "outside study hours (school or sleep cutoff)";
-  for (const f of fixedSpans(r, s, events)) if (s < f.e && e > f.s) return `overlaps protected block: ${f.title}`;
+  for (const f of fixedSpans(r, s, events)) if (!isHiddenHold(f) && s < f.e && e > f.s) return `overlaps protected block: ${f.title}`;
   return null;
 }

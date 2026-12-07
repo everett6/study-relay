@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -137,7 +138,7 @@ func TestMCPHandshake(t *testing.T) {
 			t.Fatal("schema must be an object")
 		}
 	}
-	want := "get_schedule_and_buckets,add_or_override_task,apply_event_override,control_study_timer,canvas_explore,get_grades,list_inbox,draft_email,get_week_overview,mark_task_done,manage_block,set_bucket_target,check_in_mood,get_momentum_and_sessions,update_rules_and_breaks,manage_research_milestone,plan_competition_goal,get_study_resources,get_counselor_digest,apply_school_preset,get_audit_log,approve_all,set_daily_habit,set_recurring_schedule,batch_update_schedule,replan_now,triage_canvas_opportunities,log_problem_set,get_next_problems,swap_block_focus,get_daily_briefing,get_planning_context,find_free_slots,reschedule_missed_blocks,search_tasks,delete_task_or_event,get_assignment_details"
+	want := "get_schedule_and_buckets,add_or_override_task,apply_event_override,control_study_timer,canvas_explore,get_grades,list_inbox,draft_email,get_week_overview,mark_task_done,manage_block,set_bucket_target,check_in_mood,get_momentum_and_sessions,update_rules_and_breaks,manage_research_milestone,plan_competition_goal,get_study_resources,get_counselor_digest,apply_school_preset,get_audit_log,approve_all,set_daily_habit,set_recurring_schedule,batch_update_schedule,replan_now,triage_canvas_opportunities,log_problem_set,get_next_problems,swap_block_focus,get_daily_briefing,get_planning_context,find_free_slots,reschedule_missed_blocks,search_tasks,delete_task_or_event,get_assignment_details,list_worksheets,read_worksheet,create_worksheet,assign_worksheet_task"
 	if strings.Join(names, ",") != want {
 		t.Fatalf("tools = %v", names)
 	}
@@ -1436,11 +1437,26 @@ func TestResetClearsUsageAndCorrections(t *testing.T) {
 	if _, err := s.store.db.Exec(`CREATE TABLE correction_history (id INTEGER); INSERT INTO llm_usage VALUES (NULL,1,'m','p',1,1,0,0,0,0)`); err != nil {
 		t.Fatal(err)
 	}
+	before, _, err := s.store.Update(func(st *State) error {
+		st.Tasks = append(st.Tasks, Task{ID: "t-old", Title: "old work"})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := s.store.Reset(); err != nil {
 		t.Fatal(err)
 	}
 	var n int
-	if err := s.store.db.QueryRow(`SELECT (SELECT COUNT(*) FROM llm_usage) + (SELECT COUNT(*) FROM state) + (SELECT COUNT(*) FROM sqlite_master WHERE name='correction_history')`).Scan(&n); err != nil || n != 0 {
+	if err := s.store.db.QueryRow(`SELECT (SELECT COUNT(*) FROM llm_usage) + (SELECT COUNT(*) FROM sqlite_master WHERE name='correction_history')`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("left %d, %v", n, err)
+	}
+	// the plan is emptied, and its version keeps counting up so an old copy can't come back
+	v, st, err := s.store.Get()
+	if err != nil || v <= before || len(st.Tasks) != 0 {
+		t.Fatalf("after reset: version %d (was %d), %d tasks, %v", v, before, len(st.Tasks), err)
+	}
+	if _, err := s.store.Put(before, &State{}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a save from before the reset got %v, want a conflict", err)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -69,6 +70,13 @@ type Server struct {
 	integPtr  atomic.Pointer[Integrations]
 	canvasURL atomic.Value // string; overrides cfg.CanvasBase
 	sending   sync.Map     // draft ids being emailed right now
+	// worksheetsDir is where the worksheet vault lives (empty in unit tests → temp dir).
+	worksheetsDir string
+	// driveSyncMu serialises 2-way Drive sync passes.
+	driveSyncMu sync.Mutex
+	// drivePushMu serialises Drive uploads; driveSyncedAt holds the last sync time per folder key ("" = whole pass).
+	drivePushMu   sync.Mutex
+	driveSyncedAt sync.Map
 }
 
 func (s *Server) integ() *Integrations { return s.integPtr.Load() }
@@ -141,6 +149,7 @@ func (s *Server) Routes() http.Handler {
 		httpError(w, http.StatusMethodNotAllowed, "use POST /mcp (or GET /mcp with Accept: text/event-stream, or GET /mcp/sse)")
 	}))
 	mux.HandleFunc("GET /api/canvas/explore", s.auth(s.exploreHTTP))
+	mux.HandleFunc("GET /api/lookup", s.auth(s.lookupHTTP))
 	mux.HandleFunc("GET /api/integrations", s.auth(s.integrationsHTTP))
 	mux.HandleFunc("GET /api/integrations/config", s.auth(s.getIntegrationsConfigHTTP))
 	mux.HandleFunc("POST /api/integrations/config", s.auth(s.saveIntegrationsConfigHTTP))
@@ -152,6 +161,16 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/llm/models", s.auth(s.openRouterModelsHTTP))
 	mux.HandleFunc("GET /api/llm/usage", s.auth(s.llmUsageHTTP))
 	mux.HandleFunc("POST /api/llm/chat", s.auth(s.localLLMChatHTTP))
+	mux.HandleFunc("GET /api/worksheets", s.auth(s.listWorksheetsHTTP))
+	mux.HandleFunc("POST /api/worksheets", s.auth(s.createWorksheetHTTP))
+	mux.HandleFunc("PUT /api/worksheets/{id}", s.auth(s.updateWorksheetHTTP))
+	mux.HandleFunc("POST /api/worksheets/upload", s.auth(s.uploadWorksheetHTTP))
+	mux.HandleFunc("GET /api/worksheets/{id}/download", s.auth(s.downloadWorksheetHTTP))
+	mux.HandleFunc("POST /api/worksheets/{id}/assign", s.auth(s.assignWorksheetHTTP))
+	mux.HandleFunc("POST /api/worksheets/sync", s.auth(s.syncWorksheetsHTTP))
+	mux.HandleFunc("POST /api/worksheets/seed", s.auth(s.seedWorksheetsHTTP))
+	mux.HandleFunc("POST /api/worksheets/folders", s.auth(s.addFolderHTTP))
+	mux.HandleFunc("DELETE /api/worksheets/{id}", s.auth(s.deleteWorksheetHTTP))
 	mux.HandleFunc("GET /api/presets", s.auth(s.presetsHTTP))
 	mux.HandleFunc("POST /api/presets/apply", s.auth(s.applyPresetHTTP))
 	mux.HandleFunc("GET /api/audit", s.auth(s.auditHTTP))
@@ -160,6 +179,12 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/account/reset", s.auth(s.accountResetHTTP))
 	mux.HandleFunc("GET /api/counselor/digest", s.auth(s.counselorDigestHTTP))
 	mux.HandleFunc("GET /api/report/transcript", s.auth(s.transcriptHTTP))
+	mux.HandleFunc("GET /api/study-graph", s.auth(s.studyGraphHTTP))
+	mux.HandleFunc("OPTIONS /api/extension/status", s.extCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	mux.HandleFunc("GET /api/extension/status", s.extCORS(s.auth(s.extensionStatusHTTP)))
+	mux.HandleFunc("OPTIONS /api/usage/browser", s.extCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	mux.HandleFunc("GET /api/usage/browser", s.extCORS(s.auth(s.getBrowserUsageHTTP)))
+	mux.HandleFunc("POST /api/usage/browser", s.extCORS(s.auth(s.postBrowserUsageHTTP)))
 	mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.mcpCORS(s.oauthProtectedResourceHTTP))
 	mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.mcpCORS(s.oauthProtectedResourceHTTP))
 	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.mcpCORS(s.oauthServerMetadataHTTP))
@@ -220,8 +245,14 @@ func (s *Server) localRequest(r *http.Request) bool {
 	if o == "" || strings.HasPrefix(r.URL.Path, "/mcp") { // /mcp has originCheck
 		return true
 	}
+	if isExtensionSchemeOrigin(o) {
+		if strings.HasPrefix(r.URL.Path, "/api/extension/") || strings.HasPrefix(r.URL.Path, "/api/usage/browser") {
+			return loopbackHost(r.Host)
+		}
+		return false
+	}
 	u, err := url.Parse(o)
-	return err == nil && (u.Host == r.Host || loopbackHost(u.Host)) || slices.Contains(s.cfg.AllowedOrigins, o)
+	return (err == nil && (u.Scheme == "http" || u.Scheme == "https") && (u.Host == r.Host || loopbackHost(u.Host))) || slices.Contains(s.cfg.AllowedOrigins, o)
 }
 
 var trustedMCPOrigins = map[string]bool{
@@ -302,6 +333,16 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "body must be {base_version, state}")
 		return
 	}
+	v, cur, err := s.store.Get()
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if v != body.BaseVersion {
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "version conflict", "version": v, "state": cur})
+		return
+	}
+	body.State.BrowserUsage = mergeBrowserUsage(body.State.BrowserUsage, cur.BrowserUsage)
 	body.State.Meta.UpdatedBy = "browser"
 	body.State.Meta.UpdatedAt = s.now().Format(localLayout)
 	nv, err := s.store.Put(body.BaseVersion, body.State)
@@ -389,11 +430,30 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if p == "" {
 		p = "index.html"
 	}
-	if _, err := fs.Stat(s.static, p); err != nil {
+	if info, err := fs.Stat(s.static, p); err != nil || info.IsDir() {
 		p = "index.html" // single-page app fallback
+	}
+	lp := strings.ToLower(p)
+	var assetCT string
+	switch {
+	case strings.HasSuffix(lp, ".webmanifest"):
+		assetCT = "application/manifest+json; charset=utf-8"
+	case strings.HasSuffix(lp, ".svg"):
+		assetCT = "image/svg+xml"
+	case strings.HasSuffix(lp, ".ico"):
+		assetCT = "image/x-icon"
+	case strings.HasSuffix(lp, ".png"):
+		assetCT = "image/png"
+	case strings.HasSuffix(lp, ".zip"):
+		assetCT = "application/zip"
+	}
+	if assetCT != "" {
+		w.Header().Set("Content-Type", assetCT)
 	}
 	if strings.HasPrefix(p, "assets/") {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable") // hashed by Vite
+	} else if assetCT != "" {
+		w.Header().Set("Cache-Control", "public, max-age=86400")
 	} else {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
@@ -533,6 +593,28 @@ func (s *Server) discordPostHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"posted": true})
 }
 
+func (s *Server) studyGraphHTTP(w http.ResponseWriter, r *http.Request) {
+	_, st, err := s.store.Get()
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	budget := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("budget")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			budget = n
+		}
+	}
+	g := BuildStudyGraph(st, s.now())
+	rep := queryBuiltStudyGraph(g, q, budget)
+	if full := strings.TrimSpace(r.URL.Query().Get("full")); full == "1" || strings.EqualFold(full, "true") {
+		rep.Nodes = g.Nodes
+		rep.Edges = g.Edges
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
 func env(k, d string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 		return v
@@ -603,6 +685,8 @@ func main() {
 		LoopbackOnly:   loopbackOnly(addr) && os.Getenv("RELAY_OPEN") != "1",
 	}, loc, nil)
 	srv.integPtr.Store(IntegrationsFromEnv())
+	srv.worksheetsDir = filepath.Join(filepath.Dir(dbPath), "worksheets")
+	srv.seedDriveOnStartup()
 	if presetID != "" {
 		if v, cur, gerr := store.Get(); gerr == nil && v == 0 && len(cur.Tasks) == 0 {
 			_, _ = srv.toolApplyPreset(presetID)
@@ -623,6 +707,7 @@ func main() {
 		_ = hs.Shutdown(sctx)
 	}()
 	go srv.pollLoop(ctx)
+	go srv.driveSyncLoop(ctx)
 	go srv.gradesLoop(ctx)
 	go store.BackupLoop(ctx, dbPath)
 	log.Printf("study-relay %s listening on %s (demo=%v preset=%s integrations: %v)", version, hs.Addr, demoMode, presetID, srv.integ().Status())

@@ -28,6 +28,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"study-relay/drivesync"
 )
 
 type InboxItem struct {
@@ -62,6 +64,11 @@ type Integrations struct {
 	IMAP        IMAPConfig
 	SMTP        SMTPConfig
 	PollEvery   time.Duration
+
+	// Google Drive configuration
+	Drive        drivesync.Config
+	DriveFolders string
+	DriveIDsFile string
 
 	mu       sync.Mutex
 	lastPoll string
@@ -111,7 +118,21 @@ func IntegrationsFromEnv() *Integrations {
 			Filters: splitList(os.Getenv("IMAP_FILTERS")), Counselor: splitList(env("COUNSELOR_KEYWORDS", "counselor,college,naviance,scholarship"))},
 		SMTP:      SMTPConfig{Addr: os.Getenv("SMTP_ADDR"), User: os.Getenv("SMTP_USER"), Password: os.Getenv("SMTP_PASSWORD"), From: os.Getenv("SMTP_FROM")},
 		PollEvery: time.Duration(max(2, poll)) * time.Minute,
-		lastErr:   map[string]string{},
+		// Google Drive configuration
+		Drive: drivesync.Config{
+			RcloneConf:   os.Getenv("GOOGLE_DRIVE_RCLONE_CONF"),
+			RcloneRemote: os.Getenv("GOOGLE_DRIVE_RCLONE_REMOTE"),
+			RcloneBin:    os.Getenv("GOOGLE_DRIVE_RCLONE_BIN"),
+			RootFolder:   os.Getenv("GOOGLE_DRIVE_ROOT_FOLDER"),
+			ClientID:     os.Getenv("GOOGLE_DRIVE_CLIENT_ID"),
+			ClientSecret: os.Getenv("GOOGLE_DRIVE_CLIENT_SECRET"),
+			RefreshToken: os.Getenv("GOOGLE_DRIVE_REFRESH_TOKEN"),
+			AccessToken:  os.Getenv("GOOGLE_DRIVE_ACCESS_TOKEN"),
+			APIKey:       os.Getenv("GOOGLE_DRIVE_API_KEY"),
+		},
+		DriveFolders: os.Getenv("GOOGLE_DRIVE_FOLDERS"),
+		DriveIDsFile: os.Getenv("DRIVE_IDS_FILE"),
+		lastErr:      map[string]string{},
 	}
 }
 
@@ -146,14 +167,19 @@ func (in *Integrations) Status() map[string]any {
 	for k, v := range in.lastErr {
 		errs[k] = v
 	}
+	driveStatus := in.Drive.Status()
 	return map[string]any{
-		"canvas_server_token": in.CanvasToken != "",
-		"discord_read":        in.Discord.BotToken != "" && len(in.Discord.ChannelIDs) > 0,
-		"discord_post":        in.Discord.WebhookURL != "",
-		"email_read":          in.IMAP.Addr != "" && in.IMAP.User != "",
-		"email_send":          in.SMTP.Addr != "" && in.SMTP.From != "",
-		"last_poll":           in.lastPoll,
-		"errors":              errs,
+		"canvas_server_token":  in.CanvasToken != "",
+		"discord_read":         in.Discord.BotToken != "" && len(in.Discord.ChannelIDs) > 0,
+		"discord_post":         in.Discord.WebhookURL != "",
+		"email_read":           in.IMAP.Addr != "" && in.IMAP.User != "",
+		"email_send":           in.SMTP.Addr != "" && in.SMTP.From != "",
+		"google_drive_read":    driveStatus.Read,
+		"google_drive_write":   driveStatus.Write,
+		"google_drive_mode":    driveStatus.Mode,
+		"google_drive_folders": in.DriveFolders,
+		"last_poll":            in.lastPoll,
+		"errors":               errs,
 	}
 }
 

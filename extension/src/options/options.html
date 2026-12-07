@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Study Flow Focus — Website Insights &amp; Settings</title>
+    <link rel="stylesheet" href="../styles/theme.css" />
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <div class="options-shell">
+      <header class="card options-header">
+        <div class="header-brand">
+          <img src="../icons/icon-48.png" alt="Study Flow" class="header-icon" width="44" height="44" />
+          <div class="header-copy">
+            <div class="header-kicker">STUDY FLOW FOCUS</div>
+            <h1 class="header-title">Website Insights &amp; Settings</h1>
+          </div>
+        </div>
+        <div class="header-status">
+          <span id="browser-badge" class="badge badge-accent">Browser</span>
+          <span id="sync-status-badge" class="badge badge-muted">Loading…</span>
+          <button type="button" id="header-sync-btn" class="btn btn-sm">
+            Sync Now
+          </button>
+          <button type="button" id="header-open-flow-btn" class="btn btn-sm btn-primary">
+            Open Study Flow
+          </button>
+        </div>
+      </header>
+
+      <main class="options-grid">
+        <section class="card settings-card" aria-labelledby="relay-heading">
+          <div class="card-header">
+            <h2 id="relay-heading" class="section-heading">Relay Connection</h2>
+            <span class="badge badge-muted">Live Schedule Sync</span>
+          </div>
+          <p class="small muted section-desc">
+            Connect to your Study Flow Relay server so Focus Guard knows when you are in a planned study block or active timer.
+          </p>
+
+          <form id="relay-form" class="form-stack" novalidate>
+            <label class="field" for="relay-url-input">
+              <span class="field-label">Relay URL</span>
+              <input
+                id="relay-url-input"
+                class="input mono"
+                type="url"
+                autocomplete="url"
+                placeholder="http://localhost:8000"
+              />
+            </label>
+
+            <label class="field" for="relay-token-input">
+              <span class="field-label">Relay Token</span>
+              <input
+                id="relay-token-input"
+                class="input mono"
+                type="password"
+                autocomplete="off"
+                placeholder="Paste your Study Flow relay token"
+              />
+            </label>
+
+            <label class="checkbox-row" for="sync-enabled-input">
+              <input id="sync-enabled-input" type="checkbox" />
+              <span>Automatically sync schedule &amp; website insights every 2 minutes</span>
+            </label>
+
+            <div id="relay-feedback" class="notice" hidden></div>
+
+            <div class="btn-row">
+              <button type="submit" id="save-sync-btn" class="btn btn-primary">
+                Save &amp; Sync
+              </button>
+              <button type="button" id="test-conn-btn" class="btn">
+                Test Connection
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card settings-card" aria-labelledby="rules-heading">
+          <div class="card-header">
+            <h2 id="rules-heading" class="section-heading">Focus Guard &amp; Domain Lists</h2>
+            <span id="guard-mode-badge" class="badge badge-accent2">Study Blocks</span>
+          </div>
+          <p class="small muted section-desc">
+            Control when distractions are paused and customize site exceptions. Only hostnames are ever stored.
+          </p>
+
+          <form id="rules-form" class="form-stack" novalidate>
+            <label class="field" for="default-mode-select">
+              <span class="field-label">Default Focus Mode</span>
+              <select id="default-mode-select" class="select">
+                <option value="study_blocks">Study Blocks — Block distractions during planned blocks or active timer</option>
+                <option value="strict_study">Strict Only — Allow study/research/reference sites only during focus</option>
+                <option value="always">Always On — Block distraction sites at all times</option>
+                <option value="off">Off — Track website insights without blocking</option>
+              </select>
+            </label>
+
+            <div class="checkbox-stack">
+              <label class="checkbox-row" for="block-yt-shorts-input">
+                <input id="block-yt-shorts-input" type="checkbox" />
+                <span>Block YouTube Shorts during focus</span>
+              </label>
+              <label class="checkbox-row" for="block-yt-all-input">
+                <input id="block-yt-all-input" type="checkbox" />
+                <span>Block all YouTube during focus</span>
+              </label>
+            </div>
+
+            <div class="lists-stack">
+              <div class="field">
+                <label class="field-label" for="blocklist-input">
+                  Custom Blocklist (1 domain per line or comma-separated)
+                </label>
+                <textarea
+                  id="blocklist-input"
+                  class="textarea mono"
+                  rows="3"
+                  spellcheck="false"
+                  placeholder="reddit.com&#10;instagram.com"
+                ></textarea>
+                <div id="blocklist-chips" class="chip-list"></div>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="allowlist-input">
+                  Custom Allowlist (always study-safe)
+                </label>
+                <textarea
+                  id="allowlist-input"
+                  class="textarea mono"
+                  rows="3"
+                  spellcheck="false"
+                  placeholder="mit.edu&#10;khanacademy.org"
+                ></textarea>
+                <div id="allowlist-chips" class="chip-list"></div>
+              </div>
+
+              <div class="field">
+                <label class="field-label" for="ignored-input">
+                  Ignored Domains (never tracked or blocked)
+                </label>
+                <textarea
+                  id="ignored-input"
+                  class="textarea mono"
+                  rows="2"
+                  spellcheck="false"
+                  placeholder="localhost&#10;docs.internal.org"
+                ></textarea>
+                <div id="ignored-chips" class="chip-list"></div>
+              </div>
+            </div>
+
+            <div id="rules-feedback" class="notice" hidden></div>
+
+            <div class="btn-row">
+              <button type="submit" id="save-rules-btn" class="btn btn-primary">
+                Save Focus Rules
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section class="card analytics-card" aria-labelledby="analytics-heading">
+          <div class="card-header">
+            <div>
+              <h2 id="analytics-heading" class="section-heading">Website Usage Analytics Dashboard</h2>
+              <p class="small muted">
+                Domain-only tracking stored locally in this browser and optionally synced to your Study Flow Relay.
+              </p>
+            </div>
+            <div class="clear-controls" id="clear-controls">
+              <button type="button" id="clear-data-btn" class="btn btn-sm btn-danger">
+                Clear Local Analytics
+              </button>
+            </div>
+          </div>
+
+          <div id="analytics-feedback" class="notice" hidden></div>
+
+          <div id="kpi-grid" class="kpi-grid"></div>
+
+          <div class="domains-grid" id="domains-grid"></div>
+
+          <div class="hourly-section">
+            <div class="hourly-head">
+              <div>
+                <h3 class="subsection-heading">24-Hour Study vs Distraction Activity</h3>
+                <p class="small muted" id="peak-hours-summary">
+                  Peak focus and distraction windows across hours 00–23
+                </p>
+              </div>
+              <div class="hourly-legend">
+                <span class="legend-item"><i class="legend-swatch is-study"></i>Study min</span>
+                <span class="legend-item"><i class="legend-swatch is-dist"></i>Distraction min</span>
+                <span class="legend-item"><i class="legend-swatch is-peak-focus"></i>Peak focus</span>
+                <span class="legend-item"><i class="legend-swatch is-peak-dist"></i>Peak distraction</span>
+              </div>
+            </div>
+            <div class="hourly-scroll">
+              <div id="hourly-chart" class="hourly-chart" role="img" aria-label="24-hour study and distraction activity chart"></div>
+            </div>
+          </div>
+
+          <div class="insights-section">
+            <h3 class="subsection-heading">Focus Insights</h3>
+            <ul id="insights-list" class="insights-list"></ul>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="options.js"></script>
+  </body>
+</html>

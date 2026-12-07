@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -322,6 +323,10 @@ func (s *Server) getIntegrationsConfigHTTP(w http.ResponseWriter, _ *http.Reques
 		"openai_key_configured":      strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "",
 		"azure_key_configured":       strings.TrimSpace(os.Getenv("AZURE_OPENAI_API_KEY")) != "",
 		"local_key_configured":       strings.TrimSpace(os.Getenv("LOCAL_LLM_API_KEY")) != "",
+		// Google Drive (Web Connect modal, src/main.ts). Program and config paths stay .env-only.
+		"drive_rclone_remote": s.integ().Drive.RcloneRemote,
+		"drive_root_folder":   s.integ().Drive.RootFolder,
+		"drive_track_folders": s.integ().DriveFolders,
 	})
 }
 
@@ -367,6 +372,8 @@ func upsertDotEnv(path string, updates map[string]string) error {
 	return os.Rename(tmp, path)
 }
 
+var rcloneRemoteRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.@+ -]*$`)
+
 func cleanEnvVal(s string) string {
 	s = strings.ReplaceAll(s, "\r", "")
 	s = strings.ReplaceAll(s, "\n", "")
@@ -393,6 +400,10 @@ func (s *Server) saveIntegrationsConfigHTTP(w http.ResponseWriter, r *http.Reque
 		LocalLLMCtx       int     `json:"local_llm_ctx"`
 		LocalLLMAPIKey    string  `json:"local_llm_api_key"`
 		LLMProvider       string  `json:"llm_provider"`
+		// Google Drive (Web Connect modal, src/main.ts) — non-secret only.
+		DriveRcloneRemote string `json:"drive_rclone_remote"`
+		DriveRootFolder   string `json:"drive_root_folder"`
+		DriveTrackFolders string `json:"drive_track_folders"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&in); err != nil {
 		httpError(w, http.StatusBadRequest, "invalid json")
@@ -457,6 +468,16 @@ func (s *Server) saveIntegrationsConfigHTTP(w http.ResponseWriter, r *http.Reque
 	}
 	if in.LocalLLMCtx >= 1024 {
 		updates["LOCAL_LLM_CTX"] = fmt.Sprintf("%d", in.LocalLLMCtx)
+	}
+	// Google Drive: never the rclone program/config paths or DRIVE_IDS_FILE; the next sync would use them.
+	if r := cleanEnvVal(in.DriveRcloneRemote); r != "" && !rcloneRemoteRe.MatchString(r) {
+		httpError(w, http.StatusBadRequest, "invalid rclone remote name") // it lands in rclone's arguments
+		return
+	}
+	set("GOOGLE_DRIVE_RCLONE_REMOTE", in.DriveRcloneRemote)
+	set("GOOGLE_DRIVE_ROOT_FOLDER", in.DriveRootFolder)
+	if in.DriveTrackFolders != "" {
+		updates["GOOGLE_DRIVE_FOLDERS"] = cleanEnvVal(in.DriveTrackFolders)
 	}
 
 	envPath := env("RELAY_ENV_FILE", ".env")

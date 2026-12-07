@@ -1,8 +1,8 @@
 import "./styles.css";
-import type { Block, InboxItem, State, Task } from "./core/types";
+import type { Block, InboxItem, State, Subtimer, Task, WorkMode } from "./core/types";
 import { SCHOOL } from "./core/types";
 import { addDays, fmtDate, fmtLocal, hm12, minutesBetween, parseLocal, startOfDay } from "./core/time";
-import { cushion, customTitle, fixedSpans, isPianoItem, REVIEW } from "./core/schedule";
+import { cushion, customTitle, fixedSpans, isHiddenHold, isPianoItem, REVIEW } from "./core/schedule";
 import { DEFAULT_TARGET, subjectFocus, type FocusLevel } from "./core/grades";
 import { Store, api, httpTransport } from "./core/store";
 import { fetchGrades, mergeTasks, proxyFetcher, syncCanvas, syncICS } from "./core/canvas";
@@ -13,14 +13,156 @@ import { TASK_TYPE } from "./ai/heuristics";
 import { CfCScheduler } from "./ai/cfcScheduler";
 import { MODE_COPY, recentRecord } from "./ai/momentum";
 import { Engine, TRACE_ACTIONS, uid, workKey, type Reply } from "./app/engine";
-import { EFFORT_IMPACT, QUADRANT, rankTasks, type Quadrant, type TaskRank } from "./core/matrix";
+import { CLASSWORK_QUAD, CW_CUTOFF, EFFORT_IMPACT, QUADRANT, rankClasswork, rankTasks, type ClassworkEval, type ClassworkQuad, type Quadrant, type TaskRank } from "./core/matrix";
 import { checkRange, hmAdd } from "./app/blocks";
 import { Voice, speechSupported } from "./app/voice";
 import { extractItems, fileFromClipboard, readImage, type Found } from "./app/screenshot";
 import { ICON, confetti, confirmSheet, h, ring, sheet, svg, toast } from "./app/dom";
 import { TRACKS, currentDay, dayLink, doneDays, driveFolderUrl, phaseOf, roadmapUrl, setDone, trackFor, type Track, type TrackDay } from "./core/tracks";
+import { renderTaskWorksheetBar, renderWorksheetEditorForm, renderWorksheetsPanel } from "./app/worksheetsView";
+import { assignWorksheetAsTask, buildTrackDriveSeed, createOrUpdateWorksheet, deleteWorksheetItem, downloadWorksheetFile, extractDriveFolderId, fetchWorksheets, syncDriveWorksheets, uploadWorksheetFile, type DriveFolderItem, type DriveStatusInfo, type WorksheetItem } from "./app/worksheetsApi";
+import { openExtensionSheet } from "./app/extensionView";
+import { openStudyGraphSheet } from "./app/studyGraphView";
 
 type View = "today" | "week" | "board" | "tasks" | "inbox";
+
+// ------------------------------------------------------------------ worksheets (Google Drive vault)
+let tasksMode: "list" | "matrix" | "classwork" | "worksheets" = "list";
+let wsQuery = "", wsTrack = "", wsBusy = false, wsLoaded = false;
+let wsWorksheets: WorksheetItem[] = [], wsFolders: DriveFolderItem[] = [];
+let wsStatus: DriveStatusInfo | null = null, wsLastSync: string | undefined;
+
+/** Pull the worksheet list from the relay (falls back to relay-pushed state). */
+async function refreshWorksheets(sync = false): Promise<void> {
+  wsBusy = true;
+  render();
+  try {
+    const res = await fetchWorksheets(sync ? { sync: true } : undefined);
+    wsWorksheets = res.worksheets ?? [];
+    wsFolders = res.folders ?? [];
+    wsStatus = res.status ?? null;
+    wsLastSync = res.last_sync;
+    wsLoaded = true;
+  } catch (err) {
+    toast(`Worksheets unavailable: ${(err as Error).message}`, "warn");
+  } finally {
+    wsBusy = false;
+    render();
+  }
+}
+
+/** Run a worksheet mutation, then refresh the list and the synced state. */
+async function worksheetAction(label: string, fn: () => Promise<unknown>, opts: { pull?: boolean } = {}): Promise<void> {
+  wsBusy = true;
+  render();
+  try {
+    await fn();
+    toast(label, "ok");
+    if (opts.pull !== false) await store.pull();
+    await refreshWorksheets();
+  } catch (err) {
+    toast(`${label} failed: ${(err as Error).message}`, "warn");
+    wsBusy = false;
+    render();
+  }
+}
+
+/** Download a worksheet in the requested format ("orig" = whatever the file is). */
+async function worksheetDownload(w: WorksheetItem, format: "pdf" | "md" | "html" | "orig"): Promise<void> {
+  try {
+    await downloadWorksheetFile(w.id, format, w.title || "worksheet");
+  } catch (err) {
+    toast(`Download failed: ${(err as Error).message}`, "warn");
+  }
+}
+
+/** Seed the relay's track Drive folders once per session (safe when offline/unconfigured). */
+let trackSeedDone = false;
+async function seedTrackDriveFolders(): Promise<void> {
+  if (trackSeedDone) return;
+  trackSeedDone = true;
+  const seed = buildTrackDriveSeed(TRACKS);
+  if (!Object.keys(seed.tracks).length) return;
+  try { await api("/api/worksheets/seed", { method: "POST", body: JSON.stringify(seed) }); }
+  catch { /* offline or Drive not configured: the panel still works from the local vault */ }
+}
+
+/** The compact worksheet bar for a task (or null when the task has no worksheet). */
+function taskWorksheetBar(t: Task): HTMLElement | null {
+  return renderTaskWorksheetBar({
+    title: t.title,
+    worksheetId: t.worksheet_id,
+    downloadUrl: t.download_url,
+    driveUrl: t.drive_url,
+    onDownload: () => {
+      const w = (store.state.worksheets ?? wsWorksheets).find((x) => x.id === t.worksheet_id);
+      if (w) void worksheetDownload(w, "pdf");
+      else if (t.download_url) window.open(t.download_url, "_blank", "noopener");
+    },
+  });
+}
+
+/** The Worksheets tab inside Tasks. */
+function WorksheetsPanel(s: State): HTMLElement {
+  const worksheets = (s.worksheets?.length ? s.worksheets : wsWorksheets).filter((w) =>
+    (!wsQuery || `${w.title} ${w.subtitle ?? ""} ${w.course ?? ""} ${w.track ?? ""}`.toLowerCase().includes(wsQuery.toLowerCase()))
+    && (!wsTrack || w.track === wsTrack));
+  return renderWorksheetsPanel({
+    worksheets,
+    folders: s.drive_folders?.length ? s.drive_folders : wsFolders,
+    status: wsStatus,
+    lastSync: wsLastSync,
+    query: wsQuery,
+    trackFilter: wsTrack,
+    busy: wsBusy,
+    onQueryChange: (q) => { wsQuery = q; render(); },
+    onTrackChange: (tr) => { wsTrack = tr; render(); },
+    onSync: () => void worksheetAction("Drive sync finished.", () => syncDriveWorksheets({ push: true, pull: true })),
+    onUpload: (file) => void worksheetAction(`Uploaded “${file.name}”.`, () => uploadWorksheetFile(file)),
+    onOpenNew: () => openWorksheetEditor(),
+    onLinkFolder: () => void openLinkDriveFolder(),
+    onDownload: (w, fmt) => void worksheetDownload(w, fmt),
+    onEdit: (w) => openWorksheetEditor(w),
+    onAssign: (w, input) => void worksheetAction(`Assigned “${w.title}” as a task.`, () => assignWorksheetAsTask(w.id, input)),
+    onDelete: (w) => {
+      void confirmSheet(`Remove “${w.title}”?`, "Its file stays in Google Drive; only the Study Flow copy is removed.", "Remove").then(async (yes) => {
+        if (yes) await worksheetAction("Worksheet removed.", () => deleteWorksheetItem(w.id));
+      });
+    },
+  });
+}
+
+/** Create-or-edit sheet for a worksheet. */
+function openWorksheetEditor(w?: WorksheetItem): void {
+  const close = sheet(w ? "Edit worksheet" : "New worksheet", h("div", { class: "stack" },
+    renderWorksheetEditorForm({
+      initial: w,
+      folders: (store.state.drive_folders?.length ? store.state.drive_folders : wsFolders),
+      onSubmit: (input) => {
+        void worksheetAction(w ? "Worksheet saved." : "Worksheet created.", () => createOrUpdateWorksheet(input))
+          .then(() => close());
+      },
+      onCancel: () => close(),
+    })), { wide: true });
+}
+
+/** Link a Drive folder (URL or bare ID) to the worksheet vault. */
+async function openLinkDriveFolder(): Promise<void> {
+  const url = h("input", { placeholder: "https://drive.google.com/drive/folders/… or folder ID" }) as HTMLInputElement;
+  const name = h("input", { placeholder: "Name, e.g. AIME worksheets" }) as HTMLInputElement;
+  const close = sheet("Link Drive folder", h("form", { class: "stack", onsubmit: (e: Event) => {
+    e.preventDefault();
+    const id = extractDriveFolderId(url.value.trim());
+    if (!id) { toast("That doesn't look like a Drive folder link or ID.", "warn"); return; }
+    void worksheetAction("Folder linked.", () => api("/api/worksheets/folders", {
+      method: "POST", body: JSON.stringify({ folder_id: id, name: name.value.trim() || undefined }),
+    })).then(() => close());
+  } },
+    h("label", null, "Folder link or ID", url),
+    h("label", null, "Name (optional)", name),
+    h("button", { class: "btn primary", type: "submit" }, "Link folder")));
+}
+// ------------------------------------------------------------------ end worksheets
 
 const store = new Store(httpTransport());
 let llmStatus: LLMStatus;
@@ -361,7 +503,7 @@ function Today(s: State) {
   const live = next && parseLocal(next.start) <= t;
   const hardStop = timeUntilHardStop(s, t);
   const wins = winsTodayCount(s, today);
-  const fixed = fixedSpans(s.rules, startOfDay(t), s.events).filter((f) => f.kind !== "blackout" || f.title !== "Skipped block");
+  const fixed = fixedSpans(s.rules, startOfDay(t), s.events).filter((f) => !isHiddenHold(f));
   // Only what's still ahead (plus what's already done today). Slipped blocks were re-planned, so they're noise here.
   const shown = blocks.filter((b) => b.status === "done" || (b.status === "planned" && parseLocal(b.end) > t));
   const items: { at: string; node: HTMLElement }[] = [];
@@ -494,12 +636,17 @@ function trackLinks(t: Track, d: TrackDay) {
     link && folder && link.label !== "Open Drive folder" ? extLink(folder, "Drive folder") : null];
 }
 
+const AIME_CADENCE = "2 sessions/wk · 5 problems/session · spaced ≥1d apart";
+
 /** The track's next session, shown inside a block of that goal. */
 function TrackSession(s: State, t: Track) {
   const d = currentDay(s, t);
   if (!d) return h("p", { class: "muted" }, `All ${t.days.length} ${t.key} ${t.unit.toLowerCase()}s are done. Use this block for past papers and review.`);
   return h("div", { class: "usaaio-session" },
-    h("div", { class: "usaaio-day" }, h("b", null, `${t.unit} ${d.day} · ${d.theme}`), d.mock ? h("span", { class: "pill" }, "Timed") : null),
+    h("div", { class: "usaaio-day" },
+      h("b", null, `${t.unit} ${d.day} · ${d.theme}`),
+      d.mock ? h("span", { class: "pill" }, "Timed") : null,
+      t.key === "AIME" ? h("span", { class: "pill violet" }, AIME_CADENCE) : null),
     h("p", { class: "small" }, h("b", null, `${t.labels.math}: `), d.math),
     h("p", { class: "small" }, h("b", null, `${t.labels.lab}: `), d.lab),
     d.drills?.length ? h("ul", { class: "small usaaio-drills" }, d.drills.map((x) => h("li", null, x))) : null,
@@ -514,6 +661,7 @@ function TrackCard(s: State, t: Track, i: number) {
   return h("section", { class: "card usaaio-card", style: `--i:${i}` },
     h("div", { class: "card-head" }, h("h3", null, t.name),
       h("button", { class: "link", onclick: () => openTrack(t) }, `All ${t.unit.toLowerCase()}s`)),
+    t.key === "AIME" ? h("div", { class: "row wrap" }, h("span", { class: "pill violet" }, AIME_CADENCE)) : null,
     h("div", { class: `goal ${t.color}` }, h("span", null, `${t.unit === "Day" ? "Day" : "S"} ${d?.day ?? n}`),
       h("div", { class: "bar", role: "img", "aria-label": `${done} of ${n} done` }, h("i", { style: `width:${Math.round(f * 100)}%` })),
       h("small", null, `${done}/${n}`)),
@@ -761,7 +909,7 @@ function openRun(run: Block[]) {
 function openBlock(b: Block) {
   let close = () => {};
   const own = b.kind === "bucket" ? customTitle(b, store.state.buckets) : null;
-  const del = h("button", { type: "button", class: "btn ghost danger", onclick: () => { close(); engine.deleteBlock(b.id); editToast("Deleted block and replanned."); } }, svg(ICON.trash), "Delete");
+  const del = h("button", { type: "button", class: "btn ghost danger", onclick: () => { close(); engine.deleteBlock(b.id); editToast("Removed."); } }, svg(ICON.trash), "Delete");
   const dup = h("button", { type: "button", class: "btn ghost", onclick: () => { close(); openAddBlock({ title: own ?? (b.task_id ? "" : b.bucket === SCHOOL ? b.title : ""), goal: b.bucket, taskId: b.task_id, date: b.date, start: b.start.slice(11), end: b.end.slice(11) }); } }, "Duplicate");
   if (b.status !== "planned") {
     close = sheet(b.title, h("div", { class: "stack" },
@@ -781,10 +929,11 @@ function openBlock(b: Block) {
       done: () => { close(); editToast("Saved and pinned."); } });
   close = sheet(shortTitle(b), h("div", { class: "stack" },
     h("button", { type: "button", class: "btn primary big", onclick: () => { close(); engine.timerStart({ blockId: b.id }); } }, svg(ICON.play), "Start focus now"),
+    tk ? taskWorksheetBar(tk) : null,
     tk ? StepList(tk) : null,
     f.body,
     h("div", { class: "row end wrap" }, del,
-      h("button", { type: "button", class: "btn ghost", title: "Remove and keep this time free", onclick: () => { close(); engine.removeBlock(b.id); editToast("Skipped slot. The plan adjusted around it."); } }, "Skip slot"),
+      h("button", { type: "button", class: "btn ghost", title: "Remove and keep this time open", onclick: () => { close(); engine.removeBlock(b.id); editToast("Removed."); } }, "Skip slot"),
       b.locked ? h("button", { type: "button", class: "btn ghost", title: "Let the planner move it again", onclick: () => {
         const err = engine.editBlock(b.id, { pinned: false });
         if (err) toast(err, "warn"); else { close(); editToast("Unpinned. The planner may move it."); }
@@ -955,7 +1104,7 @@ function Week(s: State) {
   const dayKeys = days.map(fmtDate);
   if (!dayKeys.includes(selectedWeekDay)) selectedWeekDay = dayKeys[0];
   const selectedDay = days.find((d) => fmtDate(d) === selectedWeekDay)!;
-  const selectedFixed = fixedSpans(s.rules, selectedDay, s.events).filter((f) => f.kind !== "break");
+  const selectedFixed = fixedSpans(s.rules, selectedDay, s.events).filter((f) => f.kind !== "break" && !isHiddenHold(f));
   const selectedBlocks = s.blocks.filter((b) => b.date === selectedWeekDay && b.status !== "missed");
   // a whole day taken by one thing (a trip, skiing): its name, so the day doesn't read as "free"
   const allDayTitle = (d: Date) => s.events.find((e) => parseLocal(e.start) <= d && parseLocal(e.end).getTime() >= d.getTime() + 23 * 3600e3)?.title ?? "";
@@ -1038,7 +1187,7 @@ function Week(s: State) {
         const key = fmtDate(d);
         type Item = { a: number; z: number; col: number; cols: number; el: HTMLElement };
         const items: Item[] = [];
-        for (const f of fixedSpans(s.rules, d, s.events).filter((x) => x.kind !== "break")) {
+        for (const f of fixedSpans(s.rules, d, s.events).filter((x) => x.kind !== "break" && !isHiddenHold(x))) {
           const a = Math.max(DAY_START, f.s.getHours() * 60 + f.s.getMinutes());
           const z = Math.min(DAY_END, f.e.getDate() !== f.s.getDate() ? DAY_END : f.e.getHours() * 60 + f.e.getMinutes());
           if (z <= a) continue;
@@ -1161,6 +1310,7 @@ function openDailyReview() {
   const today = fmtDate(now());
   const checkTasks = s.tasks.filter((t) => t.status === "open" && needsDueCheck(t)).slice(0, 6);
   const todayBlocks = s.blocks.filter((b) => b.date === today && b.status === "planned").sort((a, b) => a.start.localeCompare(b.start));
+  const todaySessions = s.sessions.filter((se) => se.ended_at?.startsWith(today));
   const close = sheet("Daily 30-second review", h("div", { class: "stack" },
     h("h3", null, "1. Imported deadlines to verify"),
     checkTasks.length
@@ -1178,6 +1328,18 @@ function openDailyReview() {
             h("span", { class: "small" }, `${hm12(b.start)}–${hm12(b.end)} · `, h("strong", null, b.title)),
             h("button", { class: "btn ghost sm danger", onclick: () => { engine.removeBlock(b.id); close(); openDailyReview(); } }, "Drop"))))
       : h("p", { class: "muted small" }, "No study blocks remaining today."),
+    ...(todaySessions.length ? [
+      h("h3", null, "3. Today's completed sessions"),
+      h("div", { class: "stack tight" }, todaySessions.map((se) => {
+        const label = se.task_id ? (s.tasks.find((x) => x.id === se.task_id)?.title ?? se.bucket) : se.bucket;
+        const splits = formatSplitsText(se.subtimers);
+        return h("div", { class: "review-sess-row" },
+          h("div", { class: "review-sess-head" },
+            h("span", { class: "small" }, h("strong", null, label), se.note ? h("span", { class: "muted" }, ` · ${se.note}`) : null),
+            h("span", { class: "muted small" }, `${se.actual_min}m`)),
+          splits ? h("span", { class: "review-splits-pill" }, splits) : null);
+      })),
+    ] : []),
     h("div", { class: "row end" },
       h("button", { class: "btn ghost", onclick: () => { close(); openAddTask(); } }, "Add task"),
       h("button", { class: "btn primary", onclick: () => { close(); toast("Today's plan accepted.", "ok"); } }, "Accept today's plan")),
@@ -1185,10 +1347,98 @@ function openDailyReview() {
 }
 
 // ------------------------------------------------------------------ matrices
-let tasksMode: "list" | "matrix" = "list";
+let classworkThreshold = 0.6;
 const QUAD_ORDER: Quadrant[] = ["do", "schedule", "quick", "later"];
+const CW_QUAD_ORDER: ClassworkQuad[] = ["check-class", "skip-home", "do-home", "home-queue"];
 function QuadPill(r: TaskRank) {
   return h("span", { class: `qpill q-${r.quadrant}`, title: r.why }, QUADRANT[r.quadrant].label);
+}
+function ClassworkPill(t: Task, cw?: ClassworkEval) {
+  if (t.work_mode === "classwork") return h("span", { class: "qpill cw-pill", title: "Done in class — skipped in home study blocks" }, "Classwork");
+  if (!t.work_mode && cw && cw.prob >= CW_CUTOFF) {
+    return h("span", { class: "qpill cw-guess", title: `Estimated ${Math.round(cw.prob * 100)}% chance this is classwork (${cw.reasons.join(", ") || "inferred"})` },
+      `${Math.round(cw.prob * 100)}% CW?`);
+  }
+  return null;
+}
+/** Probabilistic Classwork vs. Homework selection matrix (threshold slider + 2x2 probability x urgency grid). */
+function ClassworkMatrix(evals: ClassworkEval[]) {
+  const pct = Math.round(classworkThreshold * 100);
+  const above = evals.filter((e) => e.prob >= classworkThreshold);
+  const confirmedCW = evals.filter((e) => e.task.work_mode === "classwork").length;
+  const pctLabel = h("b", null, `Probability cutoff: ≥${pct}%`);
+  const aboveLabel = h("span", { class: "muted small" },
+    `${above.length} of ${evals.length} above cutoff · ${confirmedCW} confirmed classwork`);
+  const slider = h("input", {
+    type: "range", min: "30", max: "90", step: "5", value: String(pct),
+    "aria-label": "Classwork probability cutoff",
+    // live label updates while dragging: a full render() is skipped while the slider keeps focus
+    oninput: (e: Event) => {
+      classworkThreshold = Number((e.target as HTMLInputElement).value) / 100;
+      pctLabel.textContent = `Probability cutoff: ≥${Math.round(classworkThreshold * 100)}%`;
+      aboveLabel.textContent = `${evals.filter((x) => x.prob >= classworkThreshold).length} of ${evals.length} above cutoff · ${confirmedCW} confirmed classwork`;
+    },
+    onchange: () => render(),
+  });
+  return h("section", { class: "card matrix-card", style: "--i:1" },
+    h("div", { class: "cw-bar" },
+      h("div", { class: "stack", style: "gap:4px;flex:1;min-width:210px" },
+        h("div", { class: "row", style: "justify-content:space-between;align-items:center" },
+          pctLabel,
+          aboveLabel),
+        h("div", { class: "row", style: "gap:8px;align-items:center" },
+          slider,
+          ...[50, 65, 80].map((v) => h("button", {
+            type: "button",
+            class: `chip ${pct === v ? "on" : "off"}`,
+            onclick: () => { classworkThreshold = v / 100; render(); },
+          }, `${v}%`)))),
+      h("div", { class: "row wrap", style: "gap:6px" },
+        h("button", {
+          type: "button", class: "btn primary sm",
+          title: "Set tasks >= cutoff to Classwork and the rest to Homework",
+          onclick: () => {
+            const res = engine.applyClassworkThreshold(classworkThreshold, true);
+            editToast(`Selected ≥${pct}%: ${res.classwork} classwork, ${res.homework} homework.`);
+          },
+        }, `Apply cutoff (${above.length} CW)`),
+        h("button", {
+          type: "button", class: "btn ghost sm",
+          title: "Mark tasks >= cutoff as Classwork without changing the rest",
+          onclick: () => {
+            const res = engine.applyClassworkThreshold(classworkThreshold, false);
+            editToast(`Marked ${res.classwork} task${res.classwork === 1 ? "" : "s"} ≥${pct}% as classwork.`);
+          },
+        }, `Mark ≥${pct}% CW`))),
+    h("div", { class: "matrix-axes" },
+      h("span", { class: "axis-y" }, "Classwork P ↑"),
+      h("div", { class: "matrix-grid cw-grid" }, ...CW_QUAD_ORDER.map((q) => {
+        const list = evals.filter((e) => e.quad === q);
+        return h("div", { class: `quad cw-${q}` },
+          h("header", null, h("b", null, CLASSWORK_QUAD[q].label), h("small", null, String(list.length))),
+          h("p", { class: "muted small quad-hint" }, CLASSWORK_QUAD[q].hint),
+          list.length ? h("ul", null, ...list.slice(0, 8).map((ev) => {
+            const p = Math.round(ev.prob * 100);
+            const selected = ev.prob >= classworkThreshold;
+            const modeLbl = ev.confirmed ? (ev.mode === "classwork" ? "Confirmed CW" : "Confirmed HW") : (ev.mode === "classwork" ? "Auto CW?" : "Likely HW");
+            return h("li", null,
+              h("button", {
+                type: "button",
+                class: `qchip ${courseColor(ev.task.course || "x")}${selected ? " cw-selected" : ""}`,
+                title: `${ev.task.course || "Personal"} · ${p}% classwork probability${ev.reasons.length ? ` (${ev.reasons.join(", ")})` : ""}. Click to toggle Homework / Classwork.`,
+                onclick: () => {
+                  const next: WorkMode = ev.mode === "classwork" ? "homework" : "classwork";
+                  engine.setTaskWorkMode(ev.task.id, next);
+                  editToast(`Marked “${ev.task.title}” as ${next}.`);
+                },
+              },
+              h("span", null, ev.task.title),
+              h("small", null, `${p}% CW · ${modeLbl}${ev.reasons[0] ? ` · ${ev.reasons[0]}` : ""}`)));
+          }), list.length > 8 ? h("li", { class: "muted small" }, `+${list.length - 8} more`) : null)
+            : h("p", { class: "muted small" }, "Nothing here"));
+      })),
+      h("span", { class: "axis-x" }, "Home Pressure →")),
+    h("p", { class: "muted small" }, "Click any item to flip between Classwork (skipped in home study blocks) and Homework, or adjust the probability slider to bulk-select likely classwork."));
 }
 /** Urgent x important grid; each chip opens the task in the list. */
 function MatrixGrid(ranked: TaskRank[]) {
@@ -1249,6 +1499,8 @@ function Tasks(s: State) {
     ["Later", open.filter((t) => !t.due_at || parseLocal(t.due_at) >= week)],
   ];
   const ranks = new Map(rankTasks(s, t0, open).map((r) => [r.task.id, r]));
+  const cwList = rankClasswork(s, t0, open.filter((t) => !isPianoItem(t)));
+  const cwMap = new Map(cwList.map((e) => [e.task.id, e]));
   const totalMin = open.reduce((a, t) => a + Math.max(0, (t.human_minutes ?? t.estimated_minutes) - t.logged_minutes), 0);
   const spare = cushion(s, t0, engine.pace(s));
   const lastSync = s.meta.last_canvas_sync;
@@ -1272,18 +1524,24 @@ function Tasks(s: State) {
         h("button", { class: "btn ghost sm", onclick: (e: Event) => void doCanvasSync(e.currentTarget as HTMLButtonElement) }, svg(ICON.sync), "Sync Canvas"),
         h("div", { class: "seg", role: "group", "aria-label": "Task view" },
           h("button", { type: "button", class: tasksMode === "list" ? "on" : "", "aria-pressed": String(tasksMode === "list"), onclick: () => { tasksMode = "list"; render(); } }, "List"),
-          h("button", { type: "button", class: tasksMode === "matrix" ? "on" : "", "aria-pressed": String(tasksMode === "matrix"), onclick: () => { tasksMode = "matrix"; render(); } }, "Matrix")),
+          h("button", { type: "button", class: tasksMode === "matrix" ? "on" : "", "aria-pressed": String(tasksMode === "matrix"), onclick: () => { tasksMode = "matrix"; render(); } }, "Matrix"),
+          h("button", { type: "button", class: tasksMode === "classwork" ? "on" : "", "aria-pressed": String(tasksMode === "classwork"), onclick: () => { tasksMode = "classwork"; render(); } }, "Classwork"),
+          h("button", { type: "button", class: tasksMode === "worksheets" ? "on" : "", "aria-pressed": String(tasksMode === "worksheets"),
+            onclick: () => { tasksMode = "worksheets"; if (!wsLoaded) void refreshWorksheets(); else render(); } }, "Worksheets")),
+        h("button", { type: "button", class: "btn ghost sm", onclick: openStudyGraph }, svg(ICON.spark), "Study Graph"),
         h("button", { class: "btn ghost sm", onclick: openAddTask }, svg(ICON.plus), "Add"))),
     staleSync && open.some((t) => t.source === "canvas") ? h("section", { class: "card risk", style: "--i:0" },
       h("b", null, "Canvas sync is stale: "),
       h("span", null, lastSync ? `last synced ${ago(lastSync)}. ` : "not synced recently. "),
       h("button", { class: "link", onclick: () => void doCanvasSync() }, "Sync now")) : null,
     AttentionCard(s),
+    tasksMode === "worksheets" ? WorksheetsPanel(s) :
     open.length && tasksMode === "matrix" ? MatrixGrid(rankTasks(s, t0, open.filter((t) => !isPianoItem(t)))) :
+    open.length && tasksMode === "classwork" ? ClassworkMatrix(cwList) :
     open.length ? h("section", { class: "card tasklist", style: "--i:1" },
       ...groups.filter(([, list]) => list.length).map(([label, list]) => h("div", { class: "tgroup" },
         h("h4", { class: label === "Overdue" ? "late" : "" }, label, h("span", null, String(list.length)), " "),
-        h("ul", null, list.map((t) => TaskRow(t, ranks.get(t.id))))))) :
+        h("ul", null, list.map((t) => TaskRow(t, ranks.get(t.id), cwMap.get(t.id))))))) :
       h("section", { class: "card empty empty-state", style: "--i:1" },
         h("span", { class: "empty-icon", "aria-hidden": "true" }, svg(ICON.check)),
         h("h2", null, "You're all caught up"),
@@ -1331,7 +1589,7 @@ function dueText(due: Date, t: Date): string {
   if (d === 1) return `tomorrow ${time}`;
   return `${due.toLocaleDateString("en-US", { weekday: "short", month: d > 6 ? "short" : undefined, day: d > 6 ? "numeric" : undefined })} ${time}`;
 }
-function TaskRow(t: Task, rank?: TaskRank) {
+function TaskRow(t: Task, rank?: TaskRank, cw?: ClassworkEval) {
   const est = t.human_minutes ?? t.estimated_minutes;
   const due = t.due_at ? parseLocal(t.due_at) : null;
   const hrs = due ? (due.getTime() - now().getTime()) / 3600000 : Infinity;
@@ -1340,6 +1598,7 @@ function TaskRow(t: Task, rank?: TaskRank) {
   const desc = (t.description ?? "").replace(/\n?Submit: [^\n]*/g, "").trim();
   const submit = (t.description ?? "").match(/Submit: ([^\n]+)/)?.[1];
   const toggle = () => { openTaskId = isOpen ? null : t.id; render(); };
+  const pills = [ClassworkPill(t, cw), rank ? QuadPill(rank) : null].filter(Boolean);
   const row = h("li", { class: `trow ${courseColor(t.course || "x")} ${isOpen ? "open" : ""} ${flagged ? "makeup" : ""}` },
     h("div", { class: "trow-main", role: "button", tabindex: "0", "aria-expanded": String(isOpen), onclick: toggle, onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } } },
       h("div", { class: "trow-text" },
@@ -1347,8 +1606,15 @@ function TaskRow(t: Task, rank?: TaskRank) {
         h("small", null, [t.course || "Personal", TASK_TYPE[t.category] ?? t.task_type, submit].filter(Boolean).join(" · "),
           due ? h("span", { class: `due ${hrs < 0 ? "rolled" : hrs < 24 ? "soon" : ""}` }, ` · ${dueText(due, now())}`) : null,
           needsDueCheck(t) ? h("span", { class: "pill warm", style: "margin-left:6px", title: "Imported deadline — verify due time" }, "Check due") : null)),
-      rank ? QuadPill(rank) : null,
-      h("span", { class: "trow-min", title: t.est_source === "human" ? "your estimate" : "estimated" }, est ? fmtMins(est) : "—")),
+      pills.length ? h("div", { class: "qpills" }, ...pills) : null,
+      h("span", { class: "trow-min", title: t.est_source === "human" ? "your estimate" : "estimated" }, est ? fmtMins(est) : "—"),
+      (t.worksheet_id || t.download_url) ? h("button", { class: "icon-btn sm", "aria-label": `Download worksheet for ${t.title}`,
+        title: "Download worksheet (PDF)", onclick: (e: Event) => {
+          e.stopPropagation();
+          const w = (store.state.worksheets ?? wsWorksheets).find((x) => x.id === t.worksheet_id);
+          if (w) void worksheetDownload(w, "pdf");
+          else if (t.download_url) window.open(t.download_url, "_blank", "noopener");
+        } }, svg(ICON.download)) : null),
     h("button", { class: "icon-btn sm done-btn", "aria-label": `Mark ${t.title} done`, title: "Done", onclick: () => { engine.markDone(t.id); confetti(); } }, svg(ICON.check)));
   if (isOpen) row.append(TaskDetail(t, est, desc));
   return row;
@@ -1360,7 +1626,9 @@ function TaskDetail(t: Task, est: number, desc: string) {
       if (v >= 5 && v <= 1200 && v !== est) engine.correctEstimate(t.id, v);
     } });
   const step = (d: number) => { const v = Math.max(5, (Number(input.value) || est) + d); input.value = String(v); input.dispatchEvent(new Event("change")); };
+  const wsBar = taskWorksheetBar(t);
   return h("div", { class: "trow-detail" },
+    wsBar,
     t.first_step ? h("label", { class: `first-step ${t.first_step_done ? "done" : ""}` },
       h("input", { type: "checkbox", checked: !!t.first_step_done, onchange: () => {
         if (tickStep(t.id)) { navigator.vibrate?.([30, 40, 60]); confetti(); }
@@ -1375,7 +1643,12 @@ function TaskDetail(t: Task, est: number, desc: string) {
           h("span", { class: "unit" }, "min"), h("button", { class: "icon-btn sm", "aria-label": "More", onclick: () => step(5) }, "+"))),
       h("div", null, h("small", { class: "lbl" }, "Difficulty"),
         h("div", { class: "seg", role: "radiogroup", "aria-label": "Difficulty" }, [1, 2, 3, 4, 5].map((n) =>
-          h("button", { class: n === t.cognitive_load ? "on" : "", role: "radio", "aria-checked": String(n === t.cognitive_load), title: ["Easy", "Light", "Normal", "Hard", "Very hard"][n - 1], onclick: () => engine.setTaskLoad(t.id, n) }, String(n)))))),
+          h("button", { class: n === t.cognitive_load ? "on" : "", role: "radio", "aria-checked": String(n === t.cognitive_load), title: ["Easy", "Light", "Normal", "Hard", "Very hard"][n - 1], onclick: () => engine.setTaskLoad(t.id, n) }, String(n))))),
+      h("div", null, h("small", { class: "lbl" }, t.work_mode ? "Where done" : "Where done · auto (app guesses)"),
+        h("div", { class: "seg", role: "radiogroup", "aria-label": "Where done" }, (["homework", "classwork"] as const).map((m) =>
+          h("button", { type: "button", class: t.work_mode === m ? "on" : "", role: "radio", "aria-checked": String(t.work_mode === m),
+            title: m === "classwork" ? "Done in school — skipped from home study blocks" : "Scheduled in home study blocks",
+            onclick: () => engine.setTaskWorkMode(t.id, m) }, m === "classwork" ? "Classwork" : "Homework"))))),
     h("div", { class: "row wrap" },
       h("button", { class: "btn primary sm", onclick: () => engine.timerStart({ taskId: t.id, bucket: SCHOOL }) }, svg(ICON.play), "Focus now"),
       h("button", { class: "btn ghost sm", onclick: async () => {
@@ -1475,19 +1748,20 @@ function openAddTask() {
   const title = h("input", { placeholder: "e.g. Physics lab report" });
   const course = h("input", { placeholder: "e.g. AP Physics C" });
   const due = h("input", { type: "datetime-local", value: fmtLocal(addDays(now(), 2)).slice(0, 11) + "23:59" });
+  const mode = h("select", null, h("option", { value: "" }, "Auto (let the app guess)"), h("option", { value: "homework" }, "Homework (plan at home)"), h("option", { value: "classwork" }, "Classwork (done in school)")) as HTMLSelectElement;
   const close = sheet("Add a task", h("form", { class: "stack", onsubmit: (e: Event) => {
     e.preventDefault();
     if (!title.value.trim()) return;
-    engine.addTasks([newTask(title.value.trim(), course.value.trim(), due.value || null, "manual")]);
-    close(); toast("Added. Estimating how long it'll take…", "ok");
-  } }, h("label", null, "Title", title), h("label", null, "Course (optional)", course), h("label", null, "Due", due), h("button", { class: "btn primary", type: "submit" }, "Add task")));
+    engine.addTasks([newTask(title.value.trim(), course.value.trim(), due.value || null, "manual", null, mode.value ? mode.value as WorkMode : undefined)]);
+    close(); toast(mode.value === "classwork" ? "Added as classwork." : "Added. Estimating how long it'll take…", "ok");
+  } }, h("label", null, "Title", title), h("label", null, "Course (optional)", course), h("label", null, "Due", due), h("label", null, "Type", mode), h("button", { class: "btn primary", type: "submit" }, "Add task")));
 }
 
-function newTask(title: string, course: string, due: string | null, source: string, minutes?: number | null): Task {
+function newTask(title: string, course: string, due: string | null, source: string, minutes?: number | null, workMode?: WorkMode): Task {
   const lower = title.toLowerCase();
   const category = /\b(test|exam|midterm|final)\b/.test(lower) ? "test" : /\bquiz\b/.test(lower) ? "quiz" : /\blab\b/.test(lower) ? "lab"
     : /\b(project|essay|paper|presentation)\b/.test(lower) ? "project" : "homework";
-  return { id: `${source}-${uid()}`, source, course, title, category, task_type: TASK_TYPE[category], due_at: due ?? undefined,
+  return { id: `${source}-${uid()}`, source, course, title, category, task_type: TASK_TYPE[category], ...(workMode ? { work_mode: workMode } : {}), due_at: due ?? undefined,
     cognitive_load: 3, llm_minutes: 0, estimated_minutes: 0, human_minutes: minutes ?? null, confidence: 0, recommended_45m_blocks: [],
     est_source: minutes ? "human" : "heuristic", logged_minutes: 0, status: "open" };
 }
@@ -1648,11 +1922,61 @@ async function loadIntegrations() {
 }
 
 // ------------------------------------------------------------------ Study Mode (focus)
+function fmtStopwatch(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function fmtSplit(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function subtimerPace(sec: number): "emerald" | "cyan" | "amber" | "coral" {
+  const m = sec / 60;
+  if (m < 6) return "emerald";
+  if (m <= 12) return "cyan";
+  if (m <= 18) return "amber";
+  return "coral";
+}
+
+function subtimerPaceWidth(sec: number, active: boolean): string {
+  if (sec <= 0 && !active) return "0%";
+  return `${Math.min(100, Math.max(10, Math.round((sec / (18 * 60)) * 100)))}%`;
+}
+
+function formatSplitsText(subs: Subtimer[] | undefined, elapsedFn?: (sub: Subtimer) => number): string | null {
+  if (!subs?.length) return null;
+  const worked = subs
+    .map((sub) => ({ sub, sec: Math.round(elapsedFn ? elapsedFn(sub) : sub.elapsed_sec) }))
+    .filter((x) => x.sec > 0 || x.sub.status === "solved" || x.sub.status === "review");
+  if (!worked.length || !worked.some((x) => x.sec > 0)) return null;
+  const totalSec = worked.reduce((acc, x) => acc + x.sec, 0);
+  const avgMin = (totalSec / worked.length / 60).toFixed(1).replace(/\.0$/, "");
+  const parts = worked.map(({ sub, sec }) =>
+    `${sub.label} ${fmtSplit(sec)}${sub.status === "solved" ? " ✓" : sub.status === "review" ? " ?" : ""}`);
+  return `${parts.join(" · ")} · avg ${avgMin}m`;
+}
+
 let focusEl: HTMLElement | null = null;
 let focusTick: ReturnType<typeof setInterval> | null = null;
+let focusKeyHandler: ((e: KeyboardEvent) => void) | null = null;
+let editingTarget: { id: string; where: "hero" | "pill" } | null = null;
+let lastSubSignature = "";
+
 function renderFocus() {
   const t = store.state.timer;
-  if (t.state === "idle") { focusEl?.classList.add("out"); const el = focusEl; setTimeout(() => el?.remove(), 300); focusEl = null; if (focusTick) clearInterval(focusTick); focusTick = null; return; }
+  if (t.state === "idle") {
+    focusEl?.classList.add("out");
+    const el = focusEl;
+    setTimeout(() => el?.remove(), 300);
+    focusEl = null;
+    if (focusTick) { clearInterval(focusTick); focusTick = null; }
+    if (focusKeyHandler) { document.removeEventListener("keydown", focusKeyHandler); focusKeyHandler = null; }
+    editingTarget = null;
+    lastSubSignature = "";
+    return;
+  }
   const task = t.task_id ? store.state.tasks.find((x) => x.id === t.task_id) : undefined;
   const title = (t.block_id ? store.state.blocks.find((b) => b.id === t.block_id)?.title : undefined)
     ?? (task ? `${task.course ? `${task.course}: ` : ""}${task.title}` : undefined) ?? store.state.buckets.find((b) => b.key === t.bucket)?.name;
@@ -1678,23 +2002,191 @@ function renderFocus() {
         }
       },
     });
+    const subtimerDock = h("section", { class: "subtimer-dock", id: "subtimer-dock", "aria-label": "Problem stopwatches" },
+      h("div", { class: "subtimer-hero", id: "subtimer-hero" }),
+      h("div", { class: "subtimer-pills", id: "subtimer-pills" }),
+      h("div", { class: "subtimer-kbd-hint" },
+        h("span", null, "Keys 1–9 switch problem · Enter marks solved & next"),
+        h("span", null, "Double-click label to rename")));
     focusEl = h("div", { class: `focus ${COLORS[t.bucket ?? SCHOOL] ?? "teal"}`, role: "dialog", "aria-label": "Study mode" },
       h("div", { class: "focus-inner" },
         h("small", { class: "focus-kicker" }, "Study mode"),
         h("h1", { id: "focus-title" }),
         nextInp,
         h("div", { class: "focus-dial" }, h("div", { class: "focus-ring", id: "focus-ring" }), h("div", { class: "focus-time", id: "focus-time" })),
+        subtimerDock,
         dumpInp,
         h("div", { class: "row center" },
           h("button", { class: "btn glass big", id: "focus-pp", onclick: () => store.state.timer.state === "running" ? engine.timerPause() : engine.timerResume() }),
           h("button", { class: "btn primary big", onclick: openFinish }, svg(ICON.check), "Finish")),
         h("button", { class: "link light", onclick: async () => { if (await confirmSheet("Cancel this session?", "Nothing will be logged.", "Cancel session")) engine.timerCancel(); } }, "Cancel session")));
     document.body.appendChild(focusEl);
+    focusKeyHandler = (e: KeyboardEvent) => {
+      if (!focusEl || store.state.timer.state === "idle") return;
+      if (document.querySelector("#overlay .scrim")) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const tag = activeEl?.tagName ?? "";
+      if (/INPUT|TEXTAREA|SELECT/.test(tag)) return;
+      if (e.key >= "1" && e.key <= "9") {
+        const sub = store.state.timer.subtimers?.[Number(e.key) - 1];
+        if (sub) { e.preventDefault(); engine.subtimerSelect(sub.id); }
+        return;
+      }
+      if (e.key === "Enter" && tag !== "BUTTON" && tag !== "A") {
+        e.preventDefault();
+        engine.subtimerNext("solved");
+      }
+    };
+    document.addEventListener("keydown", focusKeyHandler);
   }
   focusEl.className = `focus ${COLORS[t.bucket ?? SCHOOL] ?? "teal"} ${t.state}`;
   focusEl.querySelector("#focus-title")!.textContent = title ?? "Focus";
   const pp = focusEl.querySelector("#focus-pp")!;
   pp.replaceChildren(svg(t.state === "running" ? ICON.pause : ICON.play), t.state === "running" ? "Pause" : "Resume");
+
+  const subs = t.subtimers ?? [];
+  const activeSub = subs.find((s) => s.id === t.active_subtimer_id) ?? subs[0];
+  const editKey = editingTarget ? `${editingTarget.id}@${editingTarget.where}` : "";
+  const sig = `${t.state}|${activeSub?.id ?? ""}|${editKey}|${subs.map((x) => `${x.id}:${x.label}:${x.state}:${x.status ?? "open"}`).join(",")}`;
+  const isTypingRename = !!(editingTarget && focusEl.querySelector(".subtimer-rename-input"));
+
+  if (sig !== lastSubSignature && !isTypingRename) {
+    lastSubSignature = sig;
+    const heroHost = focusEl.querySelector("#subtimer-hero")!;
+    const pillsHost = focusEl.querySelector("#subtimer-pills")!;
+    const makeRenameInput = (sub: Subtimer) => {
+      let finished = false;
+      const commit = (save: boolean) => {
+        if (finished) return;
+        finished = true;
+        const val = inp.value.trim();
+        editingTarget = null;
+        if (save && val && val !== sub.label) engine.subtimerRename(sub.id, val);
+        else renderFocus();
+      };
+      const inp = h("input", {
+        class: "subtimer-rename-input",
+        value: sub.label,
+        maxlength: "40",
+        "aria-label": `Rename ${sub.label}`,
+        onclick: (e: Event) => e.stopPropagation(),
+        onkeydown: (e: KeyboardEvent) => {
+          if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); commit(true); }
+          else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); commit(false); }
+        },
+        onblur: () => commit(true),
+      });
+      requestAnimationFrame(() => { inp.focus(); inp.select(); });
+      return inp;
+    };
+
+    if (!activeSub) {
+      heroHost.replaceChildren(
+        h("div", { class: "subtimer-hero-main" },
+          h("span", { class: "subtimer-dot paused", "aria-hidden": "true" }),
+          h("span", { class: "small" }, "Track per-problem splits")),
+        h("div", { class: "subtimer-hero-actions" },
+          h("button", { type: "button", class: "sub-btn primary-glass", onclick: () => engine.subtimerAdd() }, "+ Problem")));
+      pillsHost.replaceChildren();
+    } else {
+      const isSubRunning = t.state === "running" && activeSub.state === "running";
+      const dotCls = isSubRunning ? "running" : activeSub.state === "done" ? "done" : "paused";
+      heroHost.replaceChildren(
+        h("div", { class: "subtimer-hero-main" },
+          h("span", { id: "subtimer-hero-dot", class: `subtimer-dot ${dotCls}`, "aria-hidden": "true" }),
+          editingTarget?.id === activeSub.id && editingTarget.where === "hero"
+            ? makeRenameInput(activeSub)
+            : h("button", {
+                type: "button",
+                class: "subtimer-name-btn",
+                title: "Click to rename problem",
+                onclick: () => { editingTarget = { id: activeSub.id, where: "hero" }; renderFocus(); },
+              }, activeSub.label),
+          h("span", { id: "subtimer-hero-time", class: "subtimer-hero-time" }, fmtStopwatch(engine.subtimerElapsed(activeSub)))),
+        h("div", { class: "subtimer-hero-actions" },
+          h("button", {
+            type: "button",
+            class: "sub-btn",
+            title: isSubRunning ? "Pause problem stopwatch" : "Start problem stopwatch",
+            onclick: () => engine.subtimerToggle(activeSub.id),
+          }, svg(isSubRunning ? ICON.pause : ICON.play), isSubRunning ? "Pause" : "Start"),
+          h("button", {
+            type: "button",
+            class: `sub-btn review ${activeSub.status === "review" ? "active" : ""}`,
+            title: activeSub.status === "review" ? "Clear review flag" : "Flag for review & move to next",
+            onclick: () => activeSub.status === "review"
+              ? engine.subtimerMark(activeSub.id, "open")
+              : engine.subtimerNext("review"),
+          }, "Review ?"),
+          h("button", {
+            type: "button",
+            class: "sub-btn primary-glass",
+            title: "Mark solved & advance to next (Enter)",
+            onclick: () => engine.subtimerNext("solved"),
+          }, "Solved & Next →"),
+          h("button", {
+            type: "button",
+            class: "sub-btn",
+            title: "Add another problem stopwatch",
+            onclick: () => engine.subtimerAdd(),
+          }, "+ Problem")));
+
+      pillsHost.replaceChildren(...subs.map((sub) => {
+        const isActive = sub.id === activeSub.id;
+        const status = sub.status ?? "open";
+        const elSec = engine.subtimerElapsed(sub);
+        const pace = subtimerPace(elSec);
+        const pill = h("div", {
+          class: `subtimer-pill ${isActive ? "active" : ""} ${status === "solved" ? "solved" : status === "review" ? "review" : ""}`,
+          role: "button",
+          tabindex: "0",
+          "data-sub-id": sub.id,
+          "aria-pressed": String(isActive),
+          title: `${sub.label} — click to switch, double-click to rename`,
+          onclick: () => {
+            if (editingTarget?.id === sub.id) return;
+            engine.subtimerSelect(sub.id);
+          },
+          onkeydown: (e: KeyboardEvent) => {
+            if (e.key === " " && e.target === pill) { e.preventDefault(); engine.subtimerSelect(sub.id); }
+          },
+        },
+          h("div", { class: "subtimer-pill-top" },
+            editingTarget?.id === sub.id && editingTarget.where === "pill"
+              ? makeRenameInput(sub)
+              : h("span", {
+                  class: "subtimer-pill-label",
+                  ondblclick: (e: Event) => {
+                    e.stopPropagation();
+                    editingTarget = { id: sub.id, where: "pill" };
+                    renderFocus();
+                  },
+                }, sub.label),
+            status === "solved"
+              ? h("span", { class: "subtimer-pill-badge solved", "aria-label": "Solved" }, "✓")
+              : status === "review"
+                ? h("span", { class: "subtimer-pill-badge review", "aria-label": "Needs review" }, "?")
+                : null),
+          h("span", { class: "subtimer-pill-time" }, fmtStopwatch(elSec)),
+          h("button", {
+            type: "button",
+            class: "subtimer-reset",
+            title: `Reset ${sub.label}`,
+            "aria-label": `Reset ${sub.label}`,
+            onclick: (e: Event) => { e.stopPropagation(); engine.subtimerReset(sub.id); },
+          }, "↺"),
+          h("div", { class: "subtimer-pace", "aria-hidden": "true" },
+            h("i", {
+              class: "subtimer-pace-bar",
+              "data-pace": pace,
+              style: `width:${subtimerPaceWidth(elSec, isActive)}`,
+            })));
+        return pill;
+      }));
+    }
+  }
+
   const tick = () => {
     if (!focusEl) return;
     const el = engine.timerElapsed();
@@ -1709,6 +2201,24 @@ function renderFocus() {
     const C = Number(fg!.getAttribute("stroke-dasharray"));
     fg!.style.strokeDashoffset = String(C * (1 - frac));
     if (left <= 0 && !focusEl.dataset.chimed) { focusEl.dataset.chimed = "1"; chime(); }
+
+    const curTimer = store.state.timer;
+    const curSubs = curTimer.subtimers ?? [];
+    const curActive = curSubs.find((s) => s.id === curTimer.active_subtimer_id) ?? curSubs[0];
+    const heroTime = focusEl.querySelector("#subtimer-hero-time");
+    if (heroTime && curActive) heroTime.textContent = fmtStopwatch(engine.subtimerElapsed(curActive));
+    for (const sub of curSubs) {
+      const pill = focusEl.querySelector<HTMLElement>(`.subtimer-pill[data-sub-id="${CSS.escape(sub.id)}"]`);
+      if (!pill) continue;
+      const subEl = engine.subtimerElapsed(sub);
+      const timeNode = pill.querySelector(".subtimer-pill-time");
+      if (timeNode) timeNode.textContent = fmtStopwatch(subEl);
+      const paceBar = pill.querySelector<HTMLElement>(".subtimer-pace-bar");
+      if (paceBar) {
+        paceBar.dataset.pace = subtimerPace(subEl);
+        paceBar.style.width = subtimerPaceWidth(subEl, curActive?.id === sub.id);
+      }
+    }
   };
   tick();
   if (!focusTick) focusTick = setInterval(tick, 1000);
@@ -1732,6 +2242,7 @@ function openFinish() {
   let energy: "low" | "med" | "high" = "med";
   let confidence: 1 | 2 | 3 = 2;
   const isTask = !!store.state.timer.task_id;
+  const splitsText = formatSplitsText(store.state.timer.subtimers, (sub) => engine.subtimerElapsed(sub));
   const pick = (grp: HTMLElement, btn: HTMLElement) => { for (const b of grp.children) { b.classList.remove("on"); b.setAttribute("aria-pressed", "false"); } btn.classList.add("on"); btn.setAttribute("aria-pressed", "true"); };
   const eg = h("div", { class: "choice" }, ([["low", ICON.battery, "Drained"], ["med", ICON.smile, "Okay"], ["high", ICON.bolt, "Energized"]] as const).map(([k, e, l]) => {
     const b = h("button", { type: "button", class: k === "med" ? "on" : "", "aria-pressed": String(k === "med"), onclick: () => { energy = k; pick(eg, b); } }, svg(e), l); return b;
@@ -1745,6 +2256,9 @@ function openFinish() {
     if (outcome === "done") { confetti(); toast(confidence === 1 && recallInp.value.trim() ? "Logged + scheduled a spaced 20m review." : "Logged. Nice work! 🎉", "ok"); } else toast("Logged. The plan adjusted.", "ok");
   };
   const close = sheet("How did it go?", h("div", { class: "stack" },
+    splitsText ? h("div", { class: "splits-summary" },
+      h("span", { class: "splits-label" }, "Problem Splits"),
+      h("p", { class: "splits-line" }, splitsText)) : null,
     h("label", null, "Recall / takeaway (optional)", recallInp),
     h("p", { class: "muted" }, "Confidence on this material?"), cg,
     h("p", { class: "muted" }, "How's your energy?"), eg,
@@ -2431,15 +2945,15 @@ function buildProtectedSection() {
     const cr = cur.rules;
     const todayPrefix = fmtDate(now());
     const upcoming = [...cur.events]
-      .filter((ev) => ev.end >= todayPrefix)
+      .filter((ev) => ev.end >= todayPrefix && !isHiddenHold(ev))
       .sort((a, b) => a.start.localeCompare(b.start));
     const fixedItems: { label: string; detail: string; kind: string; id?: string }[] = [
       { label: "School", detail: `${clockLabel(cr.school_start)}–${clockLabel(cr.school_end)} (weekdays, non-holidays)`, kind: "rule" },
       ...(cr.after_school_min + (cr.commute_min ?? 0) > 0
-        ? [{ label: "After-school break", detail: `${cr.after_school_min} min${cr.commute_min ? ` + ${cr.commute_min} min commute` : ""}`, kind: "rule" }]
+        ? [{ label: "After-school break", detail: `${cr.after_school_min} min${cr.commute_min ? ` + ${cr.commute_min} min commute` : ""}`, kind: "recommendation" }]
         : []),
       ...(cr.dinner_min > 0
-        ? [{ label: "Dinner", detail: `${clockLabel(cr.dinner_start)} (${cr.dinner_min} min daily)`, kind: "rule" }]
+        ? [{ label: "Dinner", detail: `${clockLabel(cr.dinner_start)} (${cr.dinner_min} min daily, overridable)`, kind: "recommendation" }]
         : []),
       { label: "Sleep cutoff", detail: `${clockLabel(cr.sleep_cutoff)} daily`, kind: "rule" },
       ...upcoming.map((ev) => {
@@ -2494,6 +3008,25 @@ function openProtectedBlocks() {
     addRow));
 }
 
+function openStudyGraph() {
+  openStudyGraphSheet({
+    state: store.state,
+    now,
+    sheet,
+    toast,
+    api,
+    onFocusTask: (taskId, bucket) => {
+      engine.timerStart({ taskId, bucket: bucket ?? SCHOOL });
+    },
+    onOpenWorksheets: () => {
+      view = "tasks";
+      tasksMode = "worksheets";
+      if (!wsLoaded) void refreshWorksheets();
+      else render();
+    },
+  });
+}
+
 function openSettings() {
   const s = store.state;
   const clockLabel = (time: string) => hm12(`${fmtDate(now())}T${time}`);
@@ -2536,10 +3069,25 @@ function openSettings() {
     addRow,
     h("h3", null, "Goals & AI context"),
     h("div", { class: "row wrap" },
-      h("button", { type: "button", class: "btn", onclick: () => { close(); openGoals(); } }, "Your goals and what the AI sees…")),
+      h("button", { type: "button", class: "btn", onclick: () => { close(); openGoals(); } }, "Your goals and what the AI sees…"),
+      h("button", { type: "button", class: "btn", onclick: () => { close(); openStudyGraph(); } }, svg(ICON.spark), "Study Graph")),
     h("h3", null, "Connections"),
     h("div", { class: "row wrap" },
       h("button", { type: "button", class: "btn", onclick: () => { close(); void openConnections(); } }, "Connect Discord, Gmail, Canvas & AI…"),
+      h("button", {
+        type: "button",
+        class: "btn",
+        onclick: () => {
+          close();
+          openExtensionSheet({
+            sheet,
+            toast,
+            api,
+            state: store.state,
+            onSaved: () => { void store.pull(); },
+          });
+        },
+      }, "Focus Extension & Website Insights…"),
       h("button", { type: "button", class: "btn ghost", onclick: () => { close(); void openSetupWizard(); } }, "Setup Wizard")),
     h("label", null, "Canvas calendar feed (fallback)", ics),
     h("label", { class: "toggle" }, motion, h("span", null, "Animations")),
@@ -2596,6 +3144,10 @@ async function openConnections() {
 
   const canvasUrl = h("input", { value: String(cfg.canvas_base_url ?? "https://esuhsd.instructure.com"), placeholder: "https://esuhsd.instructure.com" });
   const canvasTok = h("input", { type: "password", placeholder: savedHint(cfg.canvas_configured, "Canvas API Access Token"), autocomplete: "off" });
+
+  const driveRemote = h("input", { value: String(cfg.drive_rclone_remote ?? ""), placeholder: "rclone remote name, e.g. gdrive" });
+  const driveRoot = h("input", { value: String(cfg.drive_root_folder ?? ""), placeholder: "Root folder ID (optional)" });
+  const driveTrackFolders = h("input", { value: String(cfg.drive_track_folders ?? ""), placeholder: "USAAIO=<id>, PHYSICS=<id>, AIME=<id>" });
 
   const savedLLMUrl = String(cfg.local_llm_url ?? "http://127.0.0.1:11434/v1");
   const initialProvider = savedLLMUrl.includes("openrouter.ai") ? "openrouter"
@@ -2869,9 +3421,9 @@ async function openConnections() {
   drawFreeCatalog();
   if (currentProvider === "openrouter") void loadFreeCatalog();
 
-  const serviceIds = ["email", "discord", "canvas", "ai"] as const;
+  const serviceIds = ["email", "discord", "canvas", "drive", "ai"] as const;
   const serviceLabels: Record<(typeof serviceIds)[number], string> = {
-    email: "Email", discord: "Discord", canvas: "Canvas", ai: "AI model",
+    email: "Email", discord: "Discord", canvas: "Canvas", drive: "Google Drive", ai: "AI model",
   };
   const serviceTabs: HTMLButtonElement[] = [];
   const servicePanels: HTMLElement[] = [];
@@ -2902,7 +3454,7 @@ async function openConnections() {
           serviceTabs[next].focus();
         } },
         h("span", { class: "connection-tab-name" }, serviceLabels[id]),
-        h("small", null, id === "ai" ? "OpenRouter, OpenAI, local" : id === "email" ? "Gmail or other mail" : id === "discord" ? "Channels & webhooks" : "Classes & assignments"));
+        h("small", null, id === "ai" ? "OpenRouter, OpenAI, local" : id === "email" ? "Gmail or other mail" : id === "discord" ? "Channels & webhooks" : id === "drive" ? "Worksheet folders" : "Classes & assignments"));
       serviceTabs.push(tab);
       return tab;
     }));
@@ -2930,6 +3482,9 @@ async function openConnections() {
           discord_webhook_url: webhook.value.trim(),
           canvas_base_url: canvasUrl.value.trim(),
           canvas_api_token: canvasTok.value.trim(),
+          drive_rclone_remote: driveRemote.value.trim(),
+          drive_root_folder: driveRoot.value.trim(),
+          drive_track_folders: driveTrackFolders.value.trim(),
           local_llm_url: llmUrl.value.trim(),
           local_llm_model: llmModel.value.trim(),
           local_llm_fallbacks: llmFallbacks.value.trim(),
@@ -2970,6 +3525,13 @@ async function openConnections() {
           h("div", null, h("h3", null, "Canvas"), h("p", null, "Sync classes, assignments, and due dates."))),
         h("label", null, "Canvas URL", canvasUrl),
         h("label", null, "API token", canvasTok))),
+      servicePanel("drive", h("section", { class: "connection-card drive" },
+        h("div", { class: "connection-card-head" }, h("span", { class: "connection-icon" }, svg(ICON.download)),
+          h("div", null, h("h3", null, "Google Drive"), h("p", null, "Two-way worksheet sync with your Drive folders (via rclone on the relay)."))),
+        h("label", null, "rclone remote name", driveRemote),
+        h("label", null, "Root folder ID (optional)", driveRoot),
+        h("label", { class: "connection-full" }, "Track folders (KEY=<folder ID>, comma-separated)", driveTrackFolders),
+        h("p", { class: "muted small" }, "Worksheets live in the Tasks → Worksheets tab. Leave these blank to keep the values already saved on the relay."))),
       servicePanel("ai", h("section", { class: "connection-card relay" },
         h("div", { class: "connection-card-head" }, h("span", { class: "connection-icon" }, svg(ICON.spark)),
           h("div", null, h("h3", null, "AI model provider"), h("p", null, "Choose where Study Relay sends AI requests. Each provider keeps its own saved key."))),
@@ -3138,6 +3700,7 @@ document.addEventListener("keydown", (e) => {
   if (!store.state.tasks.length && integrations.canvas_server_token) void doCanvasSync();
   else void engine.estimateMissing();
   void refreshGrades();
+  void seedTrackDriveFolders(); // once per session: register the track Drive folders with the relay
   setInterval(async () => {
     if (document.hidden && store.status === "synced") return; // an unsaved edit still retries in the background
     if (await store.pull()) engine.afterSync();

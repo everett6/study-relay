@@ -191,8 +191,8 @@ func matchPlannedBlock(b *Block, blockID, match string) bool {
 	return match != "" && b.Status == "planned" && strings.Contains(strings.ToLower(b.Title+" "+b.Bucket), strings.ToLower(match))
 }
 
-// cancelBlock removes a planned block so that it stays removed: the web app re-plans after every
-// change, so the freed time is blacked out, and a goal with nothing else that day is kept off it.
+// cancelBlock removes a planned block cleanly without blacking out the freed wall-clock slot;
+// a goal with no remaining blocks that day is added to SkipGoalDates so it does not bounce back.
 func (s *Server) cancelBlock(st *State, idx int) Block {
 	gone := st.Blocks[idx]
 	st.Blocks = append(st.Blocks[:idx], st.Blocks[idx+1:]...)
@@ -200,7 +200,6 @@ func (s *Server) cancelBlock(st *State, idx int) Block {
 	if gone.Status != "planned" || gone.Date < today {
 		return gone
 	}
-	st.Events = append(st.Events, Event{ID: "cut-" + s.newID(), Title: "Removed block", Kind: "blackout", Start: gone.Start, End: gone.End})
 	key := gone.Bucket
 	if gone.Habit != "" { // a routine is skipped that day by its own id
 		key = gone.Habit
@@ -521,6 +520,8 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				Course         string   `json:"course"`
 				Bucket         string   `json:"bucket"`
 				Cat            string   `json:"category"`
+				WorkMode       string   `json:"work_mode"`
+				Priority       string   `json:"priority"`
 				DueAt          string   `json:"due_at"`
 				Date           string   `json:"date"`
 				Start          string   `json:"start"`
@@ -543,7 +544,7 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				return err
 			}
 			switch op.Op {
-			case "complete":
+			case "complete", "dismiss":
 				t := st.task(op.TaskID)
 				if t == nil && op.Match != "" {
 					var err error
@@ -554,13 +555,13 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				if t == nil {
 					continue
 				}
-				t.Status = "done"
-				for j := range st.Blocks {
-					if st.Blocks[j].TaskID == t.ID && st.Blocks[j].Status == "planned" {
-						st.Blocks[j].Status = "done"
-					}
+				if op.Op == "dismiss" {
+					t.Status = "dismissed"
+				} else {
+					t.Status = "done"
 				}
-				applied = append(applied, "complete:"+t.Title)
+				s.freeTaskBlocks(st, t.ID, now, op.Op == "complete")
+				applied = append(applied, op.Op+":"+t.Title)
 			case "add":
 				if op.Title == "" {
 					continue
@@ -577,9 +578,13 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				if cat == "" {
 					cat = "homework"
 				}
+				pri := op.Priority
+				if pri == "normal" {
+					pri = ""
+				}
 				t := Task{
 					ID: "mcp-" + s.newID(), Source: "mcp", Course: op.Course, Title: op.Title,
-					Category: cat, TaskType: typeOf[cat], DueAt: op.DueAt, CognitiveLoad: load,
+					Category: cat, TaskType: typeOf[cat], WorkMode: op.WorkMode, Priority: pri, DueAt: op.DueAt, CognitiveLoad: load,
 					LLMMinutes: est, EstMinutes: est, Confidence: 0.85,
 					Blocks: blocksFor(est, st.Rules.BlockMin, st.Rules.MinBlockMin), EstSource: "human", Status: "open",
 				}
@@ -612,6 +617,7 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 									}
 								}
 								b.Date, b.Start, b.End, b.Locked = op.Date, ns.Format(localLayout), ne.Format(localLayout), true
+								clearHiddenHoldsOver(st, b.Start, b.End, s.loc)
 								applied = append(applied, "move:"+b.Title)
 								warn(*b)
 							}
@@ -656,6 +662,7 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 					Locked: locked,
 				}
 				st.Blocks = append(st.Blocks, b)
+				clearHiddenHoldsOver(st, b.Start, b.End, s.loc)
 				applied = append(applied, "schedule_block:"+b.Title)
 				warn(b)
 			case "set_recurring":
@@ -948,8 +955,17 @@ func (s *Server) toolDailyBriefing(date string) (map[string]any, error) {
 	}
 	targetDay, _ := time.ParseInLocation(dateLayout, ds, s.loc)
 	holiday := schoolHolidayName(targetDay)
+	visibleEvents := []Event{}
+	for _, ev := range st.Events {
+		if !isHiddenHoldEvent(ev) && strings.HasPrefix(ev.Start, ds) {
+			visibleEvents = append(visibleEvents, ev)
+		}
+	}
+	sg := QueryStudyGraph(st, now, "", 280)
 	return map[string]any{
 		"date":                  ds,
+		"events":                visibleEvents,
+		"grade_focus":           courseGradeFocusMap(st, now),
 		"holiday":               holiday,
 		"school_day":            isSchoolDay(st.Rules, targetDay),
 		"now":                   now.Format(localLayout),
@@ -968,6 +984,12 @@ func (s *Server) toolDailyBriefing(date string) (map[string]any, error) {
 		"active_quiet_by_day":   st.Rules.QuietByDay,
 		"quiet_weekday_windows": st.Rules.QuietWeekday,
 		"quiet_weekend_windows": st.Rules.QuietWeekend,
+		"browser_focus":         ComputeBrowserInsights(st.BrowserUsage, now),
+		"study_graph": map[string]any{
+			"stats":         sg.Stats,
+			"summary_lines": sg.SummaryLines,
+			"top_bridges":   sg.TopBridges,
+		},
 	}, nil
 }
 
@@ -1004,19 +1026,48 @@ func (s *Server) toolPlanningContext(date string, days int) (map[string]any, err
 	if err != nil {
 		return nil, err
 	}
+	focus := courseGradeFocusMap(st, now)
 	openTasks := []map[string]any{}
 	for _, t := range st.Tasks {
 		if t.Status != "open" {
 			continue
 		}
+		score := taskPriorityScore(t, st, focus, now, s.loc)
 		openTasks = append(openTasks, map[string]any{
-			"id":             t.ID,
-			"course":         t.Course,
-			"title":          t.Title,
-			"due_at":         t.DueAt,
-			"est_minutes":    t.EstMinutes,
-			"cognitive_load": t.CognitiveLoad,
+			"id":                t.ID,
+			"course":            t.Course,
+			"title":             t.Title,
+			"due_at":            t.DueAt,
+			"est_minutes":       t.EstMinutes,
+			"cognitive_load":    t.CognitiveLoad,
+			"category":          t.Category,
+			"work_mode":         t.WorkMode,
+			"priority":          t.Priority,
+			"preclear_by":       t.PreclearBy,
+			"remaining_minutes": taskRemainingMin(t),
+			"priority_score":    score,
+			"first_step":        t.FirstStep,
 		})
+	}
+	sort.SliceStable(openTasks, func(i, j int) bool {
+		return openTasks[i]["priority_score"].(float64) > openTasks[j]["priority_score"].(float64)
+	})
+	tomorrow := now.In(s.loc).AddDate(0, 0, 1)
+	tomorrowDate := tomorrow.Format(dateLayout)
+	tomorrowBlocks := []Block{}
+	for _, b := range st.Blocks {
+		if b.Date == tomorrowDate {
+			tomorrowBlocks = append(tomorrowBlocks, b)
+		}
+	}
+	tomorrowEvents := []Event{}
+	for _, ev := range st.Events {
+		if !isHiddenHoldEvent(ev) && strings.HasPrefix(ev.Start, tomorrowDate) {
+			tomorrowEvents = append(tomorrowEvents, ev)
+		}
+	}
+	tomorrowPlan := map[string]any{
+		"date": tomorrowDate, "blocks": tomorrowBlocks, "events": tomorrowEvents,
 	}
 	gradesSummary := make([]map[string]any, 0, len(st.Grades))
 	for _, g := range st.Grades {
@@ -1025,6 +1076,15 @@ func (s *Server) toolPlanningContext(date string, days int) (map[string]any, err
 		})
 	}
 	targetDay, _ := time.ParseInLocation(dateLayout, ds, s.loc)
+	recent := []map[string]any{}
+	for i := len(st.Worksheets) - 1; i >= 0 && len(recent) < 10; i-- {
+		w := st.Worksheets[i]
+		m := worksheetToMap(&w)
+		delete(m, "content")
+		delete(m, "problems")
+		recent = append(recent, m)
+	}
+	sg := QueryStudyGraph(st, now, "", 280)
 	return map[string]any{
 		"date":                 ds,
 		"now":                  now.Format(localLayout),
@@ -1041,8 +1101,19 @@ func (s *Server) toolPlanningContext(date string, days int) (map[string]any, err
 		"flags":                st.Flags,
 		"at_risk":              st.Meta.AtRisk,
 		"open_tasks":           openTasks,
+		"grade_focus":          focus,
+		"tomorrow_plan":        tomorrowPlan,
 		"week":                 week,
 		"multi_day_free_slots": slots["slots"],
+		"worksheets_count":     len(st.Worksheets),
+		"drive_folders":        st.DriveFolders,
+		"recent_worksheets":    recent,
+		"browser_focus":        ComputeBrowserInsights(st.BrowserUsage, now),
+		"study_graph": map[string]any{
+			"stats":         sg.Stats,
+			"summary_lines": sg.SummaryLines,
+			"top_bridges":   sg.TopBridges,
+		},
 	}, nil
 }
 
@@ -1216,14 +1287,7 @@ func (s *Server) toolDeleteTaskOrEvent(taskID, eventID string, replan bool) (map
 				nextTasks = append(nextTasks, t)
 			}
 			st.Tasks = nextTasks
-			nextBlocks := make([]Block, 0, len(st.Blocks))
-			for _, b := range st.Blocks {
-				if b.TaskID == taskID && b.Status == "planned" {
-					continue
-				}
-				nextBlocks = append(nextBlocks, b)
-			}
-			st.Blocks = nextBlocks
+			s.freeTaskBlocks(st, taskID, now, false)
 		}
 		if eventID != "" {
 			nextEvents := make([]Event, 0, len(st.Events))

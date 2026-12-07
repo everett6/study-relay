@@ -2,7 +2,7 @@
 // Pure helpers; the engine applies them and re-plans everything else around the result.
 
 import type { Block, CalEvent, State, Task } from "../core/types";
-import { customTitle, fixedSpans, isPianoItem } from "../core/schedule";
+import { customTitle, fixedSpans, isHiddenHold, isPianoItem } from "../core/schedule";
 import { fmtDate, fmtLocal, minutesBetween, parseLocal, startOfDay } from "../core/time";
 import { resolveBucket, resolveTarget } from "../ai/heuristics";
 
@@ -33,7 +33,7 @@ export function checkRange(st: State, date: string, start: string, end: string, 
   if (minutesBetween(s, e) < 5) return bad("A block needs at least 5 minutes.");
   const hits: { title: string; from: Date }[] = [];
   const events = st.events.filter((x) => !ignore.has(x.id) && !x.deleted_at);
-  for (const f of fixedSpans(st.rules, startOfDay(s), events)) if (s < f.e && e > f.s) hits.push({ title: f.title.replace(/ \(hard cutoff\)/, ""), from: f.s });
+  for (const f of fixedSpans(st.rules, startOfDay(s), events)) if (!isHiddenHold(f) && s < f.e && e > f.s) hits.push({ title: f.title.replace(/ \(hard cutoff\)/, ""), from: f.s });
   for (const b of st.blocks) {
     if (ignore.has(b.id) || b.deleted_at || b.date !== date || b.status === "missed" || (!b.locked && b.status !== "done")) continue;
     if (s < parseLocal(b.end) && e > parseLocal(b.start)) hits.push({ title: `${b.title} (${b.status === "done" ? "done" : "kept"})`, from: parseLocal(b.start) });

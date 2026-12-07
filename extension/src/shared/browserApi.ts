@@ -1,0 +1,223 @@
+import type { BrowserName, ExtMessage } from "./types";
+
+export interface ExtensionTab {
+  id?: number;
+  windowId?: number;
+  url?: string;
+  active?: boolean;
+  incognito?: boolean;
+}
+
+export interface ExtensionWindow {
+  id?: number;
+  focused?: boolean;
+  incognito?: boolean;
+}
+
+export interface DnrRule {
+  id: number;
+  priority: number;
+  action: {
+    type: "redirect" | "block" | "allow";
+    redirect?: {
+      extensionPath?: string;
+      url?: string;
+    };
+  };
+  condition: {
+    urlFilter: string;
+    resourceTypes: string[];
+  };
+}
+
+export interface ExtensionMessageSender {
+  id?: string;
+  url?: string;
+  tab?: ExtensionTab;
+}
+
+export interface ExtensionApi {
+  runtime: {
+    getURL(path: string): string;
+    sendMessage<T = unknown>(message: unknown): Promise<T>;
+    openOptionsPage?: () => Promise<void> | void;
+    lastError?: { message?: string };
+    onInstalled?: {
+      addListener(cb: (details: { reason?: string }) => void): void;
+    };
+    onStartup?: {
+      addListener(cb: () => void): void;
+    };
+    onMessage?: {
+      addListener(
+        cb: (
+          message: unknown,
+          sender: ExtensionMessageSender,
+          sendResponse: (response?: unknown) => void
+        ) => boolean | void
+      ): void;
+    };
+  };
+  storage: {
+    local: {
+      get(keys?: string | string[] | Record<string, unknown> | null): Promise<Record<string, unknown>>;
+      set(items: Record<string, unknown>): Promise<void>;
+      remove(keys: string | string[]): Promise<void>;
+      clear?: () => Promise<void>;
+    };
+  };
+  tabs: {
+    query(queryInfo: {
+      active?: boolean;
+      currentWindow?: boolean;
+      lastFocusedWindow?: boolean;
+    }): Promise<ExtensionTab[]>;
+    get?: (tabId: number) => Promise<ExtensionTab>;
+    create?: (createProperties: { url?: string; active?: boolean }) => Promise<ExtensionTab>;
+    update(tabId: number, updateProperties: { url?: string }): Promise<ExtensionTab | void>;
+    onActivated?: {
+      addListener(cb: (activeInfo: { tabId: number; windowId?: number }) => void): void;
+    };
+    onUpdated?: {
+      addListener(
+        cb: (tabId: number, changeInfo: { url?: string; status?: string }, tab: ExtensionTab) => void
+      ): void;
+    };
+  };
+  windows?: {
+    WINDOW_ID_NONE?: number;
+    getLastFocused?: (queryOptions?: { populate?: boolean }) => Promise<ExtensionWindow>;
+    onFocusChanged?: {
+      addListener(cb: (windowId: number) => void): void;
+    };
+  };
+  alarms?: {
+    create(
+      name: string,
+      alarmInfo: { delayInMinutes?: number; periodInMinutes?: number; when?: number }
+    ): Promise<void> | void;
+    clear(name: string): Promise<boolean> | void;
+    get?: (name: string) => Promise<{ name: string; scheduledTime: number } | undefined>;
+    onAlarm?: {
+      addListener(cb: (alarm: { name: string }) => void): void;
+    };
+  };
+  idle?: {
+    queryState?: (detectionIntervalInSeconds: number) => Promise<"active" | "idle" | "locked">;
+    setDetectionInterval?: (intervalInSeconds: number) => void;
+    onStateChanged?: {
+      addListener(cb: (newState: "active" | "idle" | "locked") => void): void;
+    };
+  };
+  action?: {
+    setBadgeText?: (details: { text: string; tabId?: number }) => Promise<void> | void;
+    setBadgeBackgroundColor?: (details: { color: string; tabId?: number }) => Promise<void> | void;
+    setTitle?: (details: { title: string; tabId?: number }) => Promise<void> | void;
+  };
+  declarativeNetRequest?: {
+    getDynamicRules(): Promise<DnrRule[]>;
+    updateDynamicRules(options: { removeRuleIds?: number[]; addRules?: DnrRule[] }): Promise<void>;
+  };
+}
+
+interface GlobalWithExtension {
+  browser?: ExtensionApi;
+  chrome?: ExtensionApi;
+}
+
+/**
+ * Return the active WebExtension API namespace (`browser` preferred over `chrome`).
+ */
+export function getExtensionApi(): ExtensionApi | null {
+  const g = globalThis as GlobalWithExtension;
+  if (g.browser?.runtime) return g.browser;
+  if (g.chrome?.runtime) return g.chrome;
+  return null;
+}
+
+/**
+ * Detect Chrome, Firefox, or Safari from the runtime extension URL scheme.
+ */
+export function detectBrowser(api: ExtensionApi | null = getExtensionApi()): BrowserName {
+  try {
+    const base = api?.runtime?.getURL?.("") ?? "";
+    if (base.startsWith("moz-extension:")) return "firefox";
+    if (base.startsWith("safari-web-extension:") || base.startsWith("safari-extension:")) {
+      return "safari";
+    }
+  } catch {
+    // Ignore errors outside extension runtimes.
+  }
+  return "chrome";
+}
+
+/**
+ * Send a typed message to the background worker using async/await.
+ */
+export async function sendMessage<T = unknown>(msg: ExtMessage): Promise<T> {
+  const api = getExtensionApi();
+  if (!api?.runtime?.sendMessage) {
+    throw new Error("Extension runtime messaging API is unavailable");
+  }
+  const response = await api.runtime.sendMessage<T>(msg);
+  if (api.runtime.lastError?.message) {
+    throw new Error(api.runtime.lastError.message);
+  }
+  return response;
+}
+
+export async function storageGet<T = unknown>(
+  keys: string | string[],
+  api: ExtensionApi | null = getExtensionApi()
+): Promise<Record<string, T>> {
+  if (!api?.storage?.local?.get) return {};
+  const result = await api.storage.local.get(keys);
+  return (result ?? {}) as Record<string, T>;
+}
+
+export async function storageSet(
+  items: Record<string, unknown>,
+  api: ExtensionApi | null = getExtensionApi()
+): Promise<void> {
+  if (!api?.storage?.local?.set) return;
+  await api.storage.local.set(items);
+}
+
+export async function storageRemove(
+  keys: string | string[],
+  api: ExtensionApi | null = getExtensionApi()
+): Promise<void> {
+  if (!api?.storage?.local?.remove) return;
+  await api.storage.local.remove(keys);
+}
+
+export async function getActiveFocusedTab(
+  api: ExtensionApi | null = getExtensionApi(),
+  options: { requireFocused?: boolean } = {}
+): Promise<ExtensionTab | null> {
+  if (!api?.tabs?.query) return null;
+  const requireFocused = options.requireFocused ?? true;
+  if (api.windows?.getLastFocused) {
+    try {
+      const win = await api.windows.getLastFocused();
+      if (requireFocused && win && win.focused === false) {
+        return null;
+      }
+      if (win?.incognito) {
+        return { incognito: true };
+      }
+    } catch {
+      // Fall back to tabs.query when getLastFocused rejects in restricted states.
+    }
+  }
+  try {
+    const tabs = await api.tabs.query({ active: true, lastFocusedWindow: true });
+    if (Array.isArray(tabs) && tabs.length > 0) {
+      return tabs[0] ?? null;
+    }
+    const fallback = await api.tabs.query({ active: true, currentWindow: true });
+    return Array.isArray(fallback) && fallback.length > 0 ? (fallback[0] ?? null) : null;
+  } catch {
+    return null;
+  }
+}

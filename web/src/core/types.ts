@@ -1,5 +1,7 @@
 // Shared state document. Mirrors server/state.go field-for-field.
 
+import type { DriveFolderItem, WorksheetItem } from "../app/worksheetsApi";
+
 export interface Rules {
   school_days: number[]; // 1=Mon .. 7=Sun
   rest_days?: number[];  // 1=Mon .. 7=Sun kept free of study
@@ -62,6 +64,7 @@ export interface Bucket {
 
 export type Category = "homework" | "quiz" | "test" | "lab" | "project";
 export type TaskType = "HW" | "Quiz" | "Exam" | "Project" | "Lab";
+export type WorkMode = "homework" | "classwork";
 
 export interface Task {
   id: string;
@@ -72,6 +75,7 @@ export interface Task {
   comments?: string[];
   category: Category;
   task_type: TaskType;
+  work_mode?: WorkMode;
   points?: number | null;
   due_at?: string;
   cognitive_load: number;
@@ -97,6 +101,12 @@ export interface Task {
   priority?: "high" | "normal" | "low";
   /** a spaced review: days it waits; the planner keeps it off earlier days */
   review_gap?: number;
+  /** the worksheet this task was assigned from (Google Drive / Study Flow vault) */
+  worksheet_id?: string;
+  /** direct download URL for the task's worksheet file */
+  download_url?: string;
+  /** link to the worksheet file in Google Drive */
+  drive_url?: string;
   updated_at?: number;
   deleted_at?: number;
 }
@@ -130,6 +140,17 @@ export interface Block {
   deleted_at?: number;
 }
 
+export type SubtimerStatus = "open" | "solved" | "review";
+
+export interface Subtimer {
+  id: string;
+  label: string;
+  state: "idle" | "running" | "paused" | "done";
+  elapsed_sec: number;
+  started_at?: string;
+  status?: SubtimerStatus;
+}
+
 export interface Timer {
   state: "idle" | "running" | "paused";
   bucket?: string;
@@ -139,6 +160,8 @@ export interface Timer {
   started_at?: string; // RFC3339
   elapsed_sec: number;
   next_action?: string;
+  subtimers?: Subtimer[];
+  active_subtimer_id?: string;
 }
 
 export interface Session {
@@ -152,6 +175,8 @@ export interface Session {
   confidence?: 1 | 2 | 3;
   note?: string;
   ended_at: string;
+  subtimers?: Subtimer[];
+  active_subtimer_id?: string;
 }
 
 export interface Feedback {
@@ -299,6 +324,76 @@ export interface StudentGoal {
   added: string; // YYYY-MM-DD
 }
 
+export type FocusMode = "study_blocks" | "strict_study" | "always" | "off";
+export type DomainCategory = "study" | "research" | "reference" | "distraction" | "neutral";
+
+export interface BrowserFocusConfig {
+  mode: FocusMode;
+  blocklist: string[];
+  allowlist: string[];
+  block_yt_shorts: boolean;
+  block_youtube_all: boolean;
+  updated_at?: string;
+}
+
+export interface DomainUsageStat {
+  category: DomainCategory;
+  seconds: number;
+  visits: number;
+  blocked: number;
+}
+
+export interface BrowserBypassLog {
+  at: string;
+  domain: string;
+  reason: string;
+  min: number;
+  browser?: string;
+}
+
+export interface BrowserUsageDay {
+  date: string;
+  by_domain: Record<string, DomainUsageStat>;
+  hourly_study_sec?: Record<string, number>;
+  hourly_dist_sec?: Record<string, number>;
+  blocked_attempts: number;
+  bypasses: number;
+  bypass_logs?: BrowserBypassLog[];
+}
+
+export interface BrowserUsage {
+  config: BrowserFocusConfig;
+  days: Record<string, BrowserUsageDay>;
+}
+
+export interface DomainInsightItem {
+  domain: string;
+  minutes: number;
+  category?: DomainCategory;
+  blocked?: number;
+}
+
+export interface BrowserInsights {
+  today_study_min: number;
+  today_distraction_min: number;
+  today_neutral_min: number;
+  today_focus_score: number | null;
+  week_study_min: number;
+  week_distraction_min: number;
+  week_focus_score: number | null;
+  blocked_today: number;
+  blocked_week: number;
+  bypasses_today: number;
+  bypasses_week: number;
+  top_study_domains: DomainInsightItem[];
+  top_distraction_domains: DomainInsightItem[];
+  peak_focus_hours: number[];
+  peak_distraction_hours: number[];
+  hourly_study_min: number[];
+  hourly_distraction_min: number[];
+  insights: string[];
+}
+
 export interface State {
   goals?: StudentGoal[];
   decisions?: ChatDecision[];
@@ -324,6 +419,12 @@ export interface State {
   usaaio?: { done: number[]; updated_at?: number };
   /** Progress for the other built-in session tracks (PHYSICS, AIME), see core/tracks.ts */
   tracks?: Record<string, { done: number[]; updated_at?: number }>;
+  /** Worksheets synced with the relay's Google Drive vault (see app/worksheetsApi.ts) */
+  worksheets?: WorksheetItem[];
+  /** Connected Drive folders for the worksheet tracks */
+  drive_folders?: DriveFolderItem[];
+  /** Focus extension rules and domain-only usage stats synced from browser extensions */
+  browser_usage?: BrowserUsage;
 }
 
 export const SCHOOL = "SCHOOL";

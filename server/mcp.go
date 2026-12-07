@@ -72,10 +72,13 @@ var readOnlyToolNames = map[string]bool{
 	"search_tasks":              true,
 	"get_assignment_details":    true,
 	"get_planning_context":      true,
+	"list_worksheets":           true,
+	"read_worksheet":            true,
 }
 
 func annotatedTools() []tool {
 	all := append(append([]tool{}, tools...), mcpToolsV2...)
+	all = append(all, mcpWorksheetTools...)
 	for i := range all {
 		ro := readOnlyToolNames[all[i].Name]
 		all[i].Annotations = &toolAnnotations{
@@ -108,9 +111,9 @@ var tools = []tool{
 	},
 	{
 		Name: "add_or_override_task",
-		Description: "Add a new task, or override the estimated minutes / cognitive load of an existing task " +
-			"(match by task_id or by a title/course substring). Overrides are logged as human corrections for " +
-			"the browser's CfC liquid network. Not for routines done every day or on set weekdays (e.g. 15 min of vocab daily): use set_daily_habit for those. " +
+		Description: "Add a new task, or override estimated minutes, cognitive load, work_mode (homework vs classwork), " +
+			"or priority of an existing task (match by task_id or by a title/course substring). Immediately adapts the schedule. " +
+			"Not for routines done every day or on set weekdays (e.g. 15 min of vocab daily): use set_daily_habit for those. " +
 			"If the request is ambiguous (one-time or every day? how long? which task?), ask the student before calling.",
 		InputSchema: obj(map[string]any{
 			"task_id":           str("existing task id"),
@@ -118,6 +121,8 @@ var tools = []tool{
 			"title":             str("title for a new task"),
 			"course":            str("course for a new task"),
 			"category":          map[string]any{"type": "string", "enum": []string{"homework", "quiz", "test", "lab", "project"}},
+			"work_mode":         map[string]any{"type": "string", "enum": []string{"homework", "classwork"}, "description": "set classwork for in-school assignments skipped at home, or homework"},
+			"priority":          map[string]any{"type": "string", "enum": []string{"high", "normal", "low"}},
 			"due_at":            str("YYYY-MM-DDTHH:MM local time"),
 			"estimated_minutes": num("minutes (5-1200)"),
 			"cognitive_load":    num("1-5"),
@@ -200,12 +205,13 @@ var tools = []tool{
 		}),
 	},
 	{
-		Name:        "mark_task_done",
-		Description: "Mark an open task as done (or reopen it) by task_id or title/course match substring. Marks associated planned blocks done and flags replan.",
+		Name: "mark_task_done",
+		Description: "Mark an open task as done or dismissed (don't have to do anymore), or reopen it, by task_id or title/course match substring. " +
+			"Frees future planned blocks for that task; the planner refills that time on its next re-plan.",
 		InputSchema: obj(map[string]any{
 			"task_id": str("existing task id"),
 			"match":   str("substring of course or title"),
-			"status":  map[string]any{"type": "string", "enum": []string{"done", "open"}},
+			"status":  map[string]any{"type": "string", "enum": []string{"done", "open", "dismissed"}},
 		}),
 	},
 	{
@@ -549,8 +555,10 @@ func (s *Server) handleRPC(rq rpcRequest) *rpcResponse {
 			"serverInfo": map[string]any{"name": "study-relay", "version": version},
 			"instructions": "Adaptive study scheduler. Times are local wall-clock (YYYY-MM-DDTHH:MM). " +
 				"Protected: school, 45-min after-school break, between-block breaks, breakfast (08:30-09:00 / before morning blocks), weekend lunch (12:00-13:30), 90-min dinner at 7 PM, 10:30 PM sleep cutoff. Always keep breakfast and lunch protected when scheduling. " +
-				"FAST PATH: For today-only questions, call get_daily_briefing once. For multi-day scheduling, call get_planning_context once instead of chaining get_week_overview, get_grades, get_momentum_and_sessions, or search_tasks separately. " +
-				"To apply tasks, blocks, recurring rules, and break/cutoff updates, call batch_update_schedule once with all actions.",
+				"Classwork tasks (work_mode:\"classwork\") are skipped at home; use add_or_override_task to switch work_mode/priority or mark_task_done (done/dismissed) to free its slots for the next re-plan. " +
+				"FAST PATH: For today-only questions, call get_daily_briefing once. For multi-day scheduling, call get_planning_context once (it includes priority_score, work_mode, grade_focus, and tomorrow_plan) instead of chaining get_week_overview, get_grades, get_momentum_and_sessions, or search_tasks separately. " +
+				"To apply tasks, blocks, recurring rules, and break/cutoff updates, call batch_update_schedule once with all actions. " +
+				"Worksheets: list_worksheets / read_worksheet inspect the vault (Drive-only files are pulled and text-extracted on demand); create_worksheet renders and syncs a worksheet to Drive and can assign it as a downloadable task; assign_worksheet_task schedules an existing worksheet.",
 		}, nil)
 	case "ping":
 		return reply(map[string]any{}, nil)
@@ -822,6 +830,9 @@ func (s *Server) callTool(name string, raw json.RawMessage) (map[string]any, err
 		}
 		return map[string]any{"audit": entries}, nil
 	}
+	if res, handled, err := s.callWorksheetTool(name, raw); handled {
+		return res, err
+	}
 	if res, handled, err := s.callToolV2(name, raw); handled {
 		return res, err
 	}
@@ -854,6 +865,9 @@ func (s *Server) toolGetSchedule(date string) (map[string]any, error) {
 	}
 	fixed := []map[string]string{}
 	for _, f := range FixedSpans(st.Rules, day, st.Events) {
+		if isHiddenHoldTitle(f.Kind, f.Title) {
+			continue
+		}
 		fixed = append(fixed, map[string]string{"kind": f.Kind, "title": f.Title,
 			"start": f.S.Format(localLayout), "end": f.E.Format(localLayout)})
 	}
@@ -868,7 +882,8 @@ func (s *Server) toolGetSchedule(date string) (map[string]any, error) {
 			est = *t.HumanMinutes
 		}
 		tasks = append(tasks, map[string]any{"id": t.ID, "course": t.Course, "title": t.Title,
-			"task_type": t.TaskType, "cognitive_load": t.CognitiveLoad, "llm_minutes": t.LLMMinutes,
+			"task_type": t.TaskType, "work_mode": t.WorkMode, "priority": t.Priority,
+			"cognitive_load": t.CognitiveLoad, "llm_minutes": t.LLMMinutes,
 			"estimated_minutes": est, "human_override": t.HumanMinutes != nil,
 			"recommended_45m_blocks": t.Blocks, "due_at": t.DueAt, "preclear_by": t.PreclearBy})
 	}
@@ -916,6 +931,8 @@ type taskArgs struct {
 	Title         string   `json:"title"`
 	Course        string   `json:"course"`
 	Category      string   `json:"category"`
+	WorkMode      string   `json:"work_mode"`
+	Priority      string   `json:"priority"`
 	DueAt         string   `json:"due_at"`
 	EstMinutes    *float64 `json:"estimated_minutes"`
 	CognitiveLoad *float64 `json:"cognitive_load"`
@@ -949,6 +966,12 @@ func (s *Server) toolTask(a taskArgs) (map[string]any, error) {
 	if a.CognitiveLoad != nil && (*a.CognitiveLoad < 1 || *a.CognitiveLoad > 5) {
 		return nil, fmt.Errorf("cognitive_load must be 1..5")
 	}
+	if a.WorkMode != "" && a.WorkMode != "homework" && a.WorkMode != "classwork" {
+		return nil, fmt.Errorf("work_mode must be homework or classwork")
+	}
+	if a.Priority != "" && a.Priority != "high" && a.Priority != "normal" && a.Priority != "low" {
+		return nil, fmt.Errorf("priority must be high, normal, or low")
+	}
 	now := s.now()
 	var result map[string]any
 	_, _, err := s.store.Update(func(st *State) error {
@@ -965,8 +988,8 @@ func (s *Server) toolTask(a taskArgs) (map[string]any, error) {
 			}
 		}
 		if t != nil { // override
-			if a.EstMinutes == nil && a.CognitiveLoad == nil {
-				return fmt.Errorf("nothing to override: give estimated_minutes and/or cognitive_load")
+			if a.EstMinutes == nil && a.CognitiveLoad == nil && a.WorkMode == "" && a.Priority == "" {
+				return fmt.Errorf("nothing to override: give estimated_minutes, cognitive_load, work_mode, or priority")
 			}
 			if a.EstMinutes != nil {
 				m := int(*a.EstMinutes)
@@ -983,7 +1006,21 @@ func (s *Server) toolTask(a taskArgs) (map[string]any, error) {
 			if a.CognitiveLoad != nil {
 				t.CognitiveLoad = int(*a.CognitiveLoad)
 			}
-			st.Meta.NeedsReplan = true
+			if a.Priority != "" {
+				if a.Priority == "normal" {
+					t.Priority = ""
+				} else {
+					t.Priority = a.Priority
+				}
+			}
+			if a.WorkMode != "" {
+				t.WorkMode = a.WorkMode
+			}
+			if a.WorkMode == "classwork" {
+				s.freeTaskBlocks(st, t.ID, now, false)
+			} else {
+				ReplanServer(st, now, s.newID, s.loc)
+			}
 			result = map[string]any{"action": "override", "task": *t}
 			return nil
 		}
@@ -1015,14 +1052,18 @@ func (s *Server) toolTask(a taskArgs) (map[string]any, error) {
 		if human != nil {
 			eff = *human
 		}
+		pri := a.Priority
+		if pri == "normal" {
+			pri = ""
+		}
 		nt := Task{ID: s.newID(), Source: "mcp", Course: a.Course, Title: a.Title, Category: cat,
-			TaskType: typeOf[cat], DueAt: a.DueAt, CognitiveLoad: load, LLMMinutes: mins, EstMinutes: mins,
+			TaskType: typeOf[cat], WorkMode: a.WorkMode, Priority: pri, DueAt: a.DueAt, CognitiveLoad: load, LLMMinutes: mins, EstMinutes: mins,
 			HumanMinutes: human, Confidence: 0.4, Blocks: blocksFor(eff, st.Rules.BlockMin, st.Rules.MinBlockMin),
 			EstSource: src, Status: "open"}
 		st.Tasks = append(st.Tasks, nt)
-		st.Meta.NeedsReplan = true
+		ReplanServer(st, now, s.newID, s.loc)
 		result = map[string]any{"action": "added", "task": nt,
-			"note": "the browser's LLM refines the estimate and re-plans on its next sync"}
+			"note": "scheduled on the relay and flagged for browser CfC refinement"}
 		return nil
 	})
 	return result, err
@@ -1114,6 +1155,32 @@ func timerElapsed(t Timer, now time.Time) float64 {
 	return el
 }
 
+func subtimerElapsed(sub Subtimer, now time.Time) float64 {
+	el := sub.ElapsedSec
+	if sub.State == "running" && sub.StartedAt != "" {
+		if st, err := time.Parse(time.RFC3339, sub.StartedAt); err == nil {
+			el += max(0, now.Sub(st).Seconds())
+		}
+	}
+	return el
+}
+
+func freezeSubtimers(subs []Subtimer, now time.Time) []Subtimer {
+	if len(subs) == 0 {
+		return nil
+	}
+	out := make([]Subtimer, len(subs))
+	for i, sub := range subs {
+		if sub.State == "running" {
+			sub.ElapsedSec = subtimerElapsed(sub, now)
+			sub.State = "paused"
+			sub.StartedAt = ""
+		}
+		out[i] = sub
+	}
+	return out
+}
+
 func (s *Server) toolTimer(a timerArgs) (map[string]any, error) {
 	now := s.now()
 	var out map[string]any
@@ -1157,15 +1224,35 @@ func (s *Server) toolTimer(a timerArgs) (map[string]any, error) {
 			}
 			t.ElapsedSec = timerElapsed(*t, now)
 			t.State, t.StartedAt = "paused", ""
+			if t.ActiveSubtimerID == "" {
+				for _, sub := range t.Subtimers {
+					if sub.State == "running" {
+						t.ActiveSubtimerID = sub.ID
+						break
+					}
+				}
+			}
+			if len(t.Subtimers) > 0 {
+				t.Subtimers = freezeSubtimers(t.Subtimers, now)
+			}
 		case "resume":
 			if t.State != "paused" {
 				return fmt.Errorf("timer is not paused")
 			}
 			t.State, t.StartedAt = "running", now.Format(time.RFC3339)
+			if t.ActiveSubtimerID != "" {
+				for i := range t.Subtimers {
+					if t.Subtimers[i].ID == t.ActiveSubtimerID && t.Subtimers[i].State != "done" && t.Subtimers[i].State != "running" {
+						t.Subtimers[i].State = "running"
+						t.Subtimers[i].StartedAt = now.Format(time.RFC3339)
+					}
+				}
+			}
 		case "complete":
 			if t.State == "idle" {
 				return fmt.Errorf("no timer running")
 			}
+			frozenSubs := freezeSubtimers(t.Subtimers, now)
 			actual := timerElapsed(*t, now) / 60
 			if a.ActualMin != nil {
 				actual = *a.ActualMin
@@ -1212,17 +1299,27 @@ func (s *Server) toolTimer(a timerArgs) (map[string]any, error) {
 			}
 			st.Sessions = append(st.Sessions, Session{ID: s.newID(), Bucket: t.Bucket, TaskID: t.TaskID,
 				PlannedMin: t.PlannedMin, ActualMin: actual, Energy: energy, Outcome: outcome,
-				EndedAt: now.Format(localLayout)})
+				Subtimers: frozenSubs, EndedAt: now.Format(localLayout)})
 			out = map[string]any{"logged_minutes": actual, "bucket": t.Bucket, "outcome": outcome,
 				"bucket_logged_hours": round2(b.LoggedMinutes / 60), "bucket_target_hours": b.TargetHours}
+			if len(frozenSubs) > 0 {
+				out["subtimers"] = frozenSubs
+			}
 			*t = Timer{State: "idle"}
 			st.Meta.NeedsReplan = true
 		default:
 			return fmt.Errorf("action must be start, pause, resume, complete, or status")
 		}
 		if out == nil {
+			snap := *t
+			if len(t.Subtimers) > 0 {
+				snap.Subtimers = append([]Subtimer(nil), t.Subtimers...)
+			}
 			el := timerElapsed(*t, now)
-			out = map[string]any{"timer": *t, "elapsed_minutes": round2(el / 60)}
+			out = map[string]any{"timer": snap, "elapsed_minutes": round2(el / 60)}
+			if len(snap.Subtimers) > 0 {
+				out["subtimers"] = snap.Subtimers
+			}
 			if t.State != "idle" {
 				out["remaining_minutes"] = round2(max(0, float64(t.PlannedMin)-el/60))
 			}
@@ -1272,7 +1369,7 @@ func (s *Server) toolWeekOverview(startDate string, days int) (map[string]any, e
 		}
 		evs := []Event{}
 		for _, ev := range st.Events {
-			if strings.HasPrefix(ev.Start, ds) {
+			if !isHiddenHoldEvent(ev) && strings.HasPrefix(ev.Start, ds) {
 				evs = append(evs, ev)
 			}
 		}
@@ -1287,13 +1384,33 @@ func (s *Server) toolWeekOverview(startDate string, days int) (map[string]any, e
 	return map[string]any{"version": v, "days": dayList, "buckets": st.Buckets, "at_risk": st.Meta.AtRisk}, nil
 }
 
+// freeTaskBlocks drops a finished task's future planned blocks; the page fills the time on its next re-plan.
+func (s *Server) freeTaskBlocks(st *State, taskID string, now time.Time, markPastDone bool) {
+	kept := make([]Block, 0, len(st.Blocks))
+	for _, b := range st.Blocks {
+		if b.TaskID == taskID && b.Status == "planned" {
+			if eT, err := parseLocal(b.End, s.loc); err == nil && eT.After(now) {
+				continue
+			}
+			if !markPastDone {
+				continue
+			}
+			b.Status = "done"
+		}
+		kept = append(kept, b)
+	}
+	st.Blocks = kept
+	st.Meta.NeedsReplan = true
+}
+
 func (s *Server) toolMarkTask(taskID, match, status string) (map[string]any, error) {
 	if status == "" {
 		status = "done"
 	}
-	if status != "done" && status != "open" {
-		return nil, fmt.Errorf("status must be done or open")
+	if status != "done" && status != "open" && status != "dismissed" {
+		return nil, fmt.Errorf("status must be done, open, or dismissed")
 	}
+	now := s.now()
 	var updated *Task
 	_, _, err := s.store.Update(func(st *State) error {
 		var target *Task
@@ -1305,7 +1422,13 @@ func (s *Server) toolMarkTask(taskID, match, status string) (map[string]any, err
 				from = "done"
 			}
 			var err error
-			if target, err = st.matchTask(match, from); err != nil {
+			target, err = st.matchTask(match, from)
+			if err != nil && status == "open" {
+				if t2, e2 := st.matchTask(match, "dismissed"); e2 == nil {
+					target, err = t2, nil
+				}
+			}
+			if err != nil {
 				return err
 			}
 		}
@@ -1313,12 +1436,11 @@ func (s *Server) toolMarkTask(taskID, match, status string) (map[string]any, err
 			return fmt.Errorf("matching task not found")
 		}
 		target.Status = status
-		if status == "done" {
-			for i := range st.Blocks {
-				if st.Blocks[i].TaskID == target.ID && st.Blocks[i].Status == "planned" {
-					st.Blocks[i].Status = "done"
-				}
-			}
+		switch status {
+		case "done", "dismissed":
+			s.freeTaskBlocks(st, target.ID, now, status == "done")
+		case "open":
+			ReplanServer(st, now, s.newID, s.loc)
 		}
 		st.Meta.NeedsReplan = true
 		cp := *target
@@ -1396,6 +1518,7 @@ func (s *Server) toolManageBlock(a blockArgs) (map[string]any, error) {
 			b.Start = ns.Format(localLayout)
 			b.End = ne.Format(localLayout)
 			b.Locked = true
+			clearHiddenHoldsOver(st, b.Start, b.End, s.loc)
 		default:
 			return fmt.Errorf("action must be move, pin, unpin, or cancel")
 		}

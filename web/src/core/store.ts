@@ -2,7 +2,8 @@
 // /api/sync using optimistic versions. Local edits are mutation functions, so on a 409
 // the client re-applies its pending edits on top of the server's document and retries.
 
-import { defaultState, type State } from "./types";
+import { fmtLocal } from "./time";
+import { defaultState, type BrowserUsage, type BrowserUsageDay, type State, type Subtimer, type SubtimerStatus } from "./types";
 
 const DB = "study-relay", STORE = "kv";
 
@@ -80,6 +81,8 @@ export function normalize(s: Partial<State> | null | undefined): State {
   st.rules = { ...d.rules, ...(s?.rules ?? {}) };
   for (const k of ["buckets", "tasks", "events", "blocks", "sessions", "feedback", "inbox", "drafts"] as const)
     if (!Array.isArray(st[k])) (st as unknown as Record<string, unknown>)[k] = k === "buckets" ? d.buckets : [];
+  // older browsers saved session ends in UTC ("...Z"), which put evening sessions on the next day
+  st.sessions = st.sessions.map((x) => typeof x?.ended_at === "string" && x.ended_at.endsWith("Z") ? { ...x, ended_at: fmtLocal(new Date(x.ended_at)) } : x);
   if (s?.ai_memory != null) {
     st.ai_memory = (Array.isArray(s.ai_memory) ? s.ai_memory : [])
       .filter((m): m is NonNullable<typeof m> => !!m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
@@ -92,9 +95,62 @@ export function normalize(s: Partial<State> | null | undefined): State {
       .slice(-80);
   } else delete st.ai_notes;
   st.buckets = st.buckets.filter((b) => !(b.key === "SELF" && !b.logged_minutes));
-  st.timer ??= { state: "idle", elapsed_sec: 0 };
+  st.timer = st.timer && typeof st.timer === "object"
+    ? { ...st.timer, elapsed_sec: typeof st.timer.elapsed_sec === "number" && Number.isFinite(st.timer.elapsed_sec) && st.timer.elapsed_sec >= 0 ? st.timer.elapsed_sec : 0 }
+    : { state: "idle", elapsed_sec: 0 };
+  if (st.timer.subtimers != null) {
+    if (Array.isArray(st.timer.subtimers)) {
+      const validStates = new Set<Subtimer["state"]>(["idle", "running", "paused", "done"]);
+      const validStatus = new Set<SubtimerStatus>(["open", "solved", "review"]);
+      st.timer.subtimers = st.timer.subtimers
+        .filter((x): x is Subtimer => !!x && typeof x === "object" && typeof x.id === "string" && x.id.trim().length > 0)
+        .map((x) => ({
+          id: x.id,
+          label: typeof x.label === "string" ? x.label : String(x.label ?? ""),
+          state: validStates.has(x.state) ? x.state : "idle",
+          elapsed_sec: typeof x.elapsed_sec === "number" && Number.isFinite(x.elapsed_sec) && x.elapsed_sec >= 0 ? x.elapsed_sec : 0,
+          ...(typeof x.started_at === "string" && x.started_at ? { started_at: x.started_at } : {}),
+          ...(x.status && validStatus.has(x.status) ? { status: x.status } : {}),
+        }));
+      if (st.timer.active_subtimer_id && !st.timer.subtimers.some((x) => x.id === st.timer.active_subtimer_id)) {
+        delete st.timer.active_subtimer_id;
+      }
+    } else {
+      delete st.timer.subtimers;
+      delete st.timer.active_subtimer_id;
+    }
+  } else if (st.timer.active_subtimer_id != null) {
+    delete st.timer.active_subtimer_id;
+  }
   st.meta = { ...d.meta, ...(s?.meta ?? {}), at_risk: s?.meta?.at_risk ?? [] };
   return st;
+}
+
+function browserDayScore(d: BrowserUsageDay | undefined): number {
+  if (!d) return -1;
+  let total = (d.blocked_attempts ?? 0) + (d.bypasses ?? 0) + (d.bypass_logs?.length ?? 0);
+  for (const stat of Object.values(d.by_domain ?? {})) {
+    total += (stat?.seconds ?? 0) + (stat?.visits ?? 0) + (stat?.blocked ?? 0);
+  }
+  return total;
+}
+
+function mergeBrowserUsage(live?: BrowserUsage, incoming?: BrowserUsage): BrowserUsage | undefined {
+  if (!live) return incoming ? structuredClone(incoming) : undefined;
+  if (!incoming) return structuredClone(live);
+  const liveCfgAt = live.config?.updated_at ?? "";
+  const inCfgAt = incoming.config?.updated_at ?? "";
+  const config = liveCfgAt >= inCfgAt ? structuredClone(live.config) : structuredClone(incoming.config);
+  const days: Record<string, BrowserUsageDay> = {};
+  const keys = new Set([...Object.keys(incoming.days ?? {}), ...Object.keys(live.days ?? {})]);
+  for (const k of keys) {
+    const ld = live.days?.[k];
+    const ind = incoming.days?.[k];
+    if (!ind) days[k] = structuredClone(ld!);
+    else if (!ld) days[k] = structuredClone(ind);
+    else days[k] = browserDayScore(ld) >= browserDayScore(ind) ? structuredClone(ld) : structuredClone(ind);
+  }
+  return { config, days };
 }
 
 export class Store {
@@ -155,11 +211,15 @@ export class Store {
     void this.flush();
   }
 
-  /** Replace the whole document (used by undo). Pushed to the relay like any other edit. */
+  /** Replace the whole document (used by undo / offline settlement). Pushed to the relay like any other edit. */
   replace(next: State): void {
     const m: Mutation = (st) => {
+      const liveBrowserUsage = st.browser_usage;
       for (const key of Object.keys(st) as (keyof State)[]) delete (st as unknown as Record<string, unknown>)[key];
       Object.assign(st, structuredClone(next));
+      const merged = mergeBrowserUsage(liveBrowserUsage, st.browser_usage);
+      if (merged) st.browser_usage = merged;
+      else delete st.browser_usage;
       this.afterMutate?.(st);
     };
     m(this.state);

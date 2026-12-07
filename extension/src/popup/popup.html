@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Study Flow Focus</title>
+    <link rel="stylesheet" href="../styles/theme.css" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="popup-shell">
+      <header class="popup-header">
+        <div class="brand">
+          <img src="../icons/icon-32.png" alt="Study Flow" class="brand-icon" width="28" height="28" />
+          <div class="brand-text">
+            <h1 class="brand-title">Study Flow</h1>
+            <span id="sync-meta" class="brand-sub muted">Focus Guard</span>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="status-badge" class="badge badge-muted">Loading</span>
+          <button
+            id="sync-btn"
+            type="button"
+            class="icon-btn"
+            title="Sync with Study Flow"
+            aria-label="Sync with Study Flow"
+          ></button>
+          <button
+            id="options-btn"
+            type="button"
+            class="icon-btn"
+            title="Analytics &amp; Settings"
+            aria-label="Analytics &amp; Settings"
+          ></button>
+        </div>
+      </header>
+
+      <main id="popup-main" class="popup-main" aria-live="polite">
+        <section class="card loading-card">
+          <p class="muted small">Connecting to Study Flow Focus…</p>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

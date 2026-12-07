@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Stay in Flow — Study Flow Focus</title>
+    <link rel="stylesheet" href="../styles/theme.css" />
+    <link rel="stylesheet" href="blocked.css" />
+  </head>
+  <body>
+    <main class="blocked-page">
+      <section class="card blocked-card" id="blocked-card" aria-live="polite">
+        <div class="blocked-brand">
+          <img src="../icons/icon-48.png" alt="Study Flow" class="blocked-icon" width="48" height="48" />
+          <span class="badge badge-accent" id="guard-pill">Focus Guard Active</span>
+        </div>
+
+        <header class="blocked-hero">
+          <h1 class="blocked-heading">Paused to protect your study flow</h1>
+          <p class="blocked-domain-line" id="blocked-domain-line">
+            <span class="domain-chip mono" id="blocked-domain-chip">Loading…</span>
+          </p>
+          <p class="blocked-reason muted" id="blocked-reason">
+            Checking your current Study Flow focus block…
+          </p>
+        </header>
+
+        <div id="focus-context" class="focus-context"></div>
+
+        <div id="stats-strip" class="stats-strip"></div>
+
+        <div class="cta-row">
+          <button type="button" id="back-to-flow-btn" class="btn btn-primary cta-primary">
+            Back to Study Flow
+          </button>
+          <button
+            type="button"
+            id="toggle-bypass-btn"
+            class="btn btn-ghost"
+            aria-expanded="false"
+            aria-controls="bypass-panel"
+          >
+            Allow 5 min (study use)
+          </button>
+        </div>
+
+        <section id="bypass-panel" class="bypass-panel" hidden>
+          <form id="bypass-form" class="bypass-form" novalidate>
+            <label class="field" for="bypass-reason">
+              <span class="field-label">Quick study reason (required, min 3 characters)</span>
+              <input
+                id="bypass-reason"
+                class="input"
+                type="text"
+                maxlength="120"
+                autocomplete="off"
+                placeholder="e.g., Watching 3Blue1Brown lecture for AP Calculus"
+              />
+            </label>
+            <div id="bypass-feedback" class="notice notice-warn" hidden></div>
+            <div class="bypass-actions">
+              <button type="submit" id="bypass-submit-btn" class="btn btn-warn">
+                Unlock 5 min
+              </button>
+              <button type="button" id="bypass-cancel-btn" class="btn btn-ghost">
+                Stay Focused
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <footer class="blocked-footer">
+          <button type="button" id="open-options-btn" class="btn btn-sm btn-ghost">
+            Analytics &amp; Blocklist Settings
+          </button>
+        </footer>
+      </section>
+    </main>
+
+    <script type="module" src="blocked.js"></script>
+  </body>
+</html>

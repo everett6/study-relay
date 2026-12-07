@@ -1,10 +1,10 @@
 {
-  "title": "AIME Prep: Technique Sessions 1–12",
+  "title": "Think Academy AIME Homework · Weekly 2 Sessions × 5 Problems",
   "folder": "",
   "files": {},
   "labels": {
-    "math": "Technique drills",
-    "lab": "Timed AIME set"
+    "math": "Weekly topic",
+    "lab": "Homework set (5 problems)"
   },
   "phases": [
     {
@@ -12,99 +12,110 @@
         1,
         4
       ],
-      "name": "Phase 1 · Number Theory & Algebra",
-      "goal": "Modular arithmetic, divisors and p-adic counting, Vieta and polynomial tricks, sequences and telescoping."
+      "name": "Phase 1 · Number Theory & Algebra (Weeks 1–2)",
+      "goal": "Two 5-problem sittings per week spaced >= 1 day apart before Wednesday Think Academy class (6–9 PM): Modular Arithmetic/CRT and Divisors/Vieta."
     },
     {
       "days": [
         5,
         8
       ],
-      "name": "Phase 2 · Counting, Probability & Geometry",
-      "goal": "Casework and bijections, expected value with linearity and states, triangle and circle tools."
+      "name": "Phase 2 · Counting, Probability & Geometry (Weeks 3–4)",
+      "goal": "Two 5-problem sittings per week spaced >= 1 day apart before Wednesday Think Academy class (6–9 PM): Sequences/Casework and Probability/Triangles."
     },
     {
       "days": [
         9,
         12
       ],
-      "name": "Phase 3 · Advanced Tools & Full Mock",
-      "goal": "Complex numbers and roots of unity, logs and trig identities, then a full timed AIME and an error-log review."
+      "name": "Phase 3 · Circles, Complex, Trig & Mock Review (Weeks 5–6)",
+      "goal": "Two 5-problem sittings per week spaced >= 1 day apart before Wednesday Think Academy class (6–9 PM): Circles/Complex and Trig/Mock Review."
     }
   ],
   "days": [
     {
       "day": 1,
-      "theme": "Modular Arithmetic & CRT",
-      "math": "Congruence rules, inverses mod n, Fermat's little theorem, Euler's theorem, Chinese Remainder Theorem, last-three-digits problems (mod 8 × mod 125)",
-      "lab": "5 AIME-style problems (#1–#8 difficulty) in 30 minutes, answers 000–999"
+      "theme": "Week 1 · Session 1 (#1–#5) — Modular Arithmetic & CRT",
+      "problems": 5,
+      "math": "Congruence rules, inverses mod n, Fermat's little theorem, Euler's theorem, Chinese Remainder Theorem, last-three-digits (mod 8 × mod 125)",
+      "lab": "Think Academy AIME HW #1–#5 (5 problems, 45m sitting spaced >= 1 day before Wed 6–9 PM class)"
     },
     {
       "day": 2,
-      "theme": "Divisors, GCD & Prime Powers",
-      "math": "τ(n) and σ(n) from factorization, gcd/lcm identities, Euclid's algorithm, Legendre's formula v_p(n!), counting trailing zeros",
-      "lab": "5 AIME-style problems in 30 minutes"
+      "theme": "Week 1 · Session 2 (#6–#10) — Modular Arithmetic & CRT",
+      "problems": 5,
+      "math": "Modular order, CRT systems with non-coprime moduli, lifting the exponent (LTE), digit-sum and remainder invariants",
+      "lab": "Think Academy AIME HW #6–#10 (5 problems, 45m sitting before Wed 6–9 PM class)"
     },
     {
       "day": 3,
-      "theme": "Polynomials & Vieta",
-      "math": "Vieta's formulas, sums of powers of roots (Newton), remainder and factor theorems, integer-root search, symmetric substitutions",
-      "lab": "5 AIME-style problems in 30 minutes"
+      "theme": "Week 2 · Session 1 (#1–#5) — Divisors & Vieta",
+      "problems": 5,
+      "math": "τ(n) and σ(n) from prime factorization, gcd/lcm identities, Euclid's algorithm, Legendre's formula v_p(n!)",
+      "lab": "Think Academy AIME HW #1–#5 (5 problems, 45m sitting spaced >= 1 day before Wed 6–9 PM class)"
     },
     {
       "day": 4,
-      "theme": "Sequences, Telescoping & Recursions",
-      "math": "Arithmetic/geometric sums, partial fractions to telescope, linear recurrences with characteristic roots, periodic sequences, floor-function sums",
-      "lab": "5 AIME-style problems in 30 minutes"
+      "theme": "Week 2 · Session 2 (#6–#10) — Divisors & Vieta",
+      "problems": 5,
+      "math": "Vieta's formulas, Newton sums for powers of roots, remainder/factor theorems, symmetric substitutions, Vieta jumping",
+      "lab": "Think Academy AIME HW #6–#10 (5 problems, 45m sitting before Wed 6–9 PM class)"
     },
     {
       "day": 5,
-      "theme": "Counting: Casework & Bijections",
-      "math": "Complementary counting, stars and bars, inclusion–exclusion, lattice paths, choosing with restrictions, bijection to a simpler set",
-      "lab": "5 AIME-style problems in 30 minutes"
+      "theme": "Week 3 · Session 1 (#1–#5) — Sequences & Casework",
+      "problems": 5,
+      "math": "Arithmetic/geometric sums, partial fractions telescoping, linear recurrences with characteristic roots, floor-function sums",
+      "lab": "Think Academy AIME HW #1–#5 (5 problems, 45m sitting spaced >= 1 day before Wed 6–9 PM class)"
     },
     {
       "day": 6,
-      "theme": "Probability & Expected Value",
-      "math": "Linearity of expectation with indicators, conditional probability, states and recursion (random walks), geometric probability",
-      "lab": "5 AIME-style problems in 30 minutes"
+      "theme": "Week 3 · Session 2 (#6–#10) — Sequences & Casework",
+      "problems": 5,
+      "math": "Complementary counting, stars and bars, inclusion–exclusion, lattice paths, bijections, structured casework",
+      "lab": "Think Academy AIME HW #6–#10 (5 problems, 45m sitting before Wed 6–9 PM class)"
     },
     {
       "day": 7,
-      "theme": "Triangle Geometry",
-      "math": "Similar triangles, angle bisector theorem, Stewart's theorem, area formulas (Heron, ½ab sin C, rs, abc/4R), mass points",
-      "lab": "5 AIME-style problems in 30 minutes"
+      "theme": "Week 4 · Session 1 (#1–#5) — Probability & Triangles",
+      "problems": 5,
+      "math": "Linearity of expectation with indicators, conditional probability, state transitions and random walks, geometric probability",
+      "lab": "Think Academy AIME HW #1–#5 (5 problems, 45m sitting spaced >= 1 day before Wed 6–9 PM class)"
     },
     {
       "day": 8,
-      "theme": "Circles, Power of a Point & Coordinates",
-      "math": "Inscribed angles, power of a point, Ptolemy, cyclic quadrilaterals, tangent lengths, coordinate bashing when synthetic stalls",
-      "lab": "5 AIME-style problems in 30 minutes"
+      "theme": "Week 4 · Session 2 (#6–#10) — Probability & Triangles",
+      "problems": 5,
+      "math": "Similar triangles, angle bisector theorem, Stewart's theorem, Heron/sin/rs/abc÷4R area formulas, mass points",
+      "lab": "Think Academy AIME HW #6–#10 (5 problems, 45m sitting before Wed 6–9 PM class)"
     },
     {
       "day": 9,
-      "theme": "Complex Numbers & Roots of Unity",
-      "math": "Polar form and De Moivre, roots of unity filter, products like ∏(x − ω^k), rotations in the plane, |z|² = z z̄",
-      "lab": "5 AIME-style problems (#6–#12 difficulty) in 35 minutes"
+      "theme": "Week 5 · Session 1 (#1–#5) — Circles & Complex Numbers",
+      "problems": 5,
+      "math": "Inscribed angles, power of a point, radical axis, Ptolemy's theorem, cyclic quadrilaterals, tangent lengths",
+      "lab": "Think Academy AIME HW #1–#5 (5 problems, 45m sitting spaced >= 1 day before Wed 6–9 PM class)"
     },
     {
       "day": 10,
-      "theme": "Logs, Exponents & Trig Identities",
-      "math": "Log rules and change of base, exponential equations, sum-to-product, double/triple angle, tan addition, telescoping trig sums",
-      "lab": "5 AIME-style problems (#6–#12 difficulty) in 35 minutes"
+      "theme": "Week 5 · Session 2 (#6–#10) — Circles & Complex Numbers",
+      "problems": 5,
+      "math": "Polar form and De Moivre, roots of unity filter, ∏(x − ω^k), complex rotations in the plane, |z|² = z z̄",
+      "lab": "Think Academy AIME HW #6–#10 (5 problems, 45m sitting before Wed 6–9 PM class)"
     },
     {
       "day": 11,
-      "theme": "Full Timed AIME",
-      "mock": true,
-      "math": "Warm-up: 10 minutes of quick arithmetic and formula recall",
-      "lab": "15 problems in 3 hours under exam rules (split across blocks if needed), then score it"
+      "theme": "Week 6 · Session 1 (#1–#5) — Trig & Mock Review",
+      "problems": 5,
+      "math": "Log rules and change of base, sum-to-product, double/triple angle, tan addition, telescoping trig sums",
+      "lab": "Think Academy AIME HW #1–#5 (5 problems, 45m sitting spaced >= 1 day before Wed 6–9 PM class)"
     },
     {
       "day": 12,
-      "theme": "Mock Review & Error Log",
-      "math": "Classify every miss (concept, setup, arithmetic, time), rework each without the solution first",
-      "lab": "Redo the 3 hardest misses timed; write one technique card per topic you missed"
+      "theme": "Week 6 · Session 2 (#6–#10) — Trig & Mock Review",
+      "problems": 5,
+      "math": "Timed AIME simulation review: classify every miss (concept, setup, arithmetic, time) and rework without solutions",
+      "lab": "Think Academy AIME HW #6–#10 (5 problems, 45m sitting + error-log technique cards before Wed 6–9 PM class)"
     }
   ]
 }

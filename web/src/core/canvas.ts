@@ -1,9 +1,14 @@
 // Canvas sync in the browser. Every request goes through the relay's /api/canvas/proxy
 // (no CORS, and the relay can supply its own token from .env so the browser holds none).
 
-import type { Category, Task } from "./types";
+import type { Category, Task, WorkMode } from "./types";
 import { fmtLocal } from "./time";
 import { TASK_TYPE } from "../ai/heuristics";
+
+const detectWorkMode = (title: string): WorkMode | undefined =>
+  /\b(classwork|in[- ]?class)\b/i.test(title) ? "classwork"
+    : /\b(homework|\bhw\b)\b/i.test(title) ? "homework"
+      : undefined;
 
 const RULES: [Category, RegExp][] = [
   ["test", /\b(test|exam|midterm|final|unit assessment|ap practice exam)\b/],
@@ -110,10 +115,11 @@ export function parseAssignments(course: RawCourse, list: RawAssignment[], now: 
       .filter(Boolean)
       .slice(-10);
     const cat = classify(a.name, desc, !!a.is_quiz_assignment || (a.submission_types ?? []).includes("online_quiz"));
+    const work_mode = detectWorkMode(a.name);
     out.push({
       id: `canvas-${a.id}`, source: "canvas", course: courseName, title: a.name.trim(), description: desc,
       comments: comments.length ? comments : undefined,
-      category: cat, task_type: TASK_TYPE[cat], points: a.points_possible ?? null,
+      category: cat, task_type: TASK_TYPE[cat], ...(work_mode ? { work_mode } : {}), points: a.points_possible ?? null,
       due_at: due ? fmtLocal(due) : undefined, cognitive_load: 3, llm_minutes: 0, estimated_minutes: 0,
       human_minutes: null, confidence: 0, recommended_45m_blocks: [], est_source: "heuristic",
       logged_minutes: 0, status: "open",
@@ -141,10 +147,11 @@ export function parseICS(text: string, now: Date): Task[] {
     const title = cm ? cm[1] : summary, course = cm ? cleanCourse(cm[2]) : "";
     const desc = get("DESCRIPTION").replace(/\\n/g, "\n").replace(/\\,/g, ",").slice(0, 1200);
     const cat = classify(title, desc);
+    const work_mode = detectWorkMode(title);
     const uid = get("UID") || `${title}-${dt}`;
     out.push({
       id: `ics-${uid.replace(/[^\w-]/g, "").slice(0, 40)}`, source: "canvas", course, title, description: desc,
-      category: cat, task_type: TASK_TYPE[cat], due_at: fmtLocal(due), cognitive_load: 3, llm_minutes: 0,
+      category: cat, task_type: TASK_TYPE[cat], ...(work_mode ? { work_mode } : {}), due_at: fmtLocal(due), cognitive_load: 3, llm_minutes: 0,
       estimated_minutes: 0, human_minutes: null, confidence: 0, recommended_45m_blocks: [], est_source: "heuristic",
       logged_minutes: 0, status: "open",
     });
@@ -244,7 +251,7 @@ export function mergeTasks(existing: Task[], incoming: Task[], submitted: string
     const old = byId.get(t.id);
     if (!old) { byId.set(t.id, t); added++; continue; }
     byId.set(t.id, { ...old, title: t.title, course: t.course, description: t.description, comments: t.comments, due_at: old.due_override ?? t.due_at,
-      points: t.points, category: old.est_source === "human" ? old.category : t.category });
+      points: t.points, category: old.est_source === "human" ? old.category : t.category, work_mode: old.work_mode ?? t.work_mode });
   }
   for (const id of submitted) {
     const t = byId.get(id);

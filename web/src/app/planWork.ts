@@ -6,7 +6,7 @@
 import type { Block, State, Task } from "../core/types";
 import { SCHOOL } from "../core/types";
 import { addDays, atMin, fmtDate, fmtLocal, hm12, parseLocal, startOfDay } from "../core/time";
-import { freeIntervals, isPianoItem, splitChunks } from "../core/schedule";
+import { fixedSpans, freeIntervals, isHiddenHold, isPianoItem, isRecommendationSpan, splitChunks } from "../core/schedule";
 import { applyEstimate, heuristicEstimate, resolveTarget, TASK_WORDS } from "../ai/heuristics";
 import { justGoal } from "./blocks";
 import { templateSteps, type WorkStep } from "../ai/breakdown";
@@ -54,11 +54,17 @@ export function usualTimes(state: State, now: Date): number[] {
   return top ? slots.map((x) => x / top) : slots;
 }
 
-/** Why a day has no study time at all ("" if it has some). */
-function blockedWhy(state: State, day: Date): string {
-  const all = state.events.find((e) => parseLocal(e.start) <= day && parseLocal(e.end).getTime() >= day.getTime() + 23 * 3600e3);
+/** Why a day couldn't take a block of `len` minutes (accuracy matters so a busy day isn't called "blocked"). */
+function blockedWhy(state: State, day: Date, len: number, busy: [Date, Date][], now: Date): string {
+  const all = state.events.find((e) => !isHiddenHold(e) && parseLocal(e.start) <= day && parseLocal(e.end).getTime() >= day.getTime() + 23 * 3600e3);
   if (all) return all.title;
-  return (state.rules.rest_days ?? []).includes(((day.getDay() + 6) % 7) + 1) ? "a rest day" : "no free study time";
+  if ((state.rules.rest_days ?? []).includes(((day.getDay() + 6) % 7) + 1)) return "a rest day";
+  const ivs = freeIntervals(state.rules, day, state.events, busy, now);
+  const totalFree = ivs.reduce((sum, iv) => sum + Math.round((iv.e.getTime() - iv.s.getTime()) / 60000), 0);
+  if (totalFree >= state.rules.min_block_min) {
+    return `no single ${len}-min gap left (${totalFree} min open across shorter/other gaps)`;
+  }
+  return "no free study time left";
 }
 
 /** One piece of work from the student's list: an assignment, a weekly goal, or new work. */
@@ -107,7 +113,7 @@ export function resolveWork(state: State, items: WorkItem[], newId: () => string
 }
 
 /** Everything in one go, with template steps (the engine asks the model for steps in between). */
-export function placeWork(state: State, items: WorkItem[], opts: { date?: string | null; window?: string | null }, now: Date, newId: () => string): WorkPlan {
+export function placeWork(state: State, items: WorkItem[], opts: { date?: string | null; window?: string | null; override?: boolean }, now: Date, newId: () => string): WorkPlan {
   const { pieces, tasks } = resolveWork(state, items, newId);
   for (const p of pieces) p.steps ??= templateSteps(`${p.task?.course ?? ""} ${p.title}`, p.minutes, p.load, state.rules.min_block_min);
   return schedulePieces(state, pieces, tasks, opts, now, newId);
@@ -115,7 +121,7 @@ export function placeWork(state: State, items: WorkItem[], opts: { date?: string
 
 /** Put the pieces on the calendar. Steps of one piece go in order, each after the one before,
  *  and before the work is due when there is room. */
-export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opts: { date?: string | null; window?: string | null }, now: Date, newId: () => string): WorkPlan {
+export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opts: { date?: string | null; window?: string | null; override?: boolean }, now: Date, newId: () => string): WorkPlan {
   const r = state.rules;
   const out: WorkPlan = { tasks, steps: {}, blocks: [], replaces: [], lines: [], notes: [] };
   const firstDay = opts.date ? parseLocal(`${opts.date}T00:00`) : startOfDay(now);
@@ -125,24 +131,26 @@ export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opt
   const order = pieces.map((p, i) => [p, i] as const).sort((a, b) => b[0].load - a[0].load || a[1] - b[1]).map(([p]) => p);
 
   const busyByDay = new Map<string, [Date, Date][]>();
-  const busyOn = (day: Date) => {
-    const k = fmtDate(day);
+  const busyOn = (day: Date, ignorePinned = false) => {
+    const k = `${fmtDate(day)}:${ignorePinned ? "ov" : "std"}`;
     if (!busyByDay.has(k)) {
-      busyByDay.set(k, state.blocks.filter((b) => b.date === k && (b.locked || b.status === "done") && b.status !== "missed"
+      busyByDay.set(k, state.blocks.filter((b) => b.date === fmtDate(day)
+        && (ignorePinned ? (b.status === "done" || (b.status === "planned" && parseLocal(b.start) < now && parseLocal(b.end) > now)) : (b.locked || b.status === "done"))
+        && b.status !== "missed"
         && !order.some((p) => p.task && b.task_id === p.task.id && b.status === "planned"))
         .map((b) => [parseLocal(b.start), new Date(parseLocal(b.end).getTime() + r.break_min * 60000)] as [Date, Date]));
     }
     return busyByDay.get(k)!;
   };
   // the best start for a block of `len` minutes on `day`, not before `notBefore`, or null
-  const bestSlot = (day: Date, len: number, load: number, notBefore: number, bucket?: string, anyWindow = false): Date | null => {
+  const bestSlot = (day: Date, len: number, load: number, notBefore: number, bucket?: string, anyWindow = false, includeSoftBuffers = false, ignorePinned = false): Date | null => {
     let best: { at: Date; score: number } | null = null;
-    // "no AIME in the morning" (goal_windows) holds for blocks placed from chat too
-    const wins = bucket ? r.goal_windows?.[bucket] : undefined;
+    // "no AIME in the morning" (goal_windows) holds for blocks placed from chat too unless overriding
+    const wins = !includeSoftBuffers && bucket ? r.goal_windows?.[bucket] : undefined;
     const okWin = (m: number) => !wins?.length || wins.some((w) => (w === "morning" ? m < 720 : w === "afternoon" ? m >= 720 && m < 1020 : m >= 1020));
     const wLo = anyWindow ? 0 : lo;
     const wHi = anyWindow ? 1439 : hi;
-    for (const iv of freeIntervals(r, day, state.events, busyOn(day), now)) {
+    for (const iv of freeIntervals(r, day, state.events, busyOn(day, ignorePinned), now, { includeSoftBuffers })) {
       const s0 = Math.max(minOfDay(iv.s), wLo), e0 = Math.min(iv.e.getTime() >= day.getTime() + 864e5 ? 1440 : minOfDay(iv.e), wHi);
       for (let m = s0; m + len <= e0; m += 15) {
         if (atMin(day, m).getTime() < notBefore || !okWin(m)) continue;
@@ -172,7 +180,7 @@ export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opt
     const lastDay = due && due >= firstDay ? Math.min(6, Math.round((startOfDay(due).getTime() - firstDay.getTime()) / 864e5)) : 6;
     let notBefore = 0, placed = 0, late = false;
     for (const u of units) {
-      let at: Date | null = null, day = firstDay;
+      let at: Date | null = null, day = firstDay, overrodeRec = false;
       const start = notBefore ? Math.max(0, Math.round((startOfDay(new Date(notBefore)).getTime() - firstDay.getTime()) / 864e5)) : 0;
       // before the due date first, then anywhere in the week
       for (const [from, to] of [[start, lastDay], [Math.max(start, lastDay + 1), 6]]) {
@@ -180,7 +188,14 @@ export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opt
           day = addDays(firstDay, i);
           at = bestSlot(day, u.len, u.load, notBefore, p.bucket);
           if (!at && i === 0 && opts.date && opts.window) at = bestSlot(day, u.len, u.load, notBefore, p.bucket, true);
-          if (!at && i === 0 && opts.date && !skipped) skipped = blockedWhy(state, day);
+          // Recommendations (dinner, decompress, quiet windows) yield on an explicitly requested day or override,
+          // while Spanish, ThinkAcademy + drive, school, and sleep stay strictly protected.
+          if (!at && ((i === 0 && opts.date) || opts.override)) {
+            at = bestSlot(day, u.len, u.load, notBefore, p.bucket, true, true, false)
+              ?? (opts.override ? bestSlot(day, u.len, u.load, notBefore, p.bucket, true, true, true) : null);
+            if (at) overrodeRec = true;
+          }
+          if (!at && i === 0 && opts.date && !skipped) skipped = blockedWhy(state, day, u.len, busyOn(day), now);
         }
         if (at) break;
       }
@@ -188,10 +203,15 @@ export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opt
       const end = new Date(at.getTime() + u.len * 60000);
       if (due && end > due) late = true;
       busyOn(day).push([at, new Date(end.getTime() + r.break_min * 60000)]);
+      busyOn(day, true).push([at, new Date(end.getTime() + r.break_min * 60000)]);
       notBefore = end.getTime() + r.break_min * 60000;
       out.blocks.push({ id: newId(), date: fmtDate(day), start: fmtLocal(at), end: fmtLocal(end),
         kind: p.bucket ? "bucket" : "task", task_id: p.task?.id, bucket: p.bucket ?? SCHOOL, title: u.title,
         load: u.load, quiet: false, locked: true, status: "planned" });
+      if (overrodeRec) {
+        const hit = fixedSpans(r, startOfDay(day), state.events).find((f) => isRecommendationSpan(f) && at! < f.e && end > f.s);
+        if (hit) out.notes.push(`${u.title}: placed during ${hit.title} (recommendation)`);
+      }
       const dayName = day.toLocaleDateString("en-US", { weekday: "short" });
       out.lines.push(`${dayName} ${hm12(fmtLocal(at))}–${hm12(fmtLocal(end))} · ${u.title}`);
       placed += u.len;
@@ -203,7 +223,10 @@ export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opt
     if (placed < wanted) out.notes.push(`${p.title}: ${wanted - placed} min didn't fit in the next 7 days`);
   }
   if (skipped && out.blocks.some((b) => b.date !== opts.date)) {
-    out.notes.unshift(`${parseLocal(`${opts.date}T00:00`).toLocaleDateString("en-US", { weekday: "long" })} is blocked (${skipped}), so the work went to the next free time`);
+    const wd = parseLocal(`${opts.date}T00:00`).toLocaleDateString("en-US", { weekday: "long" });
+    out.notes.unshift(skipped.startsWith("no single")
+      ? `${wd} had ${skipped}, so the work went to the next open slot`
+      : `${wd} is blocked (${skipped}), so the work went to the next free time`);
   }
   // keep the summary in time order
   const order2 = out.blocks.map((b, i) => [b.start, out.lines[i]] as const).sort((a, b) => a[0].localeCompare(b[0]));

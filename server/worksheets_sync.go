@@ -1,0 +1,820 @@
+package main
+
+// Worksheets ↔ Google Drive two-way sync. The vault (local files) is the source of
+// truth for content; Drive is a mirror. Every decision goes through
+// drivevault.DecideSync so a synced item is never pushed and pulled back and forth
+// (anti ping-pong). No Drive folder/file ID is ever hardcoded here: they come from
+// GOOGLE_DRIVE_FOLDERS / DRIVE_IDS_FILE or from the web UI.
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"study-relay/drivepdf"
+	"study-relay/drivesync"
+	"study-relay/drivevault"
+)
+
+const driveSyncEvery = 3 * time.Minute
+
+// worksheetVault returns the worksheet vault, lazily creating it under worksheetsDir.
+// When worksheetsDir is empty (unit tests) a temp dir is used so nothing is written to /.
+func (s *Server) worksheetVault() (*drivevault.Vault, error) {
+	dir := s.worksheetsDir
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "study-relay-worksheets-test")
+	}
+	v, err := drivevault.New(dir)
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// worksheetExt maps a format to the vault file extension.
+func worksheetExt(format string) string {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "pdf":
+		return ".pdf"
+	case "html":
+		return ".html"
+	case "md", "markdown":
+		return ".md"
+	case "txt":
+		return ".txt"
+	case "":
+		return ".pdf"
+	default:
+		e := strings.ToLower(strings.TrimSpace(format))
+		if !strings.HasPrefix(e, ".") {
+			e = "." + e
+		}
+		return e
+	}
+}
+
+// driveConfig returns the live Drive transport configuration (never copied: it holds a mutex).
+func (s *Server) driveConfig() *drivesync.Config {
+	return &s.integ().Drive
+}
+
+// driveStatus reports the live transport status.
+func (s *Server) driveStatus() drivesync.Status {
+	return s.driveConfig().Status()
+}
+
+// driveReady reports whether Drive can be read (and folders are configured).
+func (s *Server) driveReady() bool {
+	in := s.integ()
+	return in.Drive.Status().Read && len(s.driveFoldersLocked()) > 0
+}
+
+// driveFoldersLocked returns the connected folders (nil-safe).
+func (s *Server) driveFoldersLocked() []DriveFolder {
+	_, st, err := s.store.Get()
+	if err != nil || st == nil {
+		return nil
+	}
+	return st.DriveFolders
+}
+
+// worksheetByIDLocked finds a worksheet by id.
+func worksheetByID(st *State, id string) *Worksheet {
+	for i := range st.Worksheets {
+		if st.Worksheets[i].ID == id {
+			return &st.Worksheets[i]
+		}
+	}
+	return nil
+}
+
+// folderByKeyLocked finds a connected folder by key or folder id.
+func folderByKey(st *State, key string) *DriveFolder {
+	for i := range st.DriveFolders {
+		if st.DriveFolders[i].Key == key || st.DriveFolders[i].FolderID == key {
+			return &st.DriveFolders[i]
+		}
+	}
+	return nil
+}
+
+// syncStats accumulates the outcome of one 2-way sync pass.
+type syncStats struct {
+	Pushed    int      `json:"pushed"`
+	Pulled    int      `json:"pulled"`
+	Conflicts int      `json:"conflicts"`
+	Errors    []string `json:"errors"`
+}
+
+func (s *Server) errf(st *syncStats, format string, args ...any) {
+	st.Errors = append(st.Errors, fmt.Sprintf(format, args...))
+	s.integ().setErr("drive", fmt.Errorf(format, args...))
+}
+
+// renderWorksheetLocked fills the vault with the rendered formats for w and flags them.
+// It returns the vault plus the primary extension.
+func (s *Server) renderWorksheetLocked(w *Worksheet) (*drivevault.Vault, string, error) {
+	v, err := s.worksheetVault()
+	if err != nil {
+		return nil, "", err
+	}
+	if w.MimeType != "" { // an uploaded or pulled file: the vault copy is the original, never redraw it
+		return v, worksheetExt(w.LocalExt), nil
+	}
+	problems := w.Problems
+	content := w.Content
+	if content == "" && len(problems) > 0 {
+		var b strings.Builder
+		for _, p := range problems {
+			fmt.Fprintf(&b, "%d. %s\n", p.Number, p.Prompt)
+			if p.Hint != "" {
+				fmt.Fprintf(&b, "   Hint: %s\n", p.Hint)
+			}
+			if p.Answer != "" {
+				fmt.Fprintf(&b, "   Answer: %s\n", p.Answer)
+			}
+		}
+		content = b.String()
+	}
+	ext := worksheetExt(w.Format)
+	if w.LocalExt != "" {
+		ext = worksheetExt(w.LocalExt)
+	}
+	primary := ext
+	sizes := map[string]int64{}
+	write := func(e string, data []byte) error {
+		_, sz, err := v.WriteFile(w.ID, e, data)
+		if err == nil {
+			sizes[e] = sz
+		}
+		return err
+	}
+	if ext == ".pdf" {
+		if err := write(".pdf", drivepdf.RenderPDF(w.Title, w.Course, w.Subtitle, content, problems)); err != nil {
+			return nil, "", err
+		}
+		w.HasPDF = true
+	}
+	if w.HasMD || ext == ".md" {
+		if err := write(".md", []byte(drivepdf.RenderMarkdown(w.Title, w.Course, w.Subtitle, content, problems))); err != nil {
+			return nil, "", err
+		}
+		w.HasMD = true
+	}
+	if w.HasHTML || ext == ".html" {
+		if err := write(".html", []byte(drivepdf.RenderHTML(w.Title, w.Course, w.Subtitle, content, problems))); err != nil {
+			return nil, "", err
+		}
+		w.HasHTML = true
+	}
+	if !w.HasPDF && !w.HasMD && !w.HasHTML {
+		// Rendered nothing yet: default to PDF so downloads always work.
+		if err := write(".pdf", drivepdf.RenderPDF(w.Title, w.Course, w.Subtitle, content, problems)); err != nil {
+			return nil, "", err
+		}
+		w.HasPDF = true
+		primary = ".pdf"
+	}
+	w.LocalExt = primary
+	w.DownloadURL = "/api/worksheets/" + w.ID + "/download?format=" + strings.TrimPrefix(primary, ".")
+	if sz := sizes[primary]; sz > 0 {
+		w.SizeBytes = sz
+	}
+	return v, primary, nil
+}
+
+// pushWorksheet uploads w's primary vault file outside the state lock (an upload can take
+// minutes), then records the result in a second short save.
+func (s *Server) pushWorksheet(ctx context.Context, id string) error {
+	s.drivePushMu.Lock() // one upload at a time, so a second push reuses the first one's Drive file
+	defer s.drivePushMu.Unlock()
+	cfg := s.driveConfig()
+	if !cfg.Status().Write {
+		return fmt.Errorf("drive is not writable")
+	}
+	_, st, err := s.store.Get()
+	if err != nil {
+		return err
+	}
+	w := worksheetByID(st, id)
+	if w == nil {
+		return fmt.Errorf("worksheet %s not found", id)
+	}
+	folder := w.DriveFolderID
+	if folder == "" {
+		if len(st.DriveFolders) == 0 {
+			return fmt.Errorf("no drive folder connected")
+		}
+		folder = st.DriveFolders[0].FolderID
+	}
+	if err := drivesync.ValidateFolderID(folder); err != nil {
+		return err
+	}
+	v, err := s.worksheetVault()
+	if err != nil {
+		return err
+	}
+	ext := worksheetExt(w.LocalExt)
+	data, err := v.ReadFile(id, ext)
+	if err != nil {
+		return fmt.Errorf("read vault file: %w", err)
+	}
+	name := drivepdf.SanitizeFilename(w.Title, strings.TrimPrefix(ext, "."))
+	remote, upErr := cfg.UploadFile(ctx, folder, name, data, w.DriveFileID)
+	_, _, err = s.store.Update(func(st *State) error {
+		cur := worksheetByID(st, id)
+		if cur == nil {
+			return errNoChange
+		}
+		if upErr != nil {
+			if cur.SyncStatus == "pending_upload" && cur.SyncError == upErr.Error() {
+				return errNoChange // same failure as last pass: no rewrite
+			}
+			cur.SyncStatus, cur.SyncError = "pending_upload", upErr.Error()
+			return nil
+		}
+		cur.DriveFolderID, cur.DriveFileID, cur.DriveURL = folder, remote.ID, remote.WebViewLink
+		cur.DriveModTime, cur.RemoteMD5 = remote.ModTime, remote.MD5
+		cur.SyncError = ""
+		cur.SizeBytes = int64(len(data))
+		if cur.UpdatedAt == w.UpdatedAt { // edited during the upload: stays pending for the next pass
+			cur.SyncStatus = "synced"
+		}
+		return nil
+	})
+	if upErr != nil {
+		return upErr
+	}
+	if err == errNoChange {
+		err = nil
+	}
+	return err
+}
+
+// driveSyncTimes returns the folders and last-sync time with the in-memory sync times laid
+// over them; the state stores them only when a folder's error or file count changes.
+func (s *Server) driveSyncTimes(st *State) ([]DriveFolder, string) {
+	folders := append([]DriveFolder{}, st.DriveFolders...)
+	for i := range folders {
+		if t, ok := s.driveSyncedAt.Load(folders[i].Key); ok {
+			folders[i].LastSync = t.(string)
+		}
+	}
+	last := st.Meta.LastDriveSync
+	if t, ok := s.driveSyncedAt.Load(""); ok {
+		last = t.(string)
+	}
+	return folders, last
+}
+
+// syncDriveAll runs one full 2-way pass: push local pending items, then reconcile
+// every connected folder with drivevault.DecideSync.
+func (s *Server) syncDriveAll(ctx context.Context) (map[string]any, error) {
+	s.driveSyncMu.Lock()
+	defer s.driveSyncMu.Unlock()
+	stats := &syncStats{Errors: []string{}}
+	cfg := s.driveConfig()
+	report := func() map[string]any {
+		_, st, _ := s.store.Get()
+		folders := []DriveFolder{}
+		worksheets := []Worksheet{}
+		last := ""
+		if st != nil {
+			folders, last = s.driveSyncTimes(st)
+			worksheets = st.Worksheets
+		}
+		return map[string]any{
+			"pushed": stats.Pushed, "pulled": stats.Pulled, "conflicts": stats.Conflicts,
+			"errors": stats.Errors, "folders": folders, "worksheets": worksheets,
+			"last_sync": last,
+		}
+	}
+	if !cfg.Status().Read {
+		s.integ().setErr("drive", fmt.Errorf("drive is not configured"))
+		stats.Errors = append(stats.Errors, "drive is not configured")
+		return report(), nil
+	}
+
+	// 1. Push local pending items.
+	pending := []string{}
+	_, st, _ := s.store.Get()
+	if st != nil {
+		for _, w := range st.Worksheets {
+			if w.SyncStatus == "pending_upload" {
+				pending = append(pending, w.ID)
+			}
+		}
+	}
+	for _, id := range pending {
+		if err := s.renderAndPush(ctx, id); err != nil {
+			s.errf(stats, "push %s: %v", id, err)
+			continue
+		}
+		stats.Pushed++
+	}
+
+	// 2. Reconcile each connected folder.
+	_, st, _ = s.store.Get()
+	if st == nil {
+		return report(), nil
+	}
+	type folderResult struct {
+		err   string
+		count int
+	}
+	results := map[string]folderResult{}
+	folders := append([]DriveFolder{}, st.DriveFolders...)
+	for _, f := range folders {
+		if f.FolderID == "" {
+			continue
+		}
+		files, err := cfg.ListFolder(ctx, f.FolderID)
+		if err != nil {
+			s.errf(stats, "list %s: %v", f.Key, err)
+			results[f.Key] = folderResult{err: err.Error(), count: f.FileCount}
+			continue
+		}
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 3)
+		var statsMu sync.Mutex
+		for _, rf := range files {
+			if rf.MimeType == "application/vnd.google-apps.folder" {
+				continue
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(rf drivesync.RemoteFile) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if err := s.reconcileRemote(ctx, f, rf, stats, &statsMu); err != nil {
+					statsMu.Lock()
+					s.errf(stats, "reconcile %s/%s: %v", f.Key, rf.Name, err)
+					statsMu.Unlock()
+				}
+			}(rf)
+		}
+		wg.Wait()
+		results[f.Key] = folderResult{count: len(files)}
+	}
+
+	// One save per pass, and only when a folder's error or file count changed.
+	now := s.now().Format(localLayout)
+	s.driveSyncedAt.Store("", now)
+	for key := range results {
+		s.driveSyncedAt.Store(key, now)
+	}
+	_, _, _ = s.store.Update(func(st *State) error {
+		changed := false
+		for i := range st.DriveFolders {
+			f := &st.DriveFolders[i]
+			r, ok := results[f.Key]
+			if !ok || (f.Error == r.err && f.FileCount == r.count) {
+				continue
+			}
+			f.Error, f.FileCount, f.LastSync = r.err, r.count, now
+			changed = true
+		}
+		if !changed {
+			return errNoChange
+		}
+		st.Meta.LastDriveSync = now
+		return nil
+	})
+	s.integ().setErr("drive", nil)
+	return report(), nil
+}
+
+// renderAndPush re-renders a written worksheet (stored files are kept as-is) and pushes it.
+func (s *Server) renderAndPush(ctx context.Context, id string) error {
+	_, _, err := s.store.Update(func(st *State) error {
+		w := worksheetByID(st, id)
+		if w == nil {
+			return fmt.Errorf("worksheet %s not found", id)
+		}
+		if w.MimeType != "" {
+			return errNoChange
+		}
+		_, _, err := s.renderWorksheetLocked(w)
+		return err
+	})
+	if err != nil && err != errNoChange {
+		return err
+	}
+	return s.pushWorksheet(ctx, id)
+}
+
+// reconcileRemote applies one Drive file to the local catalog per DecideSync.
+func (s *Server) reconcileRemote(ctx context.Context, f DriveFolder, rf drivesync.RemoteFile, stats *syncStats, statsMu *sync.Mutex) error {
+	_, st, err := s.store.Get()
+	if err != nil || st == nil {
+		return err
+	}
+	existing := worksheetByDriveFile(st, rf.ID)
+	decision := drivevault.Noop
+	localStatus, localUpdated, localMod, localMD5 := "", "", "", ""
+	if existing != nil {
+		localStatus, localUpdated, localMod, localMD5 = existing.SyncStatus, existing.UpdatedAt, existing.DriveModTime, existing.RemoteMD5
+	}
+	decision = drivevault.DecideSync(localStatus, localUpdated, localMod, localMD5, rf.ModTime, rf.MD5)
+
+	switch decision {
+	case drivevault.Noop:
+		return nil
+	case drivevault.PushLocalToDrive:
+		if existing == nil {
+			return nil
+		}
+		err := s.renderAndPush(ctx, existing.ID)
+		if err == nil {
+			statsMu.Lock()
+			stats.Pushed++
+			statsMu.Unlock()
+		}
+		return err
+	case drivevault.PullDriveToLocal, drivevault.ConflictCopy:
+		data, err := s.driveConfig().DownloadFileInFolder(ctx, f.FolderID, rf.ID, rf.Name)
+		if err != nil {
+			return err
+		}
+		ext := vaultExtForName(rf.Name)
+		if decision == drivevault.ConflictCopy && existing != nil {
+			statsMu.Lock()
+			stats.Conflicts++
+			statsMu.Unlock()
+			if err := s.addDriveCopyLocked(f, rf, data, ext); err != nil {
+				return err
+			}
+			return nil
+		}
+		if existing == nil {
+			if err := s.addPulledLocked(f, rf, data, ext); err != nil {
+				return err
+			}
+			statsMu.Lock()
+			stats.Pulled++
+			statsMu.Unlock()
+			return nil
+		}
+		_, _, err = s.store.Update(func(st *State) error {
+			w := worksheetByID(st, existing.ID)
+			if w == nil {
+				return nil
+			}
+			v, verr := s.worksheetVault()
+			if verr != nil {
+				return verr
+			}
+			if _, _, verr := v.WriteFile(w.ID, ext, data); verr != nil {
+				return verr
+			}
+			prevStatus := w.SyncStatus
+			w.MimeType, w.Content, w.Problems = fileMime(rf.MimeType), "", nil // now a stored file
+			w.LocalExt = ext
+			w.SizeBytes = int64(len(data))
+			w.DriveFileID = rf.ID
+			w.DriveFilename = rf.Name
+			w.DriveModTime = rf.ModTime
+			w.RemoteMD5 = rf.MD5
+			w.DriveURL = rf.WebViewLink
+			w.DownloadURL = "/api/worksheets/" + w.ID + "/download?format=" + strings.TrimPrefix(ext, ".")
+			w.SyncStatus = "synced"
+			w.SyncError = ""
+			w.UpdatedAt = s.now().Format(localLayout)
+			if prevStatus == "drive_only" || w.Title == "" {
+				w.Title = titleFromName(rf.Name)
+			}
+			setFormatFlags(w, ext)
+			return nil
+		})
+		if err == nil {
+			statsMu.Lock()
+			stats.Pulled++
+			statsMu.Unlock()
+		}
+		return err
+	}
+	return nil
+}
+
+// addPulledLocked records a Drive-only file as a new local worksheet.
+func (s *Server) addPulledLocked(f DriveFolder, rf drivesync.RemoteFile, data []byte, ext string) error {
+	_, _, err := s.store.Update(func(st *State) error {
+		if worksheetByDriveFile(st, rf.ID) != nil {
+			return nil
+		}
+		id := "ws-" + s.newID()
+		w := Worksheet{
+			ID: id, Title: titleFromName(rf.Name), Track: f.Key, Format: strings.TrimPrefix(ext, "."),
+			MimeType: fileMime(rf.MimeType), LocalExt: ext, SizeBytes: int64(len(data)),
+			DriveFolderID: f.FolderID, DriveFileID: rf.ID, DriveFilename: rf.Name, DriveURL: rf.WebViewLink,
+			DriveModTime: rf.ModTime, SyncStatus: "synced", CreatedAt: s.now().Format(localLayout),
+			UpdatedAt: s.now().Format(localLayout),
+		}
+		w.RemoteMD5 = rf.MD5
+		setFormatFlags(&w, ext)
+		v, err := s.worksheetVault()
+		if err != nil {
+			return err
+		}
+		if _, _, err := v.WriteFile(id, ext, data); err != nil {
+			return err
+		}
+		w.DownloadURL = "/api/worksheets/" + id + "/download?format=" + strings.TrimPrefix(ext, ".")
+		st.Worksheets = append(st.Worksheets, w)
+		return nil
+	})
+	return err
+}
+
+// addDriveCopyLocked keeps the local item and adds the Drive version as a copy.
+func (s *Server) addDriveCopyLocked(f DriveFolder, rf drivesync.RemoteFile, data []byte, ext string) error {
+	_, _, err := s.store.Update(func(st *State) error {
+		id := "ws-" + s.newID()
+		w := Worksheet{
+			ID: id, Title: titleFromName(rf.Name) + " (Drive copy)", Track: f.Key,
+			Format: strings.TrimPrefix(ext, "."), MimeType: fileMime(rf.MimeType), LocalExt: ext,
+			SizeBytes: int64(len(data)), DriveFolderID: f.FolderID, DriveFileID: rf.ID, DriveFilename: rf.Name,
+			DriveURL: rf.WebViewLink, DriveModTime: rf.ModTime, SyncStatus: "synced",
+			CreatedAt: s.now().Format(localLayout), UpdatedAt: s.now().Format(localLayout),
+		}
+		w.RemoteMD5 = rf.MD5
+		setFormatFlags(&w, ext)
+		v, err := s.worksheetVault()
+		if err != nil {
+			return err
+		}
+		if _, _, err := v.WriteFile(id, ext, data); err != nil {
+			return err
+		}
+		w.DownloadURL = "/api/worksheets/" + id + "/download?format=" + strings.TrimPrefix(ext, ".")
+		st.Worksheets = append(st.Worksheets, w)
+		return nil
+	})
+	return err
+}
+
+// assignWorksheetLocked creates or links a downloadable Task for a worksheet and replans.
+func (s *Server) assignWorksheetLocked(st *State, worksheetID string, in AssignWorksheetInput) (string, error) {
+	w := worksheetByID(st, worksheetID)
+	if w == nil {
+		return "", fmt.Errorf("worksheet %s not found", worksheetID)
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		title = w.Title
+	}
+	course := strings.TrimSpace(in.Course)
+	if course == "" {
+		course = w.Course
+	}
+	download := "/api/worksheets/" + w.ID + "/download?format=" + strings.TrimPrefix(worksheetExt(w.LocalExt), ".")
+	taskID := w.AssignedTaskID
+	if taskID == "" {
+		taskID = "ws-task-" + s.newID()
+	}
+	est := in.EstimatedMinutes
+	if est <= 0 {
+		est = 25
+	}
+	load := in.CognitiveLoad
+	if load <= 0 {
+		load = 3
+	}
+	var due string
+	if in.DueAt != nil {
+		due = strings.TrimSpace(*in.DueAt)
+	}
+	found := false
+	for i := range st.Tasks {
+		if st.Tasks[i].ID != taskID {
+			continue
+		}
+		found = true
+		t := &st.Tasks[i]
+		t.Title, t.Course = title, course
+		t.WorksheetID, t.DownloadURL, t.DriveURL = w.ID, download, w.DriveURL
+		t.EstMinutes, t.LLMMinutes, t.CognitiveLoad = est, est, load
+		t.Status = "open"
+		if due != "" {
+			t.DueAt = due
+		}
+		break
+	}
+	if !found {
+		st.Tasks = append(st.Tasks, Task{
+			ID: taskID, Source: "mcp", Course: course, Title: title, Category: "homework",
+			TaskType: "HW", DueAt: due, CognitiveLoad: load, LLMMinutes: est, EstMinutes: est,
+			Confidence: 0.8, EstSource: "heuristic", EstWhy: "assigned worksheet", Status: "open",
+			WorksheetID: w.ID, DownloadURL: download, DriveURL: w.DriveURL,
+		})
+	}
+	w.AssignedTaskID = taskID
+	w.DownloadURL = download
+	ReplanServer(st, s.now(), s.newID, s.loc)
+	return taskID, nil
+}
+
+// seedDriveOnStartup merges optional configured folders/tracks into the catalog.
+func (s *Server) seedDriveOnStartup() {
+	_, _, _ = s.store.Update(func(st *State) error {
+		s.seedDriveTracksLocked(st)
+		for i := range st.Worksheets {
+			if st.Worksheets[i].MimeType != "" {
+				st.Worksheets[i].Content = "" // a stored file's text is read from the vault on demand
+			}
+		}
+		return nil
+	})
+}
+
+// seedDriveTracksLocked merges GOOGLE_DRIVE_FOLDERS and DRIVE_IDS_FILE entries without
+// overwriting anything that is already synced.
+func (s *Server) seedDriveTracksLocked(st *State) {
+	in := s.integ()
+	for _, fe := range drivevault.ParseFoldersEnv(in.DriveFolders) {
+		if folderByKey(st, fe.Key) != nil {
+			continue
+		}
+		st.DriveFolders = append(st.DriveFolders, DriveFolder{
+			Key: fe.Key, Name: fe.Name, FolderID: fe.FolderID,
+			DriveURL: "https://drive.google.com/drive/folders/" + fe.FolderID,
+		})
+	}
+	if in.DriveIDsFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(in.DriveIDsFile)
+	if err != nil {
+		return
+	}
+	tracks, err := drivevault.ParseDriveIDsJSON(raw)
+	if err != nil {
+		return
+	}
+	for key, t := range tracks {
+		if t.Folder == "" {
+			continue
+		}
+		fid := drivevault.ExtractFolderID(t.Folder)
+		if fid == "" {
+			continue
+		}
+		if folderByKey(st, key) == nil {
+			st.DriveFolders = append(st.DriveFolders, DriveFolder{
+				Key: key, Name: key, FolderID: fid,
+				DriveURL: "https://drive.google.com/drive/folders/" + fid,
+			})
+		}
+		seedTrackFilesLocked(st, s, key, fid, t, in.Drive.Status().Mode)
+	}
+}
+
+// seedTrackFilesLocked adds tracked (not yet synced) file entries for a track. For public
+// tracks we can list names before the first reconcile, so we add lightweight drive_only
+// placeholders; private tracks are populated by the reconcile pass (which has access).
+func seedTrackFilesLocked(st *State, s *Server, key, folderID string, t drivevault.SeedTrack, mode string) {
+	if mode != "public" {
+		return
+	}
+	now := s.now().Format(localLayout)
+	add := func(label, fileID string) {
+		if label == "" || fileID == "" {
+			return
+		}
+		if worksheetByDriveFile(st, fileID) != nil {
+			return
+		}
+		id := "ws-" + s.newID()
+		st.Worksheets = append(st.Worksheets, Worksheet{
+			ID: id, Title: key + " " + label, Track: key, DriveFolderID: folderID,
+			DriveFileID: fileID, DriveURL: "https://drive.google.com/file/d/" + fileID + "/view",
+			DownloadURL: "/api/worksheets/" + id + "/download?format=pdf",
+			Format:      "pdf", SyncStatus: "drive_only", CreatedAt: now, UpdatedAt: now,
+		})
+	}
+	for label, fileID := range t.Files {
+		add(label, fileID)
+	}
+	for label, fileID := range t.Days {
+		add(label, fileID)
+	}
+}
+
+// driveSyncLoop periodically runs a 2-way sync. It does an initial pass shortly after
+// startup (so freshly-seeded public tracks populate quickly) then every driveSyncEvery.
+func (s *Server) driveSyncLoop(ctx context.Context) {
+	t := time.NewTimer(10 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if s.driveReady() {
+				cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+				_, _ = s.syncDriveAll(cctx)
+				cancel()
+			}
+			t.Reset(driveSyncEvery)
+		}
+	}
+}
+
+// ---------------------------------------------------------------- helpers
+
+func worksheetByDriveFile(st *State, fileID string) *Worksheet {
+	if fileID == "" {
+		return nil
+	}
+	for i := range st.Worksheets {
+		if st.Worksheets[i].DriveFileID == fileID {
+			return &st.Worksheets[i]
+		}
+	}
+	return nil
+}
+
+func worksheetByDriveName(st *State, name string) *Worksheet {
+	for i := range st.Worksheets {
+		if st.Worksheets[i].Title == titleFromName(name) {
+			return &st.Worksheets[i]
+		}
+	}
+	return nil
+}
+
+func vaultExtForName(name string) string {
+	e := strings.ToLower(filepath.Ext(name))
+	switch e {
+	case ".pdf", ".md", ".html", ".txt", ".docx", ".xlsx", ".pptx", ".png", ".jpg":
+		return e
+	case "":
+		return ".bin"
+	default:
+		return ".bin"
+	}
+}
+
+func titleFromName(name string) string {
+	base := strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))
+	base = strings.ReplaceAll(base, "_", " ")
+	return strings.TrimSpace(base)
+}
+
+// looksLikeFileID reports whether s is a Google Drive file ID (not a human filename).
+// Real Drive file IDs are long, base64-ish tokens that typically start with "1".
+func looksLikeFileID(s string) bool {
+	if len(s) < 25 {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func sanitizeKey(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		return "file"
+	}
+	if len(out) > 40 {
+		out = out[:40]
+	}
+	return out
+}
+
+// fileMime marks a worksheet as a stored file, which is never redrawn from text.
+func fileMime(m string) string {
+	if m == "" {
+		return "application/octet-stream"
+	}
+	return m
+}
+
+func setFormatFlags(w *Worksheet, ext string) {
+	switch strings.ToLower(ext) {
+	case ".pdf":
+		w.HasPDF, w.Format = true, "pdf"
+	case ".md":
+		w.HasMD, w.Format = true, "md"
+	case ".html":
+		w.HasHTML, w.Format = true, "html"
+	}
+}

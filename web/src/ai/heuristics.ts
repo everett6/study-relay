@@ -97,7 +97,7 @@ export type ToolName = "add_event" | "preclear_task" | "cancel_study" | "set_buc
   | "set_estimate" | "set_load" | "mark_done" | "ask_canvas" | "timer" | "draft_email" | "check_in" | "keep_block"
   | "schedule_task" | "order_blocks" | "set_grade_target" | "set_schedule" | "set_goal_days" | "days_off" | "block_time" | "set_due" | "set_workload" | "focus_day" | "undo_last" | "add_task" | "remove_block"
   | "add_exam" | "set_weekly_focus" | "clear_day" | "set_priority" | "explain_plan" | "save_goal" | "remove_goal" | "plan_work"
-  | "delete_task" | "delete_event" | "edit_task" | "triage_inbox" | "break_down_goal" | "set_habit" | "ask_user" | "remember" | "configure_ai" | "prioritize" | "decision_matrix";
+  | "delete_task" | "delete_event" | "edit_task" | "triage_inbox" | "break_down_goal" | "set_habit" | "ask_user" | "remember" | "configure_ai" | "prioritize" | "decision_matrix" | "look_up";
 export interface ToolCall { tool: ToolName; args: Record<string, unknown> }
 
 export const TOOL_SPECS: Record<ToolName, string> = {
@@ -110,10 +110,10 @@ export const TOOL_SPECS: Record<ToolName, string> = {
   preclear_task: "task_query:string, date:YYYY-MM-DD, before:HH:MM",
   cancel_study: "date:YYYY-MM-DD, after:HH:MM|null — drop study blocks until the sleep cutoff",
   set_bucket_target: "bucket:AIME|USAAIO|RESEARCH|ACT|PHYSICS, hours:number",
-  move_block: "target:string (bucket key or task words), from_date:YYYY-MM-DD|null, to_date:YYYY-MM-DD, window:morning|afternoon|evening|null, start:HH:MM|null (exact time, only if the student gave one) — move an existing calendar block; the rest re-plans itself",
+  move_block: "target:string (bucket key or task words), from_date:YYYY-MM-DD|null, to_date:YYYY-MM-DD, window:morning|afternoon|evening|null, start:HH:MM|null (exact time, only if the student gave one), override:boolean|null (true when overriding recommendations or existing blocks) — move an existing calendar block; the rest re-plans itself",
   add_block: "what:string (goal key, assignment words, or any name), dates:YYYY-MM-DD[] (one per day meant), start:HH:MM, end:HH:MM, kind:study|busy|event — put a block at an EXACT time the student gave (\"add a block 4-5 for AIME tomorrow\", \"guitar 6-6:30 Mon and Wed\" = busy, \"mock test Saturday 9-12\" = study). No clock time given -> plan_work instead",
   edit_block: "target:string (goal key, assignment words, or the block's/event's name; \"block\" when only a time is given), date:YYYY-MM-DD|null (the day it is on now), at:HH:MM|null (a time inside it now, to tell several apart), to_date:YYYY-MM-DD|null, start:HH:MM|null, end:HH:MM|null, minutes:int|null (new length), add_minutes:int|null (longer, negative = shorter), shift_minutes:int|null (later, negative = earlier), title:string|null (new name), goal:string|null (switch it to this goal) — change an existing block or event; give ONLY what changes",
-  plan_work: "items:[{what:string, minutes:int|null}], date:YYYY-MM-DD|null, window:morning|afternoon|evening|null — put pieces of work on the calendar as study blocks, ONE item per piece (\"finish english hw, the physics worksheet and AIME on Friday\", \"add X and Y to Friday\"). The planner picks the times from the student's usual hours, difficulty and breaks; never ask the student for times",
+  plan_work: "items:[{what:string, minutes:int|null}], date:YYYY-MM-DD|null, window:morning|afternoon|evening|null, override:boolean|null (true when overriding recommendations or other blocks on that day) — put pieces of work on the calendar as study blocks, ONE item per piece (\"finish english hw, the physics worksheet and AIME on Friday\", \"add X and Y to Friday\"). The planner picks the times from the student's usual hours, difficulty and breaks; never ask the student for times",
   schedule_task: "task_query:string, date:YYYY-MM-DD, window:morning|afternoon|evening|null — put ALL remaining work for one assignment on that day (\"do the essay on Saturday\")",
   order_blocks: "first:string, then:string, date:YYYY-MM-DD|null — reorder two blocks on a day so `first` comes before `then` (\"chem before calc tonight\")",
   set_grade_target: "course:string, target:number(percent)|null — the grade the student wants in a class; the planner gives below-goal classes more time and weekly review (\"I want an A in chem\", \"get precalc to 95\")",
@@ -125,7 +125,7 @@ export const TOOL_SPECS: Record<ToolName, string> = {
   undo_last: "no args — reverse the previous chat change (\"undo that\", \"put it back\")",
   days_off: "dates:YYYY-MM-DD[], away:boolean, title:string|null — one-off days with NO SCHOOL (\"no school today\", \"no school this week\", sick day, break); away=true also keeps those days free of study (trip: \"skiing Thu-Sat\"). Never use set_schedule school_days for a one-off day",
   set_goal_days: "bucket:AIME|USAAIO|RESEARCH|ACT|PHYSICS, days:number[]|null (1=Mon..7=Sun; [] = any day), windows:(morning|afternoon|evening)[]|null — which weekdays and/or time-of-day windows a weekly goal may be studied (\"AIME on weekends only\" -> days:[6,7], \"no AIME in the morning\" -> windows:[\"afternoon\",\"evening\"])",
-  add_task: "title:string, due_date:YYYY-MM-DD, description:string|null, estimated_minutes:int|null, course:string|null — save a dated milestone; use College Planning for college milestones",
+  add_task: "title:string, due_date:YYYY-MM-DD, description:string|null, estimated_minutes:int|null, course:string|null, work_mode:homework|classwork|null — save a dated milestone; use College Planning for college milestones",
   keep_block: "target:string (bucket key or task words), date:YYYY-MM-DD|null — pin it where it is so re-planning never moves it (\"keep\", \"don't move\", \"leave\")",
   shift_day: "date:YYYY-MM-DD|null (null = today), start:HH:MM|null (the first study block starts here), shift_minutes:int|null (later, negative = earlier), override:boolean|null (true only if the student said to override other things) — move EVERY remaining study block of ONE day together, same order and lengths (\"move everything Saturday to 9:45\", \"push my whole night back 30 min\", \"woke up late, shift today\"). One day only: never use set_schedule for this",
   remove_block: "target:string (bucket key or task words), date:YYYY-MM-DD|null, at:HH:MM|null — delete ONE specific study block from the calendar (\"remove my AIME block\", \"drop the research session tonight\"); the rest re-plans around it",
@@ -133,6 +133,7 @@ export const TOOL_SPECS: Record<ToolName, string> = {
   set_load: "task_query:string, cognitive_load:1-5",
   mark_done: "task_query:string",
   ask_canvas: "what:grades|assignments|announcements|modules|syllabus, course:string|null, search:string|null — read the student's Canvas classes",
+  look_up: "source:web|mine, query:string, site:maa|usaaio|wikipedia|null, topic:grades|assignments|exams|events|study_time|worksheets|inbox|goals|null — READ-ONLY lookup, changes nothing. web = trusted sites only: maa (AMC/AIME/USAMO dates, qualifying scores, rules), usaaio (USAAIO rounds, deadlines, news), wikipedia (general facts and concepts). mine = the student's own saved records in full: every grade with its history, all assignments including finished and past ones, missing/zero work, exams, events, logged study time per goal, worksheets, inbox messages, saved goals. Use it when the Background doesn't hold the answer (\"when is the AIME\", \"what was my chem grade last week\", \"how many hours of USAAIO this month\", \"which physics assignments did I finish\", \"what is entropy\"). Live Canvas announcements/modules/syllabus -> ask_canvas. Make no schedule changes in the same turn",
   timer: "action:start|pause|resume|stop, target:string|null (bucket key or task words)",
   draft_email: "to:string (email or who, e.g. 'counselor'), subject:string, body:string, reason:string — creates a draft the student reviews; never sends",
   check_in: "mood:1-5 (1 rough .. 5 great) — the student said how they feel",
@@ -145,7 +146,7 @@ export const TOOL_SPECS: Record<ToolName, string> = {
   remove_goal: "text:string — forget a saved goal or preference, named by words from it",
   delete_task: "task_query:string — delete a task and its planned blocks (\"delete the chemistry worksheet\", \"remove that duplicate task\")",
   delete_event: "title:string, date:YYYY-MM-DD|null — delete/cancel a calendar event or blackout (\"cancel the dentist event\", \"remove banquet from tonight\")",
-  edit_task: "task_query:string, title:string|null, course:string|null, category:homework|quiz|test|lab|project|null, first_step:string|null — rename or update a task's details or first step",
+  edit_task: "task_query:string, title:string|null, course:string|null, category:homework|quiz|test|lab|project|null, work_mode:homework|classwork|null, first_step:string|null — rename or update a task's details, work_mode (\"the I am poem is classwork\" -> work_mode:\"classwork\"), or first step",
   triage_inbox: "action:approve_all|accept|dismiss|to_task, query:string|null — manage inbox items (approve_all accepts all new inbox items; it never sends email, only the student can press Send)",
   break_down_goal: "goal:string, course:string|null, steps:[{title:string, due_date:YYYY-MM-DD, minutes:int|null, description:string|null}] — LONG-TERM: break a goal or big project into sequenced milestone tasks and save the goal",
   configure_ai: "model:string|null, add_fallback:string|null, remove_fallback:string|null, fallbacks:string[]|null, auto_route:auto|fallback|pinned|null, context_length:int|null, clear_memory:boolean|null — edit Relay AI model, fallback pool, auto-routing mode, context length, or clear chat memory",
@@ -726,6 +727,14 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
       calls.push({ tool: "keep_block", args: { target, date: hasDay ?? null } });
       continue;
     }
+    if ((m = c.match(/\bwhen(?: is|'s| are| does)? (?:the )?(aime|amc(?: ?1[02])?|usamo|usajmo|usaaio(?: round \d)?)\b/))) {
+      calls.push({ tool: "look_up", args: { source: "web", site: /usaaio/.test(m[1]) ? "usaaio" : "maa", query: `when is the ${m[1]}` } });
+      continue;
+    }
+    if ((m = c.match(/\bhow (?:many hours|much time|long)\b.*\b(?:study|studied|did|spent|logged|done)\b/))) {
+      calls.push({ tool: "look_up", args: { source: "mine", topic: "study_time", query: c } });
+      continue;
+    }
     if ((m = c.match(/\b(grades?|score|scores|announcements?|news|syllabus|modules?|units?|missing(?:\s+assignments?)?|what'?s due|due this week|assignments?)\b(?:.*?\b(?:in|for)\s+(?:my\s+)?(.+?))?\??$/))
       && /\b(what|show|how|my|any|list|check|tell|whats|what's|missing)\b/.test(c)) {
       const k = m[1];
@@ -826,6 +835,13 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
     if (wants.has("clear_day") && day) {
       return [{ tool: "clear_day", args: { date: day } }];
     }
+    const cwMatch = text.match(/^(?:mark|set|classify)\s+(?:the\s+|my\s+)?(.+?)\s+(?:as\s+)?(classwork|in[- ]?class|homework)\b/i)
+      ?? text.match(/^(?:(?:actually|btw|hey),?\s*)?(?:the\s+|my\s+)?(.+?)\s+is\s+(classwork|in[- ]?class|homework)\b/i);
+    if (cwMatch && !/^(?:what|which|when|where|how|why)\b/i.test(cwMatch[1].trim())) {
+      const q = cwMatch[1].replace(/^(?:the|my|assignment|task)\s+/i, "").trim();
+      const work_mode = /class/i.test(cwMatch[2]) ? "classwork" : "homework";
+      if (q.length > 1) return [{ tool: "edit_task", args: { task_query: q, work_mode } }];
+    }
     if (wants.has("set_weekly_focus")) {
       // Match on the original text so "AIME" keeps its capitalization.
       const m = text.match(/(?:this week|my focus|focus this week|priority this week|main goal)\s*(?:is|are|:|=)\s*(.+)$/i);
@@ -886,6 +902,14 @@ export function validateCalls(raw: unknown): ToolCall[] {
     if (!(tool in TOOL_SPECS) || typeof args !== "object" || !args) continue;
     args = { ...args };
     if (tool === "ask_canvas" && args.what == null) args.what = args.ask ?? args.ask_type ?? args.type;
+    if (tool === "look_up") {
+      if (args.query == null) args.query = args.q ?? args.question ?? args.search ?? "";
+      if (args.source == null) args.source = args.topic != null && args.site == null ? "mine" : "web";
+      if (args.source === "web" && !args.site) {
+        const q = String(args.query).toLowerCase();
+        args.site = /\b(aime|amc|usamo|usajmo|maa)\b/.test(q) ? "maa" : /\b(usaaio|usa-?na-?aio|ai olympiad|ioai)\b/.test(q) ? "usaaio" : "wikipedia";
+      }
+    }
     for (const k of ["start", "end", "before", "after", "at"]) if (args[k] != null) args[k] = normTime(args[k]);
     if (tool === "set_goal_days") normalizeDays(args, ["days"], []);
     if ((tool === "block_time" || tool === "add_block") && args.dates == null && isDate(args.date)) args.dates = [args.date];
@@ -943,6 +967,9 @@ export function validateCalls(raw: unknown): ToolCall[] {
       set_estimate: () => typeof args.task_query === "string" && Number(args.minutes) >= 5 && Number(args.minutes) <= 1200,
       set_load: () => typeof args.task_query === "string" && Number(args.cognitive_load) >= 1 && Number(args.cognitive_load) <= 5,
       mark_done: () => typeof args.task_query === "string",
+      look_up: () => typeof args.query === "string" && args.query.length <= 200
+        && (args.source === "mine" || (args.source === "web" && args.query.trim() !== "" && ["maa", "usaaio", "wikipedia"].includes(String(args.site))))
+        && (args.topic == null || ["grades", "assignments", "exams", "events", "study_time", "worksheets", "inbox", "goals"].includes(String(args.topic))),
       ask_canvas: () => ["grades", "assignments", "announcements", "modules", "syllabus", "courses"].includes(String(args.what)),
       timer: () => ["start", "pause", "resume", "stop"].includes(String(args.action)),
       draft_email: () => typeof args.to === "string" && typeof args.subject === "string" && typeof args.body === "string",
@@ -1034,11 +1061,13 @@ export function validateCalls(raw: unknown): ToolCall[] {
         && isDate(args.due_date)
         && (args.description == null || (typeof args.description === "string" && args.description.length <= 500))
         && (args.course == null || (typeof args.course === "string" && args.course.trim().length > 0 && args.course.length <= 80))
+        && (args.work_mode == null || ["homework", "classwork"].includes(String(args.work_mode)))
         && (args.estimated_minutes == null || (Number.isInteger(Number(args.estimated_minutes)) && Number(args.estimated_minutes) >= 5 && Number(args.estimated_minutes) <= 1200)),
       delete_task: () => typeof args.task_query === "string" && args.task_query.trim().length > 0,
       delete_event: () => typeof args.title === "string" && args.title.trim().length > 0 && (args.date == null || isDate(args.date)),
       edit_task: () => typeof args.task_query === "string" && args.task_query.trim().length > 0
-        && (args.category == null || ["homework", "quiz", "test", "lab", "project"].includes(String(args.category))),
+        && (args.category == null || ["homework", "quiz", "test", "lab", "project"].includes(String(args.category)))
+        && (args.work_mode == null || ["homework", "classwork"].includes(String(args.work_mode))),
       triage_inbox: () => ["approve_all", "accept", "dismiss", "to_task"].includes(String(args.action)),
       break_down_goal: () => typeof args.goal === "string" && args.goal.trim().length > 1
         && Array.isArray(args.steps) && args.steps.length > 0 && args.steps.length <= 12
@@ -1090,6 +1119,7 @@ export function intendedTools(text: string): Set<ToolName> {
   on("set_load", /hard|easy|difficult|brutal|tough|simple|difficulty|\bload\b|intense|killer/);
   on("mark_done", /\bdone\b|finished|turned in|submitted|completed|handed in|already did/);
   on("ask_canvas", /grade|score|assignment|announcement|missing|syllabus|module|due\b|canvas|\bnews\b|what'?s (up|new) in/);
+  on("look_up", /\b(when is|when's|when does|what date|deadline|look (it |that )?up|search|google|what is|what's an?|who (is|was)|define|meaning of|wiki|aime|amc|usamo|usaaio|olympiad|history|how many|how much time|logged|last (week|month)|this month|finished|completed|average|grades?|scores?|assignments?|exams?|tests?|inbox|emails?|worksheets?|goals?)\b/);
   on("timer", /timer|focus|pomodoro|session|\bpause\b|\bresume\b|start (studying|working)|let'?s (study|work)/);
   on("draft_email", /email|e-mail|\bmail\b|write to|message (my|the)|reply to|counselor|teacher/);
   on("check_in", /feel|tired|burnt|burned out|exhausted|stress|great|awesome|motivated|sad|ugh|rough|meh|overwhelmed|anxious|happy|energ/);
@@ -1101,7 +1131,7 @@ export function intendedTools(text: string): Set<ToolName> {
   on("undo_last", /\b(undo|revert|go back|take that back)\b/);
   on("delete_task", /\b(delete|remove|drop|trash|cancel)\b.{0,40}\b(task|assignment|homework|hw|project|lab|quiz|test|item)\b/);
   on("delete_event", /\b(delete|remove|cancel|drop|override|ignore)\b.{0,40}\b(event|banquet|practice|appointment|meeting|blackout|lunch|dinner|class|skipped|block)\b|(?:don'?t|do not|no)\s+have\b.{0,40}\b(class|event|practice|meeting|banquet|lunch|dinner)\b|\bno\s+(?:class|practice|meeting|dinner|physics)\b|\bskip\s+(?:dinner|lunch|class)\b/);
-  on("edit_task", /\b(rename|edit|update|change)\b.{0,40}\b(task|assignment|title|course|first step|step)\b/);
+  on("edit_task", /\b(rename|edit|update|change)\b.{0,40}\b(task|assignment|title|course|first step|step)\b|\b(classwork|homework)\b.{0,30}\b(not|instead|actually|is|mark|set)\b|\bis\s+(classwork|in[- ]?class|homework)\b|\b(mark|set|classify)\b.{0,40}\b(classwork|homework)\b/);
   on("triage_inbox", /\b(inbox|draft|drafts|approve all|accept all|send all)\b/);
   on("break_down_goal", /\b(break down|decompose|milestone|milestones|roadmap|steps for|plan out)\b/);
   on("configure_ai", /\b(relay ai|auto[- ]?route|fallback|model pool|switch model|primary model|context length|clear (ai )?memory)\b/);

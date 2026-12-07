@@ -3,8 +3,8 @@
 //  - Priority matrix (urgent x important) and effort/impact matrix for tasks: they order the
 //    weekly plan, label tasks in the UI and tell the AI what matters.
 //  - A generic weighted decision matrix (`decide`) for anything: options x criteria x weights.
-import type { State, Task } from "./types";
-import { parseLocal } from "./time";
+import type { Rules, State, Task, WorkMode } from "./types";
+import { hm, isoDow, parseLocal } from "./time";
 
 const clamp = (x: number) => Math.max(0, Math.min(1, x));
 
@@ -148,4 +148,98 @@ export function decisionText(r: DecisionResult): string {
   const rows = r.ranking.map((x, i) => `${i + 1}. ${x.option}: ${x.total}/10`).join("\n");
   const close = r.margin < 0.5 ? "It's very close" : r.robust ? "Clear winner" : "Winner, but it depends on your weights";
   return `${rows}\n${close}: ${r.winner} (by ${r.margin}). Deciding factor: ${r.deciding}.`;
+}
+
+// ---------------------------------------------------------------- classwork vs. homework probability matrix
+
+export type ClassworkBand = "likely-classwork" | "mixed" | "likely-homework";
+export type ClassworkQuad = "skip-home" | "check-class" | "do-home" | "home-queue";
+
+export const CLASSWORK_QUAD: Record<ClassworkQuad, { label: string; hint: string }> = {
+  "skip-home": { label: "In-class (skip at home)", hint: "high classwork probability, low home pressure" },
+  "check-class": { label: "Verify class time", hint: "likely classwork, high stakes or due soon" },
+  "do-home": { label: "Do at home", hint: "likely homework, urgent or high effort" },
+  "home-queue": { label: "Home queue", hint: "likely homework, lower immediate pressure" },
+};
+
+export interface ClassworkEval {
+  task: Task;
+  prob: number;          // 0..1 inferred probability of being classwork
+  mode: WorkMode;        // effective mode: task.work_mode ?? (prob >= 0.55 ? "classwork" : "homework")
+  confirmed: boolean;    // true iff task.work_mode is explicitly set
+  band: ClassworkBand;   // >= 0.65 likely-classwork, >= 0.35 mixed, < 0.35 likely-homework
+  quad: ClassworkQuad;   // 2x2 probability x urgency/effort quadrant
+  reasons: string[];     // up to 3 concise evidence strings
+}
+
+const CW_PHRASES = /\b(classwork|in[- ]?class|warm[- ]?up|bell[- ]?ringer|do[- ]?now|exit ticket|participation|activity|station|socratic|fishbowl|seminar|gallery walk|during class|rehearse|recite|poem|spoken word|guided notes|notebook check|partner work|group activity)\b/i;
+const HW_PHRASES = /\b(homework|\bhw\b|problem set|at home|take[- ]?home|final exam|midterm|unit test|study guide|review sheet|practice exam|essay revision|aime|usaaio|jshs|milestone|ap macro)\b/i;
+const EXTERNAL_COURSE = /\b(aime|usaaio|research|act|macroeconomics|college planning)\b/i;
+const HUMANITIES_COURSE = /\b(english|lit|history|spanish|chinese|mandarin|french|art|drama)\b/i;
+
+/** Log-odds classifier estimating probability that an assignment is done in class rather than at home. */
+export function classworkProb(
+  t: Task,
+  rules?: Pick<Rules, "school_days" | "school_start" | "school_end" | "school_end_by_day">,
+): { prob: number; reasons: string[] } {
+  let z = -0.35; // slight prior toward homework when no classwork signals appear
+  const ev: { weight: number; label: string }[] = [];
+  const bump = (dw: number, label?: string) => {
+    z += dw;
+    if (label) ev.push({ weight: Math.abs(dw), label });
+  };
+  const body = `${t.title} ${t.description ?? ""}`;
+  if (CW_PHRASES.test(body)) bump(2.2, "in-class wording");
+  if (HW_PHRASES.test(body)) bump(-2.3, "homework/exam wording");
+  if (t.source === "makeup" || EXTERNAL_COURSE.test(t.course || "")) bump(-2.4, "out-of-school track");
+
+  if (t.due_at) {
+    const due = parseLocal(t.due_at);
+    if (Number.isFinite(due.getTime())) {
+      const dm = due.getHours() * 60 + due.getMinutes();
+      const dow = isoDow(due);
+      const schoolDays = rules?.school_days ?? [1, 2, 3, 4, 5];
+      const sStart = hm(rules?.school_start ?? "08:30");
+      const sEnd = hm(rules?.school_end_by_day?.[String(dow)] ?? rules?.school_end ?? "14:45");
+      if (schoolDays.includes(dow) && dm >= sStart && dm <= sEnd + 15) bump(1.35, "due during school");
+      else if (dm >= 21 * 60 || !schoolDays.includes(dow)) bump(-0.75, "evening/weekend due");
+    }
+  }
+
+  const desc = t.description ?? "";
+  if (/submit:\s*(on paper|none|in person)/i.test(desc)) bump(1.1, "in-person/paper");
+  else if (/submit:\s*.*(upload|external tool|text entry|quiz)/i.test(desc)) bump(-0.35, "online submit");
+
+  if (HUMANITIES_COURSE.test(t.course || "") && t.category !== "test") bump(0.35, "humanities/art");
+  if (remainingMin(t) <= 30 || (t.points != null && t.points > 0 && t.points <= 15)) bump(0.35, "short/low-points");
+  if (t.category === "test" || t.task_type === "Exam" || (t.points != null && t.points >= 50)) bump(-0.75, "major exam/weight");
+
+  const raw = 1 / (1 + Math.exp(-z));
+  const prob = Math.round(Math.max(0.02, Math.min(0.98, raw)) * 100) / 100;
+  ev.sort((a, b) => b.weight - a.weight);
+  const reasons = [...new Set(ev.map((x) => x.label))].slice(0, 3);
+  return { prob, reasons };
+}
+
+/** Probability above which an unconfirmed task is treated as classwork (UI grid, pills, planner). */
+export const CW_CUTOFF = 0.55;
+
+export function rankClasswork(
+  state: Pick<State, "tasks" | "grades" | "flags" | "rules">,
+  now: Date,
+  tasks?: Task[],
+): ClassworkEval[] {
+  return (tasks ?? state.tasks.filter((t) => t.status === "open")).map((task) => {
+    const { prob, reasons } = classworkProb(task, state.rules);
+    const sig = taskSignals(task, state, now);
+    const confirmed = task.work_mode === "classwork" || task.work_mode === "homework";
+    const mode: WorkMode = task.work_mode ?? (prob >= CW_CUTOFF ? "classwork" : "homework");
+    const band: ClassworkBand = prob >= 0.65 ? "likely-classwork" : prob >= 0.35 ? "mixed" : "likely-homework";
+    const hiCW = task.work_mode ? task.work_mode === "classwork" : prob >= CW_CUTOFF;
+    const hiUrg = sig.urgency >= 0.45 || sig.effort >= 0.55;
+    const quad: ClassworkQuad = hiCW ? (hiUrg ? "check-class" : "skip-home") : (hiUrg ? "do-home" : "home-queue");
+    return { task, prob, mode, confirmed, band, quad, reasons };
+  }).sort((a, b) => Number(b.task.work_mode === "classwork") - Number(a.task.work_mode === "classwork")
+    || Number(a.task.work_mode === "homework") - Number(b.task.work_mode === "homework")
+    || b.prob - a.prob);
 }

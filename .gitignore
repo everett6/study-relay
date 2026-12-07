@@ -21,3 +21,7 @@ bench/.profile/
 tools/workbooks/
 web/graphify-out/cache/
 web/src/core/drive-ids.json
+
+# Built browser extension (make extension rebuilds it)
+extension/dist/
+web/public/extensions/

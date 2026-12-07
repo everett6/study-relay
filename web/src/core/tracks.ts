@@ -8,7 +8,7 @@ import type { State } from "./types";
 
 export interface TrackDay {
   day: number; theme: string; math: string; lab: string;
-  drills?: string[]; mock?: boolean; file?: string; fileKey?: string;
+  problems?: number; drills?: string[]; mock?: boolean; file?: string; fileKey?: string;
 }
 export interface TrackPhase { days: [number, number]; name: string; goal: string }
 export interface Progress { done: number[]; updated_at?: number }
@@ -42,9 +42,25 @@ export const TRACKS: Track[] = [
   // Days 1–4 were finished before the app tracked them (the roadmap marks Day 5 "Up Next").
   mk("USAAIO", "USAAIO Round 1 · 30 days", "Day", usaaio as Raw, [1, 2, 3, 4], "blue"),
   mk("PHYSICS", "Physics · Rotation unit", "Session", physics as Raw, [], "pink"),
-  mk("AIME", "AIME · Technique sessions", "Session", aime as Raw, [], "violet"),
+  mk("AIME", "Think Academy · AIME HW (2×5/wk)", "Session", aime as Raw, [], "violet"),
 ];
 export const trackFor = (key: string | undefined): Track | undefined => TRACKS.find((t) => t.key === key);
+
+/** Default problem count for a focus session (5 for AIME/Think Academy, or parsed #N–#M / N problems clamped 1..15). */
+export function defaultProblemCount(titleOrBucket: string): number {
+  const s = titleOrBucket ?? "";
+  const range = s.match(/#(\d+)\s*[–—-]\s*#?(\d+)(?!\s*difficulty)/i);
+  if (range) {
+    const count = Math.abs(Number(range[2]) - Number(range[1])) + 1;
+    return Math.max(1, Math.min(15, count));
+  }
+  const explicit = s.match(/\b(\d+)\s*problems?\b/i);
+  if (explicit) {
+    return Math.max(1, Math.min(15, Number(explicit[1])));
+  }
+  if (/\b(aime|think\s*academy)\b/i.test(s)) return 5;
+  return 5;
+}
 
 export const driveFolderUrl = (t: Track): string | null => t.folder ? `https://drive.google.com/drive/folders/${t.folder}` : null;
 export const driveFileUrl = (id: string): string => `https://drive.google.com/file/d/${id}/view`;

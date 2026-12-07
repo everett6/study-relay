@@ -5,6 +5,7 @@
 import type { AIMemoryMessage, ChatDecision, State, StudentGoal } from "../core/types";
 import { SCHOOL } from "../core/types";
 import { isPianoItem } from "../core/schedule";
+import { buildStudyGraph, queryStudyGraph } from "../core/studyGraph";
 import { addDays, fmtDate, parseLocal, startOfDay } from "../core/time";
 import { resolveBucket } from "./heuristics";
 import { undateRelative } from "./memory";
@@ -223,4 +224,126 @@ export function progressDigest(state: State, now: Date): string {
   const late = open.filter((t) => t.due_at && parseLocal(t.due_at) < now).length;
   lines.push(`- Open assignments: ${open.length}${late ? ` (${late} past due)` : ""}; week of ${fmtDate(now)}`);
   return lines.join("\n");
+}
+
+/** Trailing 7-day browser focus & distraction summary for the AI coach. */
+export function browserFocusLines(state: State, now: Date): string {
+  const days = state.browser_usage?.days;
+  if (!days) return "";
+
+  let studySec = 0;
+  let distSec = 0;
+  let neutralSec = 0;
+  let blocked = 0;
+  let bypasses = 0;
+  const distByDomain = new Map<string, number>();
+  const hourlyDist = Array<number>(24).fill(0);
+
+  for (let i = 0; i < 7; i++) {
+    const day = days[fmtDate(addDays(now, -i))];
+    if (!day) continue;
+    blocked += Math.max(0, Number(day.blocked_attempts) || 0);
+    bypasses += Math.max(0, Number(day.bypasses) || 0);
+
+    for (const [domain, stat] of Object.entries(day.by_domain ?? {})) {
+      if (!stat) continue;
+      const sec = Math.max(0, Number(stat.seconds) || 0);
+      if (stat.category === "study" || stat.category === "research" || stat.category === "reference") {
+        studySec += sec;
+      } else if (stat.category === "distraction") {
+        distSec += sec;
+        if (sec > 0) distByDomain.set(domain, (distByDomain.get(domain) ?? 0) + sec);
+      } else {
+        neutralSec += sec;
+      }
+    }
+
+    for (const [hrKey, rawSec] of Object.entries(day.hourly_dist_sec ?? {})) {
+      const hr = Number(hrKey);
+      const sec = Math.max(0, Number(rawSec) || 0);
+      if (Number.isInteger(hr) && hr >= 0 && hr < 24 && sec > 0) {
+        hourlyDist[hr] += sec;
+      }
+    }
+  }
+
+  const totalTrackedMin = (studySec + distSec + neutralSec) / 60;
+  if (totalTrackedMin < 1 && blocked === 0) return "";
+
+  const studyMin = Math.round(studySec / 60);
+  const distMin = Math.round(distSec / 60);
+  const focusDenom = studySec + distSec;
+  const focusScore = focusDenom > 0 ? Math.round((studySec / focusDenom) * 100) : null;
+
+  const lines: string[] = [
+    `- Tracked focus: ${studyMin}m study/research, ${distMin}m distraction${focusScore !== null ? ` (focus score ${focusScore}%)` : ""}`,
+    `- Focus guard: ${blocked} blocked attempt${blocked === 1 ? "" : "s"}, ${bypasses} bypass${bypasses === 1 ? "" : "es"}`,
+  ];
+
+  const topDist = [...distByDomain.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 3);
+  if (topDist.length) {
+    const fmtM = (sec: number) => (sec >= 30 ? `${Math.round(sec / 60)}m` : "<1m");
+    lines.push(`- Top distraction sites: ${topDist.map(([domain, sec]) => `${domain} (${fmtM(sec)})`).join(", ")}`);
+  }
+
+  const maxHourSec = Math.max(...hourlyDist);
+  if (maxHourSec > 0) {
+    const minKeep = maxHourSec >= 60 ? Math.max(60, maxHourSec * 0.35) : 1;
+    const peakHours = hourlyDist
+      .map((sec, hr) => ({ hr, sec }))
+      .filter((x) => x.sec >= minKeep)
+      .sort((a, b) => b.sec - a.sec || a.hr - b.hr)
+      .slice(0, 3)
+      .map((x) => x.hr)
+      .sort((a, b) => a - b);
+    if (peakHours.length) {
+      lines.push(`- Peak distraction hours: ${peakHours.map((h) => `${String(h).padStart(2, "0")}:00`).join(", ")}`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+/** Compact GraphRAG summary (weaknesses -> concepts -> worksheets/tasks/sessions) strictly within maxTokens. */
+export function studyGraphLines(state: State, query: string, now: Date, maxTokens = 300): string {
+  if (maxTokens < 15) return "";
+  const hasTasks = (state.tasks ?? []).some((t) => t.status !== "dismissed" && !isPianoItem(t));
+  const hasWorksheets = (state.worksheets ?? []).some((w) => !isPianoItem({ title: w.title, course: w.course }));
+  const hasGrades = (state.grades ?? []).some((g) => g.score != null && !g.ignore && !isPianoItem({ title: g.course }));
+  const hasFlags = (state.flags ?? []).some((f) => f.status !== "dismissed" && !isPianoItem(f));
+  const hasProblems = ((state as State & { problems?: unknown[] }).problems ?? []).length > 0;
+  const hasSubtimerWeakness = (state.sessions ?? []).some((s) =>
+    (s.subtimers ?? []).some((sub) => sub.status === "review" || sub.elapsed_sec >= 720),
+  ) || (state.timer?.state !== "idle" && (state.timer?.subtimers ?? []).some((sub) => sub.status === "review" || sub.elapsed_sec >= 720));
+
+  if (!hasTasks && !hasWorksheets && !hasGrades && !hasFlags && !hasProblems && !hasSubtimerWeakness) {
+    return "";
+  }
+
+  const graph = buildStudyGraph(state, now);
+  if (graph.stats.nodeCount === 0) return "";
+
+  const header = maxTokens >= 90
+    ? `Graph (${graph.stats.nodeCount}n/${graph.stats.edgeCount}e, ${graph.stats.weaknessCount}w, ${graph.bridges.length} bridges):`
+    : `Graph (${graph.stats.nodeCount}n/${graph.stats.edgeCount}e):`;
+  const headerTok = estimateTokens(`${header}\n`);
+  const lineBudget = maxTokens - headerTok;
+
+  if (lineBudget < 12) {
+    const bare = queryStudyGraph(graph, query, maxTokens);
+    return bare.lines.slice(0, 2).join("\n");
+  }
+
+  const res = queryStudyGraph(graph, query, lineBudget);
+  const picked = res.lines.slice(0, 4);
+  while (picked.length > 0 && estimateTokens(`${header}\n${picked.join("\n")}`) > maxTokens) {
+    picked.pop();
+  }
+  if (!picked.length) {
+    const bare = queryStudyGraph(graph, query, maxTokens);
+    return bare.lines.slice(0, 1).join("\n");
+  }
+  return `${header}\n${picked.join("\n")}`;
 }
