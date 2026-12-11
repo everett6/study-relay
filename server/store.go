@@ -53,6 +53,9 @@ func OpenStore(path string) (*Store, error) {
 			actor TEXT NOT NULL,
 			action TEXT NOT NULL,
 			detail TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS secrets (
+			name TEXT PRIMARY KEY,
+			hash TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS llm_usage (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			at INTEGER NOT NULL,
@@ -115,8 +118,10 @@ func (s *Store) ListAudit(limit int) ([]AuditEntry, error) {
 func (s *Store) Reset() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// correction_history is a table older versions filled
-	if _, err := s.db.Exec("DELETE FROM llm_usage; DROP TABLE IF EXISTS correction_history"); err != nil {
+	// FERPA wipe: remove usage, secrets, and audit history too — a reset that
+	// leaves linked-account hashes or the audit trail behind is incomplete.
+	// correction_history is a table older versions filled.
+	if _, err := s.db.Exec("DELETE FROM llm_usage; DELETE FROM secrets; DELETE FROM audit_log; DROP TABLE IF EXISTS correction_history"); err != nil {
 		return err
 	}
 	// The plan is replaced, not deleted: the version keeps counting up, so a device that slept
@@ -168,8 +173,13 @@ func (s *Store) putLocked(base int64, st *State) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	trimmed := false
 	if len(doc) > maxStateBytes {
 		log.Printf("state is %d bytes (cap %d): trimming old sessions and inbox items", len(doc), maxStateBytes)
+		// NOTE: trimming below mutates st in place (legacy behaviour relied on
+		// by callers/tests); it is logged above and again once the trimmed
+		// document fits, rather than silently.
+		trimmed = true
 		if len(st.Sessions) > 200 {
 			st.Sessions = st.Sessions[len(st.Sessions)-200:]
 		}
@@ -182,7 +192,42 @@ func (s *Store) putLocked(base int64, st *State) (int64, error) {
 		}
 	}
 	if len(doc) > maxStateBytes {
+		// Second trim pass: prune oldest completed Tasks and cap Blocks/Events
+		var nonDone []Task
+		var done []Task
+		for _, t := range st.Tasks {
+			if t.Status == "done" {
+				done = append(done, t)
+			} else {
+				nonDone = append(nonDone, t)
+			}
+		}
+		// Keep all non-done tasks + newest 100 done tasks
+		if len(done) > 100 {
+			done = done[len(done)-100:]
+		}
+		st.Tasks = append(nonDone, done...)
+
+		// Cap Blocks to newest 200 entries
+		if len(st.Blocks) > 200 {
+			st.Blocks = st.Blocks[len(st.Blocks)-200:]
+		}
+
+		// Cap Events to newest 200 entries
+		if len(st.Events) > 200 {
+			st.Events = st.Events[len(st.Events)-200:]
+		}
+
+		doc, err = json.Marshal(st)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if len(doc) > maxStateBytes {
 		return 0, fmt.Errorf("state too large (%d bytes > %d)", len(doc), maxStateBytes)
+	}
+	if trimmed {
+		log.Printf("state trimmed to fit %d byte cap (caller document was trimmed in place)", maxStateBytes)
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	next := base + 1
@@ -244,8 +289,30 @@ func (s *Store) BackupOnce(dir string, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	// Backups contain the full state (including FERPA data): keep them 0600.
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("backup chmod: %w", err)
+	}
+	// Integrity-check the snapshot before it replaces today's good backup.
+	if err := checkSQLiteIntegrity(tmp); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("backup integrity_check failed: %w", err)
+	}
+	// fsync the temp file (and below, its rename) so a crash can't leave a torn backup.
+	if f, ferr := os.OpenFile(tmp, os.O_RDWR, 0o600); ferr == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
 	if err := os.Rename(tmp, dst); err != nil {
 		return err
+	}
+	if err := os.Chmod(dst, 0o600); err != nil {
+		return fmt.Errorf("backup chmod: %w", err)
+	}
+	if df, derr := os.Open(dir); derr == nil {
+		_ = df.Sync()
+		_ = df.Close()
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -261,6 +328,23 @@ func (s *Store) BackupOnce(dir string, now time.Time) error {
 	for len(names) > 7 {
 		_ = os.Remove(filepath.Join(dir, names[0]))
 		names = names[1:]
+	}
+	return nil
+}
+
+// checkSQLiteIntegrity opens path read-only and runs PRAGMA integrity_check.
+func checkSQLiteIntegrity(path string) error {
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var result string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&result); err != nil {
+		return err
+	}
+	if result != "ok" {
+		return fmt.Errorf("integrity_check: %s", result)
 	}
 	return nil
 }

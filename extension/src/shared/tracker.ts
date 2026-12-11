@@ -117,6 +117,14 @@ function clonePending(p: PendingDeltas | undefined, date: string): PendingDeltas
   };
 }
 
+function recentDateKeys(nowMs: number, keepDays: number): Set<string> {
+  const validDates = new Set<string>();
+  for (let i = 0; i < keepDays; i++) {
+    validDates.add(formatLocalDate(addLocalDays(nowMs, -i)));
+  }
+  return validDates;
+}
+
 /**
  * Keep only the most recent `keepDays` calendar days in local history.
  */
@@ -125,14 +133,31 @@ export function pruneOldDays(
   nowMs: number,
   keepDays = LOCAL_HISTORY_DAYS
 ): Record<string, BrowserUsageDay> {
-  const validDates = new Set<string>();
-  for (let i = 0; i < keepDays; i++) {
-    validDates.add(formatLocalDate(addLocalDays(nowMs, -i)));
-  }
+  const validDates = recentDateKeys(nowMs, keepDays);
   const out: Record<string, BrowserUsageDay> = {};
   for (const [key, day] of Object.entries(days)) {
     if (validDates.has(key)) {
       out[key] = day;
+    }
+  }
+  return out;
+}
+
+/**
+ * Keep only the most recent `keepDays` calendar days of pending relay deltas.
+ * Mirrors `pruneOldDays` so unsynced deltas older than the local-history
+ * window are dropped instead of being stored or pushed forever.
+ */
+export function pruneOldPendingDeltas(
+  pendingDeltas: Record<string, PendingDeltas>,
+  nowMs: number,
+  keepDays = LOCAL_HISTORY_DAYS
+): Record<string, PendingDeltas> {
+  const validDates = recentDateKeys(nowMs, keepDays);
+  const out: Record<string, PendingDeltas> = {};
+  for (const [key, pending] of Object.entries(pendingDeltas)) {
+    if (validDates.has(key)) {
+      out[key] = pending;
     }
   }
   return out;
@@ -206,13 +231,18 @@ export function flushSessionSeconds(
   settings: ExtensionSettings
 ): FlushResult {
   if (!session) {
-    return { localDays, pendingDeltas, session: null, flushedSec: 0 };
+    return {
+      localDays,
+      pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs),
+      session: null,
+      flushedSec: 0,
+    };
   }
 
   if (nowMs < session.lastTickMs) {
     return {
       localDays,
-      pendingDeltas,
+      pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs),
       session: { ...session, lastTickMs: nowMs },
       flushedSec: 0,
     };
@@ -221,7 +251,7 @@ export function flushSessionSeconds(
   if (isDomainIgnored(session.domain, settings)) {
     return {
       localDays,
-      pendingDeltas,
+      pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs),
       session: { ...session, lastTickMs: nowMs },
       flushedSec: 0,
     };
@@ -229,7 +259,12 @@ export function flushSessionSeconds(
 
   const rawSec = Math.floor((nowMs - session.lastTickMs) / 1000);
   if (rawSec <= 0) {
-    return { localDays, pendingDeltas, session, flushedSec: 0 };
+    return {
+      localDays,
+      pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs),
+      session,
+      flushedSec: 0,
+    };
   }
 
   const flushedSec = Math.min(MAX_TICK_FLUSH_SEC, rawSec);
@@ -286,7 +321,7 @@ export function flushSessionSeconds(
   pending.deltas = capDomainStats(pending.deltas, MAX_DOMAINS_PER_DAY, session.domain);
 
   const nextDays = pruneOldDays({ ...localDays, [dateKey]: day }, nowMs);
-  const nextPending = { ...pendingDeltas, [dateKey]: pending };
+  const nextPending = pruneOldPendingDeltas({ ...pendingDeltas, [dateKey]: pending }, nowMs);
 
   return {
     localDays: nextDays,
@@ -304,7 +339,7 @@ export function recordDomainVisit(
   nowMs: number
 ): { localDays: Record<string, BrowserUsageDay>; pendingDeltas: Record<string, PendingDeltas> } {
   if (!domain || isDomainIgnored(domain, settings)) {
-    return { localDays, pendingDeltas };
+    return { localDays, pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs) };
   }
   const dateKey = formatLocalDate(nowMs);
   const category = classifyDomain(domain, settings);
@@ -321,7 +356,7 @@ export function recordDomainVisit(
 
   return {
     localDays: pruneOldDays({ ...localDays, [dateKey]: day }, nowMs),
-    pendingDeltas: { ...pendingDeltas, [dateKey]: pending },
+    pendingDeltas: pruneOldPendingDeltas({ ...pendingDeltas, [dateKey]: pending }, nowMs),
   };
 }
 
@@ -333,7 +368,7 @@ export function recordDomainBlocked(
   nowMs: number
 ): { localDays: Record<string, BrowserUsageDay>; pendingDeltas: Record<string, PendingDeltas> } {
   if (!domain || isDomainIgnored(domain, settings)) {
-    return { localDays, pendingDeltas };
+    return { localDays, pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs) };
   }
   const dateKey = formatLocalDate(nowMs);
   const category = classifyDomain(domain, settings);
@@ -352,7 +387,7 @@ export function recordDomainBlocked(
 
   return {
     localDays: pruneOldDays({ ...localDays, [dateKey]: day }, nowMs),
-    pendingDeltas: { ...pendingDeltas, [dateKey]: pending },
+    pendingDeltas: pruneOldPendingDeltas({ ...pendingDeltas, [dateKey]: pending }, nowMs),
   };
 }
 
@@ -367,7 +402,7 @@ export function recordDomainBypass(
   settings: Pick<ExtensionSettings, "ignoredDomains"> = { ignoredDomains: [] }
 ): { localDays: Record<string, BrowserUsageDay>; pendingDeltas: Record<string, PendingDeltas> } {
   if (!domain || isDomainIgnored(domain, settings)) {
-    return { localDays, pendingDeltas };
+    return { localDays, pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs) };
   }
   const dateKey = formatLocalDate(nowMs);
   const entry: BrowserBypassLog = {
@@ -388,6 +423,6 @@ export function recordDomainBypass(
 
   return {
     localDays: pruneOldDays({ ...localDays, [dateKey]: day }, nowMs),
-    pendingDeltas: { ...pendingDeltas, [dateKey]: pending },
+    pendingDeltas: pruneOldPendingDeltas({ ...pendingDeltas, [dateKey]: pending }, nowMs),
   };
 }

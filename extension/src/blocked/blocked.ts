@@ -1,5 +1,4 @@
-import {
-  clear,
+import { clear,
   el,
   emptyInsights,
   fetchPopupState,
@@ -11,8 +10,11 @@ import {
   openSafeUrl,
   parseSafeHttpUrl,
   sendExtMessage,
-  svgIcon,
+  svgIcon
 } from "../shared/dom";
+
+import { evaluateBlock } from "../shared/blocker";
+
 import type { PopupStateResponse } from "../shared/types";
 
 const guardPillEl = document.getElementById("guard-pill") as HTMLElement;
@@ -135,7 +137,7 @@ function renderFocusContext(state: PopupStateResponse | null): void {
       el(
         "p",
         { class: "focus-block-title" },
-        timerRunning ? "Active Study Timer Running" : "Stay locked in on your top priority"
+        timerRunning ? "Active Study Timer Running" : "Stay locked in on your current study task"
       )
     );
     if (timerRunning) {
@@ -161,17 +163,8 @@ function renderFocusContext(state: PopupStateResponse | null): void {
       el(
         "div",
         { class: "focus-task-box" },
-        el(
-          "div",
-          { class: "focus-task-left" },
-          el("span", { class: "badge badge-accent" }, topTask.course || "Next Task"),
-          el("span", { class: "focus-task-name", title: topTask.title }, topTask.title)
-        ),
-        el(
-          "span",
-          { class: "small muted" },
-          `${formatMinutes(topTask.remaining_min)} left`
-        )
+        el("div", { class: "focus-task-left" }, el("span", { class: "badge badge-accent" }, topTask.course || "Next Task"), el("span", { class: "focus-task-name", title: topTask.title }, topTask.title)),
+        el("div", { class: "small muted" }, `${formatMinutes(topTask.remaining_min)} left`)
       )
     );
   }
@@ -194,21 +187,13 @@ function renderStats(state: PopupStateResponse | null): void {
     el(
       "div",
       { class: "stat-tile" },
-      el(
-        "span",
-        { class: "stat-value is-accent" },
-        String(insights.blocked_today ?? 0)
-      ),
+      el("span", { class: "stat-value is-accent" }, String(insights.blocked_today ?? 0)),
       el("span", { class: "stat-label" }, "Distractions Blocked")
     ),
     el(
       "div",
       { class: "stat-tile" },
-      el(
-        "span",
-        { class: "stat-value" },
-        formatMinutes(insights.today_study_min ?? 0)
-      ),
+      el("span", { class: "stat-value" }, formatMinutes(insights.today_study_min ?? 0)),
       el("span", { class: "stat-label" }, "Study Time Today")
     )
   );
@@ -253,7 +238,6 @@ async function init(): Promise<void> {
   }
 
   resolvedDomain = queryDomain ?? normalizeDomainToken(state?.lastBlockedDomain);
-
   clear(domainChipEl);
   domainChipEl.append(
     svgIcon("ban", 13),
@@ -330,6 +314,17 @@ async function init(): Promise<void> {
         "Cannot grant a temporary pass without a valid hostname.",
         "danger"
       );
+      return;
+    }
+
+    // Verify domain is legitimate for bypass - prevent open-redirect abuse
+    const domainMatchesLastBlocked = safeDomain === normalizeDomainToken(state?.lastBlockedDomain);
+    const blockDecision = state
+      ? evaluateBlock("https://" + safeDomain + "/", state.settings, state.relay, [], Date.now())
+      : { blocked: false };
+
+    if (!domainMatchesLastBlocked && !blockDecision.blocked) {
+      showBypassFeedback("This site is not blocked by Study Flow.", "warn");
       return;
     }
 

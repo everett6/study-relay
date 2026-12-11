@@ -2,6 +2,8 @@ package drivesync
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -488,8 +490,10 @@ func (c *Config) UploadFile(ctx context.Context, folderID, filename string, data
 		return c.UploadFileRclone(ctx, folderID, filename, data)
 	}
 
-	if err := ValidateFolderID(folderID); err != nil {
-		return nil, err
+	if folderID != "root" { // "root" is the Drive API's My Drive root parent
+		if err := ValidateFolderID(folderID); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateFilename(filename); err != nil {
 		return nil, err
@@ -519,9 +523,12 @@ func (c *Config) UploadFile(ctx context.Context, folderID, filename string, data
 		method = "POST"
 	}
 
-	// Build multipart request
+	// Build multipart request with a random per-request boundary.
+	var randBuf [12]byte
+	_, _ = rand.Read(randBuf[:])
+	boundary := "studyrelay-" + hex.EncodeToString(randBuf[:])
 	body := &multipartBuilder{}
-	body.WriteString("--boundary\r\n")
+	body.WriteString("--" + boundary + "\r\n")
 	body.WriteString("Content-Type: application/json; charset=UTF-8\r\n\r\n")
 	metadata := map[string]interface{}{
 		"name":    filename,
@@ -532,17 +539,17 @@ func (c *Config) UploadFile(ctx context.Context, folderID, filename string, data
 	}
 	metadataJSON, _ := json.Marshal(metadata)
 	body.Write(metadataJSON)
-	body.WriteString("\r\n--boundary\r\n")
+	body.WriteString("\r\n--" + boundary + "\r\n")
 	body.WriteString("Content-Type: application/octet-stream\r\n\r\n")
 	body.Write(data)
-	body.WriteString("\r\n--boundary--\r\n")
+	body.WriteString("\r\n--" + boundary + "--\r\n")
 
 	req, err := http.NewRequestWithContext(ctx, method, uploadURL, body.Reader())
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", authHeader)
-	req.Header.Set("Content-Type", "multipart/related; boundary=boundary")
+	req.Header.Set("Content-Type", "multipart/related; boundary="+boundary)
 
 	resp, err := client.Do(req)
 	if err != nil {

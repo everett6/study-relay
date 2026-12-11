@@ -352,10 +352,10 @@ export function contextSections(state: State, text: string, now: Date, planning:
   const inbox = (state.inbox ?? []).filter((x) => x.status === "new");
   const drafts = (state.drafts ?? []).filter((d) => d.status === "draft");
   return [
-    { name: "Date, rules and weekly hours", keep: Infinity, text: `Now: ${now.toLocaleDateString("en-US", { weekday: "short" })} ${fmtDate(now)} ${now.toTimeString().slice(0, 5)}\n` +
+    { name: "Date, rules and weekly hours", keep: 99, text: `Now: ${now.toLocaleDateString("en-US", { weekday: "short" })} ${fmtDate(now)} ${now.toTimeString().slice(0, 5)}\n` +
       `Dates: ${weekLine(now)}\nRules: ${rulesSummary}${bucketSummary ? `\nBuckets: ${bucketSummary}` : ""}` },
-    { name: "What you've learned", keep: Infinity, text: memoryText(state.ai_notes, now) },
-    { name: "Your goals", keep: Infinity, text: goals ? `Student's goals and preferences (work toward these):\n${goals}` : "" },
+    { name: "What you've learned", keep: 98, text: memoryText(state.ai_notes, now) },
+    { name: "Your goals", keep: 97, text: goals ? `Student's goals and preferences (work toward these):\n${goals}` : "" },
     { name: "Today so far", keep: 8.9, text: todaySoFar(state, now) },
     { name: "Next 7 days", keep: 8, text: plan(), short: () => plan(about) },
     { name: "Open assignments", keep: 9, text: tasks(planning ? 16 : 6), short: () => tasks(4) },
@@ -390,13 +390,29 @@ export const COACH = "You are this student's practical study and college coach: 
   "Notice slipping grades, missing work and skipped blocks and say so plainly, then give the next concrete step. " +
   "Expect effort, but care about the person: keep sleep, meals and rest days protected, praise real progress, and never shame, threaten or compare them to others.";
 
+/** Tools actually offered to the model this turn: plannerSystem shows intendedTools(text) plus the
+ *  core tools (see plannerSystem). A big model must not run calls for tools it was never offered
+ *  (e.g. delete_task/configure_ai/days_off on a message that never asked for them). Calls the
+ *  deterministic rule parser produced are always allowed through (they are not model calls). */
+export function offeredTools(text: string, rules: ToolCall[] = []): Set<ToolName> {
+  const allowed = intendedTools(text);
+  const core: ToolName[] = ["plan_work", "add_block", "edit_block", "shift_day", "move_block", "schedule_task", "remove_block", "delete_event", "explain_plan", "ask_user", "remember"];
+  for (const k of core) allowed.add(k);
+  for (const c of rules) allowed.add(c.tool);
+  return allowed;
+}
+
+/** Drop model calls for tools that were not offered this turn (keeps the rest, in order). */
+export function filterOffered(calls: ToolCall[], text: string, rules: ToolCall[] = []): ToolCall[] {
+  const allowed = offeredTools(text, rules);
+  return calls.filter((c) => allowed.has(c.tool));
+}
+
 export function plannerSystem(state: State, text = ""): string {
   const allKeys = Object.keys(TOOL_SPECS) as ToolName[];
   let keys = allKeys;
   if (text.trim()) {
-    const allowed = intendedTools(text);
-    const core: ToolName[] = ["plan_work", "add_block", "edit_block", "shift_day", "move_block", "schedule_task", "remove_block", "delete_event", "explain_plan", "ask_user", "remember"];
-    for (const k of core) allowed.add(k);
+    const allowed = offeredTools(text);
     keys = allKeys.filter((k) => allowed.has(k));
   }
   const specs = keys.map((k) => `${k}(${TOOL_SPECS[k]})`).join("\n");
@@ -1133,6 +1149,18 @@ export class LLMClient {
       this.lastRejected = Math.max(0, proposed - raw.length);
       this.lastUnread = this.lastRejected && Array.isArray(j?.calls) ? JSON.stringify(j.calls).slice(0, 600) : "";
       if (!raw.length) raw = validateCalls(salvageCalls(res.raw));
+      // Enforce the offered tool set on the big-model path too (mergeCalls gates the small-model
+      // path): drop calls for tools this message never offered, e.g. delete_task/configure_ai/days_off.
+      // Rule-parser calls are exempt (they are deterministic, not model inventions), and repairCalls
+      // below may still rewrite a surviving set_bucket_target into plan_work for a dated request.
+      const beforeFilter = raw.length;
+      raw = filterOffered(raw, text, rules);
+      if (raw.length < beforeFilter) {
+        // Count as rejected only when something survives: if every call was dropped, the turn
+        // reads as an ungrounded claim (reply kept, engine says "Not done") rather than invalid JSON.
+        if (raw.length) this.lastRejected += beforeFilter - raw.length;
+        this.lastRepairs.push(`dropped ${beforeFilter - raw.length} call(s) for tools not offered for this message`);
+      }
       let reply = typeof j?.reply === "string" ? j.reply.slice(0, 6000) : "";
       if (!reply && res.raw) {
         // The model ignored "JSON only" and wrote prose. That prose is still the answer —
@@ -1167,7 +1195,7 @@ export class LLMClient {
           { role: "user" as const, content: `Your reply says you ${missing.join(" and ")}, but none of your calls does that. Reply again with the complete JSON {"calls":[...],"reply":"..."} for my message above: include the calls that really do every part (for example remember, set_goal_days, plan_work, set_habit, block_time), and say plainly if a part can't be done.` }];
         const again = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, checkHistory, purpose);
         const v = again.value as { calls?: unknown; reply?: unknown } | null;
-        const calls2 = repairCalls(text, validateCalls(v?.calls ?? []).slice(0, 16), now, state).calls;
+        const calls2 = repairCalls(text, filterOffered(validateCalls(v?.calls ?? []), text, rules).slice(0, 16), now, state).calls;
         const reply2 = typeof v?.reply === "string" ? v.reply.slice(0, 6000) : "";
         if (calls2.length && ungroundedClaims(reply2, calls2.map((c) => c.tool)).length < missing.length) {
           modelCalls = calls2;
@@ -1208,7 +1236,7 @@ export class LLMClient {
         { role: "user", content: note }], turn.purpose);
       const v = res.value as { calls?: unknown; reply?: unknown } | null;
       if (!v) return null;
-      const calls = repairCalls(text, validateCalls(v.calls ?? []).slice(0, 16), now, state).calls;
+      const calls = repairCalls(text, filterOffered(validateCalls(v.calls ?? []), text).slice(0, 16), now, state).calls;
       return { calls, reply: typeof v.reply === "string" ? v.reply.slice(0, 6000) : "" };
     } catch { return null; }
   }

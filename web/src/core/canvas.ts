@@ -190,15 +190,21 @@ async function getAll<T>(f: Fetcher, path: string, maxPages = 5): Promise<T[]> {
 }
 
 /** Pull active courses and their upcoming assignments. */
-export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]; courses: string[]; grades: GradeIn[]; flags: FlagIn[] | null; submitted: string[] }> {
+export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]; courses: string[]; grades: GradeIn[]; flags: FlagIn[] | null; submitted: string[]; fetchedCourses: string[] }> {
   const courses = await getAll<RawCourse>(f, "/api/v1/courses?enrollment_state=active&include[]=total_scores&per_page=50");
   const tasks: Task[] = [];
   const submitted: string[] = []; // task ids already turned in
+  const fetchedCourses: string[] = []; // courses whose assignment list was actually read (authoritative)
   const noteSubmitted = (list: RawAssignment[]) => { for (const a of list) if (isSubmitted(a)) submitted.push(`canvas-${a.id}`); };
   for (const c of courses) {
-    const list = await getAll<RawAssignment>(f,
-      `/api/v1/courses/${c.id}/assignments?include[]=submission&include[]=submission_comments&order_by=due_at&bucket=future&per_page=50`, 3)
-      .catch(() => [] as RawAssignment[]);
+    let list: RawAssignment[];
+    try {
+      list = await getAll<RawAssignment>(f,
+        `/api/v1/courses/${c.id}/assignments?include[]=submission&include[]=submission_comments&order_by=due_at&bucket=future&per_page=50`, 3);
+    } catch {
+      continue; // per-course failure: not authoritative — never substitute [] as if Canvas returned nothing
+    }
+    fetchedCourses.push(cleanCourse(c.name));
     tasks.push(...parseAssignments(c, list, now));
     noteSubmitted(list);
   }
@@ -211,7 +217,7 @@ export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]
     flags.push(...parseFlags(c, past, now));
     noteSubmitted(past);
   }
-  return { tasks, courses: courses.map((c) => cleanCourse(c.name)), grades: parseGrades(courses), flags, submitted };
+  return { tasks, courses: courses.map((c) => cleanCourse(c.name)), grades: parseGrades(courses), flags, submitted, fetchedCourses };
 }
 
 export async function syncICS(f: Fetcher, icsUrl: string, now: Date): Promise<Task[]> {
@@ -243,19 +249,38 @@ export function mockESUHSD(now: Date): Task[] {
   return courses.flatMap((c) => parseAssignments(c, raw.filter(([id]) => id === c.id).map(([, a]) => a), now));
 }
 
-/** Merge freshly synced tasks into the existing list, keeping human edits and progress, and close what was turned in. */
-export function mergeTasks(existing: Task[], incoming: Task[], submitted: string[] = []): { tasks: Task[]; added: number } {
+/** Merge freshly synced tasks into the existing list, keeping human edits and progress, and close what was turned in.
+ *  `fetchedCourses`, when given, is the set of courses whose assignment list was successfully read this sync:
+ *  only for those courses may a vanished Canvas assignment be treated as gone. */
+export function mergeTasks(existing: Task[], incoming: Task[], submitted: string[] = [], fetchedCourses?: string[]): { tasks: Task[]; added: number } {
   const byId = new Map(existing.map((t) => [t.id, t]));
+  const submittedSet = new Set(submitted);
   let added = 0;
   for (const t of incoming) {
     const old = byId.get(t.id);
+    // Local tombstones win: a dismissed/deleted Canvas task must not be resurrected by a sync.
+    if (old && (old.status === "dismissed" || old.deleted_at != null)) continue;
     if (!old) { byId.set(t.id, t); added++; continue; }
     byId.set(t.id, { ...old, title: t.title, course: t.course, description: t.description, comments: t.comments, due_at: old.due_override ?? t.due_at,
-      points: t.points, category: old.est_source === "human" ? old.category : t.category, work_mode: old.work_mode ?? t.work_mode });
+      points: t.points, category: old.est_source === "human" ? old.category : t.category, work_mode: old.work_mode ?? t.work_mode,
+      // Canvas still returns it as unsubmitted: reopen a task previously closed as submitted.
+      ...(old.status === "done" && !submittedSet.has(t.id) ? { status: "open" as const } : {}) });
   }
   for (const id of submitted) {
     const t = byId.get(id);
-    if (t?.status === "open") byId.set(id, { ...t, status: "done" });
+    if (t && t.status === "open" && t.deleted_at == null) byId.set(id, { ...t, status: "done" });
+  }
+  // Assignments Canvas no longer returns (deleted there, or now submitted/long-past and filtered out)
+  // are marked dismissed so they stop being planned — but only for courses we actually fetched.
+  if (fetchedCourses) {
+    const fetched = new Set(fetchedCourses);
+    const seen = new Set(incoming.map((t) => t.id));
+    for (const t of [...byId.values()]) {
+      if (t.source !== "canvas" || t.status !== "open" || t.deleted_at != null) continue;
+      if (!fetched.has(t.course)) continue;
+      if (seen.has(t.id) || submittedSet.has(t.id)) continue;
+      byId.set(t.id, { ...t, status: "dismissed" });
+    }
   }
   return { tasks: [...byId.values()], added };
 }

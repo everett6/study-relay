@@ -48,6 +48,39 @@ type State struct {
 	DriveFolders []DriveFolder `json:"drive_folders"`
 	// BrowserUsage tracks synced focus guard settings and domain-only browser habits.
 	BrowserUsage *BrowserUsage `json:"browser_usage,omitempty"`
+	// LinkedAccounts are named contributor links (Mom, Dad, Tutor, ...) with scoped permissions.
+	LinkedAccounts []LinkedAccount `json:"linked_accounts,omitempty"`
+	// ClassNotes is the recent history of voice-transcribed class notes saved to Drive.
+	ClassNotes []ClassNoteRecord `json:"class_notes,omitempty"`
+}
+
+// LinkedAccount is one named contributor link. The raw token is shown to the owner once at
+// creation; only its SHA-256 hash is stored here, and it is never serialised back out.
+type LinkedAccount struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Role            string `json:"role,omitempty"`
+	TokenHash       string `json:"token_hash"` // persisted in state; stripped from every API response
+	CanAddTasks     bool   `json:"can_add_tasks"`
+	CanAddEvents    bool   `json:"can_add_events"`
+	CanViewSchedule bool   `json:"can_view_schedule"`
+	AutoSchedule    bool   `json:"auto_schedule"`
+	DefaultCourse   string `json:"default_course,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	LastUsedAt      string `json:"last_used_at,omitempty"`
+	Revoked         bool   `json:"revoked,omitempty"`
+}
+
+// ClassNoteRecord is one saved class-note transcript in the recent-history list.
+type ClassNoteRecord struct {
+	ID        string  `json:"id"`
+	ClassName string  `json:"class_name"`
+	FileName  string  `json:"file_name"`
+	URL       string  `json:"url,omitempty"`
+	Summary   string  `json:"summary,omitempty"`
+	CreatedAt string  `json:"created_at"`
+	Chars     int     `json:"chars"`
+	Seconds   float64 `json:"seconds,omitempty"`
 }
 
 // AINote is one remembered fact, lesson from a correction, or slang word.
@@ -135,6 +168,8 @@ type Rules struct {
 	QuietWeekday   []string            `json:"quiet_weekday"`
 	QuietWeekend   []string            `json:"quiet_weekend"`
 	QuietByDay     map[string][]string `json:"quiet_by_day,omitempty"`
+	// DayFocus maps ISO weekday ("1"=Mon .. "7"=Sun) to its standing focus/split label.
+	DayFocus map[string]string `json:"day_focus,omitempty"`
 	// GoalDays limits a weekly goal (bucket key) to these ISO weekdays; missing = any day.
 	GoalDays map[string][]int `json:"goal_days,omitempty"`
 	// GoalWindows limits a weekly goal (bucket key) to time-of-day windows (morning, afternoon, evening).
@@ -150,6 +185,9 @@ type Rules struct {
 	WeeklyFocus string `json:"weekly_focus,omitempty"`
 	// Habits are short things done every day (or on set days), one block each day.
 	Habits []Habit `json:"habits,omitempty"`
+	// ClassNotesFolder is the Google Drive folder class-note transcripts (and audio) go to.
+	ClassNotesFolder    string `json:"class_notes_folder,omitempty"`
+	ClassNotesSaveAudio bool   `json:"class_notes_save_audio,omitempty"`
 }
 
 // Habit is a daily (or weekly-day) routine: one block of Minutes on each of Days.
@@ -208,6 +246,8 @@ type Task struct {
 	FirstStepDone bool    `json:"first_step_done,omitempty"`
 	// Steps are the ordered pieces the work was broken into; each gets its own calendar block.
 	Steps []WorkStep `json:"steps,omitempty"`
+	// DoToday marks a task that must be scheduled today even if daily caps or soft buffers are full.
+	DoToday bool `json:"do_today,omitempty"`
 	// Priority: high pulls work forward, low yields to everything else; empty = normal.
 	Priority string `json:"priority,omitempty"`
 	// ReviewGap marks a spaced review: the planner keeps it off the days before it is due.
@@ -218,6 +258,8 @@ type Task struct {
 	WorksheetID string `json:"worksheet_id,omitempty"`
 	DownloadURL string `json:"download_url,omitempty"`
 	DriveURL    string `json:"drive_url,omitempty"`
+	// AssignedBy names the linked contributor who added this task, when one did.
+	AssignedBy string `json:"assigned_by,omitempty"`
 }
 
 type WorkStep struct {
@@ -420,6 +462,45 @@ func (s *State) normalizeWeek(now time.Time) {
 	if s.DriveFolders == nil {
 		s.DriveFolders = []DriveFolder{}
 	}
+	if len(s.ClassNotes) > 50 {
+		s.ClassNotes = s.ClassNotes[len(s.ClassNotes)-50:]
+	}
+}
+
+const weeklyRotationDecisionKey = "weekly-rotation-2026-12"
+
+// applyWeeklyRotation2026 configures Everett's recurring Mon-Sun goal days and day themes once
+// without overwriting any later explicit decision by the student.
+func applyWeeklyRotation2026(st *State, now time.Time) bool {
+	for _, d := range st.Decisions {
+		if d.Key == weeklyRotationDecisionKey {
+			return false
+		}
+	}
+	if st.Rules.GoalDays == nil {
+		st.Rules.GoalDays = map[string][]int{}
+	}
+	st.Rules.GoalDays["USAAIO"] = []int{1}
+	st.Rules.GoalDays["PHYSICS"] = []int{2, 4}
+	st.Rules.GoalDays["RESEARCH"] = []int{4, 6}
+	st.Rules.GoalDays["AIME"] = []int{3, 5, 7}
+	if st.Rules.DayFocus == nil {
+		st.Rules.DayFocus = map[string]string{}
+	}
+	st.Rules.DayFocus["1"] = "USAAIO + finish Think Academy AIME HW"
+	st.Rules.DayFocus["2"] = "Physics"
+	st.Rules.DayFocus["3"] = "Think Academy AIME Class"
+	st.Rules.DayFocus["4"] = "Physics & Project"
+	st.Rules.DayFocus["5"] = "AIME Review"
+	st.Rules.DayFocus["6"] = "Synopsys Project"
+	st.Rules.DayFocus["7"] = "AIME & half HW"
+	st.recordDecision(
+		weeklyRotationDecisionKey,
+		"Mon USAAIO + AIME HW, Tue Physics, Wed AIME class, Thu Physics + Project, Fri AIME review, Sat Project, Sun AIME + half HW",
+		"recurring weekly day focus",
+		now.Format(dateLayout),
+	)
+	return true
 }
 
 func (s *State) bucket(key string) *Bucket {
@@ -504,6 +585,9 @@ func (s *State) fillDefaults() {
 	}
 	if s.DriveFolders == nil {
 		s.DriveFolders = []DriveFolder{}
+	}
+	if len(s.ClassNotes) > 50 {
+		s.ClassNotes = s.ClassNotes[len(s.ClassNotes)-50:]
 	}
 	if len(s.Inbox) > 200 {
 		s.Inbox = s.Inbox[len(s.Inbox)-200:]

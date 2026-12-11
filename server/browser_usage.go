@@ -734,15 +734,15 @@ func (s *Server) postBrowserUsageHTTP(w http.ResponseWriter, r *http.Request) {
 					cur.Category = "neutral"
 				}
 				cur.Seconds = clampInt(cur.Seconds+sec, 0, maxBrowserDailyDomSec)
-				cur.Visits += vis
-				cur.Blocked += blk
+				cur.Visits = clampInt(cur.Visits+vis, 0, maxBrowserDailyDomSec)
+				cur.Blocked = clampInt(cur.Blocked+blk, 0, maxBrowserDailyDomSec)
 				day.ByDomain[dom] = cur
 			}
 			trimDayDomains(&day, maxBrowserDomainsDay)
 			day.HourlyStudySec = mergeHourlySec(day.HourlyStudySec, body.HourlyStudySec)
 			day.HourlyDistSec = mergeHourlySec(day.HourlyDistSec, body.HourlyDistSec)
-			day.BlockedAttempts += clampInt(body.BlockedAttempts, 0, maxBrowserDeltaSec)
-			day.Bypasses += clampInt(body.Bypasses, 0, maxBrowserDeltaSec)
+			day.BlockedAttempts = clampInt(body.BlockedAttempts, 0, maxBrowserDailyDomSec)
+			day.Bypasses = clampInt(body.Bypasses, 0, maxBrowserDailyDomSec)
 			for _, bl := range body.BypassLogs {
 				dom := sanitizeDomain(bl.Domain)
 				if dom == "" {

@@ -24,15 +24,20 @@ import {
   normalizeDomainPattern,
 } from "../shared/classifier";
 import {
+  controlExtensionTimer,
+  createExtensionTask,
   fetchRelayStatus,
   pushBrowserUsage,
   sanitizeRelayUrl,
+  sanitizeSourceUrl,
   toBrowserFocusConfig,
 } from "../shared/relayClient";
 import {
   flushSessionSeconds,
   isDomainIgnored,
   pruneExpiredBypasses,
+  pruneOldDays,
+  pruneOldPendingDeltas,
   recordDomainBlocked,
   recordDomainBypass,
   recordDomainVisit,
@@ -40,6 +45,7 @@ import {
 import {
   type ActiveBypass,
   type ActiveSession,
+  type ActiveTabInfoResponse,
   type BrowserUsageDay,
   DEFAULT_RELAY_URL,
   DEFAULT_SETTINGS,
@@ -194,8 +200,14 @@ async function loadRuntimeState(
   return {
     settings,
     activeSession: (raw[STORAGE_KEYS.activeSession] as ActiveSession | null) ?? null,
-    localDays: (raw[STORAGE_KEYS.localDays] as Record<string, BrowserUsageDay>) ?? {},
-    pendingDeltas: (raw[STORAGE_KEYS.pendingDeltas] as Record<string, PendingDeltas>) ?? {},
+    localDays: pruneOldDays(
+      (raw[STORAGE_KEYS.localDays] as Record<string, BrowserUsageDay>) ?? {},
+      nowMs
+    ),
+    pendingDeltas: pruneOldPendingDeltas(
+      (raw[STORAGE_KEYS.pendingDeltas] as Record<string, PendingDeltas>) ?? {},
+      nowMs
+    ),
     activeBypasses: pruneExpiredBypasses(bypassesRaw, nowMs),
     relayStatus: (raw[STORAGE_KEYS.relayStatus] as RelayStatusSnapshot | null) ?? null,
     lastBlockedDomain:
@@ -227,6 +239,9 @@ async function loadRuntimeState(
 }
 
 async function saveRuntimeState(api: ExtensionApi, state: StoredRuntimeState): Promise<void> {
+  const pruneNowMs = Date.now();
+  state.localDays = pruneOldDays(state.localDays, pruneNowMs);
+  state.pendingDeltas = pruneOldPendingDeltas(state.pendingDeltas, pruneNowMs);
   await storageSet(
     {
       [STORAGE_KEYS.settings]: state.settings,
@@ -763,11 +778,146 @@ function fireBackgroundSync(api: ExtensionApi): void {
   void syncWithRelay(api, false, { inspectActiveTab: false });
 }
 
+
+const MUTATING_MESSAGE_TYPES = new Set<ExtMessage["type"]>([
+  "ADD_TASK",
+  "CONTROL_TIMER",
+  "GRANT_BYPASS",
+  "SET_MODE",
+  "UPDATE_SETTINGS",
+  "PAUSE_GUARD",
+  "QUICK_DOMAIN_ACTION",
+  "SYNC_NOW",
+  "CLEAR_LOCAL_DATA",
+]);
+
+/**
+ * This extension's own ID. `runtime.id` is not in the typed API surface, so
+ * fall back to the host of `runtime.getURL("")` (e.g. `chrome-extension://<id>/`).
+ */
+function ownExtensionId(api: ExtensionApi): string | null {
+  const runtimeId = (api.runtime as { id?: unknown }).id;
+  if (typeof runtimeId === "string" && runtimeId.length > 0) return runtimeId;
+  try {
+    const base = api.runtime.getURL("");
+    const match = /^[a-z][a-z0-9+.-]*:\/\/([^/]+)\/?/i.exec(base);
+    return match?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+const EXTENSION_URL_SCHEMES = new Set([
+  "chrome-extension:",
+  "moz-extension:",
+  "safari-web-extension:",
+  "safari-extension:",
+]);
+
+/** True when `url` is one of this extension's own pages (popup/options/blocked). */
+export function isOwnExtensionUrl(api: ExtensionApi, url: string | undefined): boolean {
+  if (!url) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (!EXTENSION_URL_SCHEMES.has(parsed.protocol)) return false;
+  const ownId = ownExtensionId(api);
+  return !ownId || parsed.host === ownId;
+}
+
+/**
+ * Incognito detection for a message sender. Content-script/blocked-page
+ * senders carry `sender.tab`; extension-page senders (popup/options) do not,
+ * so for those fall back to the active focused tab/window via
+ * `getActiveFocusedTab`. Unknown (no focused tab found) counts as incognito
+ * so mutating popup operations deny by default.
+ */
+async function senderIsIncognito(
+  api: ExtensionApi,
+  sender: ExtensionMessageSender | undefined
+): Promise<boolean> {
+  if (sender?.tab?.incognito) return true;
+  if (!sender?.tab && isOwnExtensionUrl(api, sender?.url)) {
+    try {
+      const tab = await getActiveFocusedTab(api, { requireFocused: true });
+      return !tab || Boolean(tab.incognito);
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type MutatingSenderVerdict =
+  | { ok: true; fromIncognito: boolean }
+  | { ok: false; error: string };
+
+/**
+ * Validate the sender of a mutating message. Requires the sender to be this
+ * extension (`sender.id` === own ID when both are known) coming from an
+ * extension page or a tab. Senders with no identity at all (only possible
+ * from internal/unit-harness dispatch — real browser senders always carry
+ * an `id`) are let through for backward compatibility, but a present-but-
+ * mismatched `id`, or a non-extension origin with no tab, is denied.
+ * Incognito senders are denied for every mutating type except GRANT_BYPASS,
+ * whose existing branch handles ephemeral (non-persisted) incognito passes.
+ */
+export async function validateMutatingSender(
+  api: ExtensionApi,
+  msgType: ExtMessage["type"],
+  sender: ExtensionMessageSender | undefined
+): Promise<MutatingSenderVerdict> {
+  const ownId = ownExtensionId(api);
+  const senderId =
+    typeof sender?.id === "string" && sender.id.length > 0 ? sender.id : null;
+  const fromExtensionPage = isOwnExtensionUrl(api, sender?.url);
+  const hasTab = Boolean(sender?.tab);
+
+  if (senderId && ownId && senderId !== ownId) {
+    return { ok: false, error: "Rejected message from unknown extension" };
+  }
+  if (senderId && !ownId && fromExtensionPage && sender?.url) {
+    try {
+      if (new URL(sender.url).host !== senderId) {
+        return { ok: false, error: "Rejected message from unknown extension" };
+      }
+    } catch {
+      return { ok: false, error: "Rejected message from unknown sender" };
+    }
+  }
+  if (senderId && !fromExtensionPage && !hasTab) {
+    return { ok: false, error: "Rejected message from unknown sender" };
+  }
+  if (!senderId && sender?.url && !fromExtensionPage && !hasTab) {
+    return { ok: false, error: "Rejected message from unknown sender" };
+  }
+
+  const fromIncognito = await senderIsIncognito(api, sender);
+  if (fromIncognito && msgType !== "GRANT_BYPASS") {
+    return {
+      ok: false,
+      error:
+        msgType === "ADD_TASK" || msgType === "CONTROL_TIMER"
+          ? "Task capture and timer controls are disabled in private windows"
+          : "This action is disabled in private windows",
+    };
+  }
+  return { ok: true, fromIncognito };
+}
+
 async function handleMessage(
   api: ExtensionApi,
   msg: ExtMessage,
   sender?: ExtensionMessageSender
-): Promise<PopupStateResponse | TestConnectionResponse | ErrorResponse> {
+): Promise<
+  | PopupStateResponse
+  | TestConnectionResponse
+  | ActiveTabInfoResponse
+  | ErrorResponse
+> {
   if (!msg || typeof msg !== "object" || !("type" in msg)) {
     return { ok: false, error: "Invalid message" };
   }
@@ -785,7 +935,57 @@ async function handleMessage(
     };
   }
 
-  const fromIncognito = Boolean(sender?.tab?.incognito);
+  let fromIncognito = Boolean(sender?.tab?.incognito);
+
+  if (MUTATING_MESSAGE_TYPES.has(msg.type)) {
+    const verdict = await validateMutatingSender(api, msg.type, sender);
+    if (!verdict.ok) {
+      return { ok: false, error: verdict.error };
+    }
+    fromIncognito = verdict.fromIncognito;
+  }
+
+  if (msg.type === "GET_ACTIVE_TAB") {
+    if (fromIncognito) {
+      return { ok: true, title: "", url: "" };
+    }
+    const tab = await getActiveFocusedTab(api, { requireFocused: false });
+    if (!tab || tab.incognito) {
+      return { ok: true, title: "", url: "" };
+    }
+    const url = sanitizeSourceUrl(tab.url);
+    const title =
+      typeof (tab as { title?: unknown }).title === "string"
+        ? ((tab as { title: string }).title.replace(/\s+/g, " ").trim().slice(0, 200))
+        : "";
+    return { ok: true, title, url };
+  }
+
+  if (msg.type === "ADD_TASK" || msg.type === "CONTROL_TIMER") {
+    if (fromIncognito) {
+      return {
+        ok: false,
+        error: "Task capture and timer controls are disabled in private windows",
+      };
+    }
+    // Snapshot relay credentials under lock, then do network I/O unlocked so a
+    // slow relay never stalls tab tracking (same pattern as syncWithRelay).
+    const creds = await withLock(async () => {
+      const nowMs = Date.now();
+      const state = await loadRuntimeState(api, nowMs);
+      return { relayUrl: state.settings.relayUrl, relayToken: state.settings.relayToken };
+    });
+    const res =
+      msg.type === "ADD_TASK"
+        ? await createExtensionTask(creds.relayUrl, creds.relayToken, msg.payload)
+        : await controlExtensionTimer(creds.relayUrl, creds.relayToken, msg.payload);
+    if (!res.ok) {
+      return { ok: false, error: res.error };
+    }
+    // Refresh cached relay status (timer/top_tasks) best-effort, then rebuild state.
+    const { state, nowMs } = await syncWithRelay(api, false, { inspectActiveTab: false });
+    return await buildPopupState(api, state, nowMs, undefined, fromIncognito);
+  }
 
   if (msg.type === "SYNC_NOW") {
     const { state, nowMs } = await syncWithRelay(api, true, { inspectActiveTab: true });
@@ -949,6 +1149,14 @@ async function handleMessage(
         const expiresAtMs = nowMs + minutes * 60_000;
 
         if (fromIncognito) {
+          // Popup/options senders carry no tab to key an ephemeral pass to:
+          // deny by default rather than granting a pass that cannot be scoped.
+          if (!sender?.tab) {
+            return {
+              ok: false,
+              error: "Temporary passes are disabled in private windows to keep browsing private",
+            };
+          }
           const hasDnr = Boolean(
             api.declarativeNetRequest?.getDynamicRules &&
               api.declarativeNetRequest?.updateDynamicRules

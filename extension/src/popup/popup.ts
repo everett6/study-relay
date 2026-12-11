@@ -17,12 +17,14 @@ import {
 } from "../shared/dom";
 import type {
   ActiveBypass,
+  ActiveTabInfoResponse,
   BrowserInsights,
   DomainCategory,
   DomainInsightItem,
   ExtMessage,
   FocusMode,
   PopupStateResponse,
+  RelayTask,
 } from "../shared/types";
 
 const mainEl = document.getElementById("popup-main") as HTMLElement;
@@ -36,6 +38,14 @@ let busy = false;
 let noticeBanner: { tone: "ok" | "warn" | "danger" | "info"; text: string } | null = null;
 let liveTimerEl: HTMLSpanElement | null = null;
 let timerIntervalId: number | null = null;
+let quickTaskOpen = false;
+let quickTaskDraft: {
+  title: string;
+  course: string;
+  doToday: boolean;
+  minutes: string;
+  sourceUrl: string;
+} | null = null;
 
 function stopLiveTimerTicker(): void {
   if (timerIntervalId !== null) {
@@ -116,6 +126,371 @@ function categoryBadgeClass(cat: DomainCategory | null): string {
   }
 }
 
+function buildTimerControls(state: PopupStateResponse): HTMLElement | null {
+  const timer = state.relay?.timer;
+  if (!timer || (timer.state !== "running" && timer.state !== "paused")) return null;
+  const controls: HTMLElement[] = [];
+  if (timer.state === "running") {
+    controls.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn btn-sm btn-warn",
+          disabled: busy,
+          onClick: () =>
+            void runAction({ type: "CONTROL_TIMER", payload: { action: "pause" } }),
+        },
+        svgIcon("pause", 12),
+        "Pause"
+      )
+    );
+  } else {
+    controls.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn btn-sm btn-ok",
+          disabled: busy,
+          onClick: () =>
+            void runAction({ type: "CONTROL_TIMER", payload: { action: "resume" } }),
+        },
+        svgIcon("play", 12),
+        "Resume"
+      )
+    );
+  }
+  controls.push(
+    el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-sm btn-danger",
+        disabled: busy,
+        onClick: () =>
+          void runAction({ type: "CONTROL_TIMER", payload: { action: "stop" } }),
+      },
+      svgIcon("ban", 12),
+      "Stop"
+    )
+  );
+  return el(
+    "div",
+    { class: "timer-controls", role: "group", "aria-label": "Focus timer controls" },
+    ...controls
+  );
+}
+
+function buildTopTaskRow(state: PopupStateResponse, task: RelayTask): HTMLElement {
+  const timer = state.relay?.timer;
+  const isActiveTask = Boolean(timer && timer.task_id && timer.task_id === task.id);
+  const canFocus = !timer || timer.state === "idle" || timer.state === undefined;
+  const right: HTMLElement[] = [
+    el("span", { class: "small muted" }, formatMinutes(task.remaining_min)),
+  ];
+  if (!isActiveTask && canFocus) {
+    right.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn btn-sm btn-primary focus-btn",
+          disabled: busy,
+          title: `Start focus timer for ${task.title}`,
+          onClick: () =>
+            void runAction({
+              type: "CONTROL_TIMER",
+              payload: {
+                action: "start",
+                task_id: task.id,
+                ...(typeof task.remaining_min === "number" && task.remaining_min > 0
+                  ? { minutes: Math.round(task.remaining_min) }
+                  : {}),
+              },
+            }),
+        },
+        "▶ Focus"
+      )
+    );
+  } else if (isActiveTask) {
+    right.push(el("span", { class: "badge badge-ok" }, "Focusing"));
+  }
+  return el(
+    "div",
+    { class: "top-task-row" },
+    el(
+      "div",
+      { class: "top-task-main" },
+      el("span", { class: "badge badge-accent" }, task.course || "Task"),
+      el("span", { class: "top-task-title", title: task.title }, task.title)
+    ),
+    el("div", { class: "top-task-side" }, ...right)
+  );
+}
+
+function buildQuickTaskCard(state: PopupStateResponse): HTMLElement {
+  const draft = quickTaskDraft ?? {
+    title: "",
+    course: "",
+    doToday: false,
+    minutes: "",
+    sourceUrl: "",
+  };
+  const toggle = el(
+    "button",
+    {
+      type: "button",
+      class: "btn btn-sm quick-task-toggle",
+      "aria-expanded": quickTaskOpen ? "true" : "false",
+      onClick: () => {
+        quickTaskOpen = !quickTaskOpen;
+        if (currentState) renderPopup(currentState);
+      },
+    },
+    quickTaskOpen ? "− Quick Task" : "+ Quick Task"
+  );
+  if (!quickTaskOpen) {
+    return el(
+      "section",
+      { class: "card quick-task-card" },
+      el(
+        "div",
+        { class: "card-header" },
+        el("span", { class: "card-title" }, "Quick Capture"),
+        toggle
+      )
+    );
+  }
+
+  const titleInput = el("input", {
+    class: "input quick-input",
+    type: "text",
+    placeholder: "Task title",
+    value: draft.title,
+    maxLength: 200,
+    autocomplete: "off",
+    "aria-label": "Task title",
+  }) as HTMLInputElement;
+  const courseInput = el("input", {
+    class: "input quick-input",
+    type: "text",
+    placeholder: "Course (optional)",
+    value: draft.course,
+    maxLength: 80,
+    autocomplete: "off",
+    "aria-label": "Course",
+  }) as HTMLInputElement;
+  const minutesInput = el("input", {
+    class: "input quick-input quick-minutes",
+    type: "number",
+    placeholder: "Min",
+    value: draft.minutes,
+    min: 1,
+    max: 1440,
+    "aria-label": "Estimated minutes (optional)",
+  }) as HTMLInputElement;
+  const todayCheckbox = el("input", {
+    type: "checkbox",
+    checked: draft.doToday,
+    "aria-label": "Need to do today",
+  }) as HTMLInputElement;
+
+  const syncDraft = () => {
+    quickTaskDraft = {
+      title: titleInput.value,
+      course: courseInput.value,
+      doToday: todayCheckbox.checked,
+      minutes: minutesInput.value,
+      sourceUrl: quickTaskDraft?.sourceUrl ?? "",
+    };
+  };
+  for (const input of [titleInput, courseInput, minutesInput]) {
+    input.addEventListener("input", syncDraft);
+  }
+  todayCheckbox.addEventListener("change", syncDraft);
+
+  const useTabBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn btn-sm",
+      disabled: busy,
+      onClick: async () => {
+        try {
+          const res = await sendExtMessage<ActiveTabInfoResponse>({
+            type: "GET_ACTIVE_TAB",
+          });
+          if (res?.ok && (res.title || res.url)) {
+            if (res.title) titleInput.value = res.title;
+            quickTaskDraft = {
+              title: titleInput.value,
+              course: courseInput.value,
+              doToday: todayCheckbox.checked,
+              minutes: minutesInput.value,
+              sourceUrl: res.url ?? "",
+            };
+            noticeBanner = {
+              tone: "info",
+              text: res.url
+                ? `Filled from current tab. Source: ${res.url}`
+                : "Filled title from current tab.",
+            };
+            if (currentState) renderPopup(currentState);
+          } else {
+            noticeBanner = { tone: "warn", text: "No readable active tab title found." };
+            if (currentState) renderPopup(currentState);
+          }
+        } catch {
+          noticeBanner = { tone: "warn", text: "Could not read the current tab." };
+          if (currentState) renderPopup(currentState);
+        }
+      },
+    },
+    "Use current tab"
+  );
+
+  const addBtn = el(
+    "button",
+    {
+      type: "button",
+      class: "btn btn-primary btn-sm",
+      disabled: busy,
+      onClick: async () => {
+        const title = titleInput.value.replace(/\s+/g, " ").trim();
+        if (!title) {
+          noticeBanner = { tone: "warn", text: "Please enter a task title." };
+          if (currentState) renderPopup(currentState);
+          titleInput.focus();
+          return;
+        }
+        const mins = Number(minutesInput.value);
+        const payload: ExtMessage & { type: "ADD_TASK" } = {
+          type: "ADD_TASK",
+          payload: {
+            title,
+            ...(courseInput.value.trim()
+              ? { course: courseInput.value.replace(/\s+/g, " ").trim() }
+              : {}),
+            ...(quickTaskDraft?.sourceUrl
+              ? { description: `Source: ${quickTaskDraft.sourceUrl}` }
+              : {}),
+            ...(todayCheckbox.checked ? { do_today: true } : {}),
+            ...(Number.isFinite(mins) && mins > 0
+              ? { estimated_minutes: Math.round(mins) }
+              : {}),
+          },
+        };
+        quickTaskDraft = null;
+        quickTaskOpen = false;
+        await runAction(payload);
+        noticeBanner = noticeBanner ?? { tone: "ok", text: `Added task “${title}”.` };
+        if (currentState) renderPopup(currentState);
+      },
+    },
+    "Add Task"
+  );
+
+  return el(
+    "section",
+    { class: "card quick-task-card" },
+    el(
+      "div",
+      { class: "card-header" },
+      el("span", { class: "card-title" }, "Quick Capture"),
+      toggle
+    ),
+    el(
+      "div",
+      { class: "quick-task-body" },
+      titleInput,
+      el(
+        "div",
+        { class: "quick-task-row" },
+        courseInput,
+        minutesInput,
+        el(
+          "label",
+          { class: "checkbox-row quick-today" },
+          todayCheckbox,
+          el("span", null, "Need to do today")
+        )
+      ),
+      el(
+        "div",
+        { class: "quick-task-actions" },
+        useTabBtn,
+        el("span", { class: "quick-task-spacer" }),
+        addBtn
+      )
+    )
+  );
+}
+
+function buildShortcutsStrip(state: PopupStateResponse): HTMLElement {
+  const base = sanitizeHttpUrl(state.settings.relayUrl).replace(/\/+$/, "");
+  const matrixUrl = `${base}/?view=tasks&mode=matrix`;
+  const notesUrl = `${base}/?open=class-notes`;
+  const shortcutBtn = (label: string, url: string) =>
+    el(
+      "button",
+      {
+        type: "button",
+        class: "btn btn-sm shortcut-btn",
+        onClick: () => void openSafeUrl(url),
+      },
+      label
+    );
+
+  const kids: HTMLElement[] = [
+    shortcutBtn("Priority Matrix", matrixUrl),
+    shortcutBtn("Class Notes Recorder", notesUrl),
+  ];
+
+  const domain = state.activeTabDomain;
+  const relayHost = normalizeDomainToken(state.settings.relayUrl);
+  const isRelayHost = Boolean(
+    domain && relayHost && (domain === relayHost || domain.endsWith("." + relayHost))
+  );
+  const inBlocklist = Boolean(domain && state.settings.customBlocklist.includes(domain));
+  const inAllowlist = Boolean(domain && state.settings.customAllowlist.includes(domain));
+  if (domain && !isRelayHost && !inBlocklist && !inAllowlist) {
+    kids.push(
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn btn-sm shortcut-btn",
+          disabled: busy,
+          title: `Classify ${domain} as blocked or allowed`,
+          onClick: () => {
+            const next = window.confirm(
+              `Block ${domain}? OK = Block site, Cancel = Allow site.`
+            );
+            void runAction({
+              type: "QUICK_DOMAIN_ACTION",
+              domain,
+              action: next ? "block" : "allow",
+            });
+          },
+        },
+        "Add to Blocklist / Allowlist"
+      )
+    );
+  }
+
+  return el(
+    "section",
+    { class: "card shortcuts-card" },
+    el(
+      "div",
+      { class: "card-header" },
+      el("span", { class: "card-title" }, "Shortcuts")
+    ),
+    el("div", { class: "shortcuts-strip" }, ...kids)
+  );
+}
+
 function buildOnTrackBanner(state: PopupStateResponse): HTMLElement {
   const relay = state.relay;
   const safeRelayUrl = sanitizeHttpUrl(state.settings.relayUrl);
@@ -178,20 +553,21 @@ function buildOnTrackBanner(state: PopupStateResponse): HTMLElement {
   const active = relay.active_block;
   const next = relay.next_block;
   const timerRunning = relay.timer?.state === "running";
-  const topTask = relay.top_tasks?.[0] ?? null;
+  const timerPaused = relay.timer?.state === "paused";
+  const topTasks = (relay.top_tasks ?? []).slice(0, 3);
 
-  const cardClass = active || timerRunning
+  const cardClass = active || timerRunning || timerPaused
     ? "card ontrack-card is-active"
     : "card ontrack-card";
 
   const topBadges: HTMLElement[] = [];
-  if (timerRunning) {
+  if (timerRunning || timerPaused) {
     const timerTextEl = el("span", null, formatRelayTimerText(relay.timer));
     liveTimerEl = timerTextEl;
     topBadges.push(
       el(
         "span",
-        { class: "badge badge-ok" },
+        { class: timerRunning ? "badge badge-ok" : "badge badge-warn" },
         svgIcon("clock", 11),
         timerTextEl
       )
@@ -237,23 +613,8 @@ function buildOnTrackBanner(state: PopupStateResponse): HTMLElement {
     }
   }
 
-  const taskNode = topTask
-    ? el(
-        "div",
-        { class: "top-task-row" },
-        el(
-          "div",
-          { class: "top-task-main" },
-          el("span", { class: "badge badge-accent" }, topTask.course || "Task"),
-          el("span", { class: "top-task-title", title: topTask.title }, topTask.title)
-        ),
-        el(
-          "span",
-          { class: "small muted" },
-          formatMinutes(topTask.remaining_min)
-        )
-      )
-    : null;
+  const taskNodes = topTasks.map((t) => buildTopTaskRow(state, t));
+  const timerControls = buildTimerControls(state);
 
   return el(
     "section",
@@ -278,7 +639,8 @@ function buildOnTrackBanner(state: PopupStateResponse): HTMLElement {
           )
         )
       : null,
-    taskNode,
+    timerControls,
+    ...taskNodes,
     el(
       "div",
       { class: "ontrack-footer" },
@@ -676,6 +1038,8 @@ function renderPopup(state: PopupStateResponse): void {
   }
   mainEl.append(
     buildOnTrackBanner(state),
+    buildQuickTaskCard(state),
+    buildShortcutsStrip(state),
     buildFocusModeStrip(state),
     buildThisSiteCard(state),
     buildSnapshotCard(state)

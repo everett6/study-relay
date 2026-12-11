@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fitSteps } from "../src/ai/breakdown";
+import { CfCScheduler, timespans } from "../src/ai/cfcScheduler";
 import { Engine } from "../src/app/engine";
 import { plan } from "../src/core/schedule";
 import { RelayError, Store, type Transport } from "../src/core/store";
@@ -164,4 +165,12 @@ it("more than six steps keep their total time", () => {
   const out = fitSteps(Array.from({ length: 8 }, (_, i) => ({ title: `step ${i}`, minutes: 20, load: 3 })), 160);
   expect(out).toHaveLength(6);
   expect(out.reduce((n, s) => n + s.minutes, 0)).toBe(160);
+});
+
+it("CfCScheduler timespans and observe stay finite on invalid inputs", () => {
+  expect(timespans([1000, Number.NaN, 2000]).every(Number.isFinite)).toBe(true);
+  const cfc = new CfCScheduler();
+  const loss = cfc.observe(new Date("invalid"), [0.5, 0.5, 0.5, 0.5, 0.5, 0.5], Number.NaN, "k");
+  expect(Number.isFinite(loss)).toBe(true);
+  expect(cfc.history).toHaveLength(0);
 });

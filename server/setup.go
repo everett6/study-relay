@@ -415,6 +415,22 @@ func (s *Server) saveIntegrationsConfigHTTP(w http.ResponseWriter, r *http.Reque
 			updates[k] = v
 		}
 	}
+	// Validate configured endpoint URLs before storing them: a saved
+	// CANVAS_BASE_URL / DISCORD_WEBHOOK_URL must be a plain http(s) URL with
+	// a host, no embedded credentials, and no metadata/loopback/private host
+	// (unless the loopback-dev opt-in is set).
+	if v := cleanEnvVal(in.CanvasBaseURL); v != "" {
+		if err := validateExternalURL(v); err != nil {
+			httpError(w, http.StatusBadRequest, "canvas_base_url: "+err.Error())
+			return
+		}
+	}
+	if v := cleanEnvVal(in.DiscordWebhook); v != "" {
+		if err := validateExternalURL(v); err != nil {
+			httpError(w, http.StatusBadRequest, "discord_webhook_url: "+err.Error())
+			return
+		}
+	}
 	set("CANVAS_BASE_URL", in.CanvasBaseURL)
 	set("CANVAS_API_TOKEN", in.CanvasAPIToken)
 	switch strings.ToLower(strings.TrimSpace(in.EmailProvider)) {

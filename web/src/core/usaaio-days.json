@@ -1,226 +1,438 @@
 {
-  "title": "USAAIO Round 1: Days 1–30 Master Curriculum & Training Roadmap",
+  "title": "USAAIO Round 1: 10 Weeks, Python Basics to the Full 30-Day Plan (target 200)",
   "folder": "",
   "files": {},
+  "labels": {
+    "math": "Paper math",
+    "lab": "Colab lab"
+  },
   "phases": [
     {
       "days": [
         1,
-        7
+        4
       ],
-      "name": "Phase 1 · Mathematical & Vectorized NumPy Core",
-      "goal": "Linear algebra, tensors, calculus, probability, SVD and classical ML, all written in vectorized NumPy."
+      "name": "Week 1 · Python for math (plain Python) (Dec 7–13)",
+      "goal": "Ramp-up: Vectors as lists; Dot product, length, cosine; Matrices as lists of rows; Mean, variance, standard deviation."
     },
     {
       "days": [
-        8,
-        15
+        5,
+        8
       ],
-      "name": "Phase 2 · Deep Learning, PyTorch, CNNs, Data Pipelines & Bounds",
-      "goal": "CNNs, normalization, PyTorch, Transformers, tabular data, kernels and duality. Mock #1 on Day 15."
+      "name": "Week 2 · NumPy from zero (Dec 14–20)",
+      "goal": "Ramp-up: Arrays and shapes; Indexing, slicing and masks; Axis sums and broadcasting; Matrix products: @ versus *."
     },
     {
       "days": [
-        16,
-        23
+        9,
+        14
       ],
-      "name": "Phase 3 · 200+-Tier Olympiad Depth & Round 2 Bridge",
-      "goal": "Unsupervised learning, numerical stability, matrix calculus, sequence models and bug diagnostics. Mocks #2 and #3 on Days 20 and 23."
+      "name": "Week 3 · Linear algebra and tensor shapes (Dec 21–27)",
+      "goal": "Covers old Days 1–3: Systems, inverse, determinant; Rank and linear independence; Projection and least squares; Tensor shapes and MLP dimensions; Quadratic forms and trace tricks; 2×2 eigenvalues."
     },
     {
       "days": [
-        24,
-        30
+        15,
+        20
       ],
-      "name": "Phase 4 · Final Calibration & Exam-Day Mastery",
-      "goal": "The official 2026 paper, encoding drills, derivation clarity, the dress rehearsal (Mock #4) and a final review."
+      "name": "Week 4 · Calculus and backpropagation (Dec 28–Jan 3)",
+      "goal": "Covers old Day 4: Derivatives; Partial and directional derivatives; Gradient descent; Matrix gradients; Sigmoid, softmax and their derivatives; Computational graphs and backprop."
+    },
+    {
+      "days": [
+        21,
+        26
+      ],
+      "name": "Week 5 · Probability, information theory and SVD (Jan 4–10)",
+      "goal": "Covers old Days 5–6: Probability and Bayes; Expectation and Gaussians; Entropy, cross-entropy and KL; MLE and MAP; Orthogonal matrices and the spectral theorem; SVD, Eckart–Young and PCA."
+    },
+    {
+      "days": [
+        27,
+        32
+      ],
+      "name": "Week 6 · Classical ML, optimizers and data (Jan 11–17)",
+      "goal": "Covers old Days 7, 12, 13: Closed-form regression and ridge; Logistic regression, margins, trees; Optimizers: SGD, momentum, Adam; Metrics and ranking; pandas, encodings and leakage; SVMs, kernels and ensembles."
+    },
+    {
+      "days": [
+        33,
+        38
+      ],
+      "name": "Week 7 · CNNs, normalization and PyTorch (Jan 18–24)",
+      "goal": "Covers old Days 8–10: Convolution and output shapes; Parameters and receptive fields; Initialization and dropout; BatchNorm, LayerNorm and ResNets; PyTorch autograd; Training loops."
+    },
+    {
+      "days": [
+        39,
+        44
+      ],
+      "name": "Week 8 · Transformers, bounds and Mock #1 (Jan 25–31)",
+      "goal": "Covers old Days 11, 14, 15: Attention shapes and masks; Transformers, LoRA and decoding; Concentration bounds; Lagrangians and duality; Mock #1: paper part; Mock #1: coding part."
+    },
+    {
+      "days": [
+        45,
+        50
+      ],
+      "name": "Week 9 · Depth topics, bug hunting and Mock #2 (Feb 1–7)",
+      "goal": "Covers old Days 16–22: Unsupervised learning; Numerical stability; Matrix calculus and einsum; Sequence models and tokenization; Bug diagnostics; Mock #2 and error audit."
+    },
+    {
+      "days": [
+        51,
+        56
+      ],
+      "name": "Week 10 · Exam practice (Feb 8–18)",
+      "goal": "Covers old Days 23–30: Mock #3: strict pacing; Official 2026 paper: paper part; Official 2026 paper: coding part; 3-digit encoding and clear notebooks; Dress rehearsal: Mock #4; Formula review and exam-day setup."
     }
   ],
   "days": [
     {
       "day": 1,
-      "theme": "Vector & Matrix Foundations",
-      "math": "Dot products, norms, projections, basic matrix multiplication, rank, and linear independence",
-      "lab": "NumPy array indexing, slicing, boolean masks, and basic reductions (axis=0 vs. axis=1)"
+      "theme": "Week 1 · Session 1: Vectors as lists",
+      "math": "Adding and scaling vectors, reading list comprehensions, averages",
+      "lab": "vec_add, vec_scale, vec_sub with a length check"
     },
     {
       "day": 2,
-      "theme": "Tensor Shape Surgery & Broadcasting",
-      "math": "Tensor ranks, axis alignment, transpose rules, and MLP forward-pass dimensions",
-      "lab": "reshape, squeeze, expand_dims, swapaxes, and 3D broadcasting without loops"
+      "theme": "Week 1 · Session 2: Dot product, length, cosine",
+      "math": "Dot products, lengths, perpendicular vectors, cosine similarity ranking",
+      "lab": "dot, norm, cosine and most_similar in plain Python"
     },
     {
       "day": 3,
-      "theme": "Bridge & Lock-In",
-      "math": "\"RC Cola\" multiplication, 1bᵀ bias notation, quadratic forms (xᵀAx), 2×2 eigenvalues, trace tricks, and shift-invariant Softmax",
-      "lab": "Vectorized pairwise squared distance, unbiased sample covariance, and scaled dot-product attention"
+      "theme": "Week 1 · Session 3: Matrices as lists of rows",
+      "math": "Shape, transpose, matrix times vector, the copied-row trap, matrix times matrix",
+      "lab": "shape, transpose, matvec and matmul with loops"
     },
     {
       "day": 4,
-      "theme": "Multivariable Calculus & Backprop",
-      "math": "Partial & directional derivatives, matrix gradients (∇_W), computational-graph chain rule, BCE/Softmax derivatives, and Hessian convexity",
-      "lab": "Custom autograd engine (micrograd-style), numerical gradient checking, and SGD/Adam step updates"
+      "theme": "Week 1 · Session 4: Mean, variance, standard deviation",
+      "math": "Mean, variance, z-scores, tracing loops, a first best-fit slope",
+      "lab": "mean, variance, std and standardize"
     },
     {
       "day": 5,
-      "theme": "Probability, Information Theory & MLE/MAP",
-      "math": "Bayes' theorem, conditional expectation, Gaussian PDFs, Shannon entropy, cross-entropy, KL divergence, and MLE vs. MAP derivations",
-      "lab": "Log-sum-exp trick, PCA via SVD, low-rank compression, Gaussian Naive Bayes and KL/JS divergence calculators"
+      "theme": "Week 2 · Session 1: Arrays and shapes",
+      "math": "Arrays versus lists, reshape, three axes, vector math in one line",
+      "lab": "cosine and most_similar in NumPy, checked against loops"
     },
     {
       "day": 6,
-      "theme": "SVD, PCA & Spectral Geometry",
-      "math": "Orthogonal matrices, spectral theorem (A = QΛQᵀ), SVD (A = UΣVᵀ), Eckart–Young low-rank error, Frobenius/spectral norms, PCA variance explained",
-      "lab": "pca_transform(X, k) with np.linalg.svd on centered data, check VᵀV = I, eigendecomposition vs. SVD, image-compression reconstruction error"
+      "theme": "Week 2 · Session 2: Indexing, slicing and masks",
+      "math": "Rows, columns, slices, boolean masks, the view trap",
+      "lab": "A grade book with axis means and masks"
     },
     {
       "day": 7,
-      "theme": "Classical ML, Optimizers & Metrics",
-      "math": "Closed Forms → Margins & Impurity → Adam → Ranking Metrics",
-      "lab": "Ridge and Logistic Regression; K-Means++ and Lloyd's Algorithm; Momentum and Adam From Scratch; Exam-Restriction Drill: Tie-Aware AUC (No Loops, No SciPy)"
+      "theme": "Week 2 · Session 3: Axis sums and broadcasting",
+      "math": "sum/mean along an axis, broadcasting rules, centering columns",
+      "lab": "standardize_columns and normalize_rows"
     },
     {
       "day": 8,
-      "theme": "Convolutions & CNN Geometry",
-      "math": "Cross-Correlation → Output Shapes & Parameters → Receptive Fields → Backprop",
-      "lab": "im2col Convolution, Forward and Backward; Max-Pooling, Forward and Backward; Shape, Parameter and Receptive-Field Calculator; Exam-Restriction Drill: Convolution With No Loops and No @"
+      "theme": "Week 2 · Session 4: Matrix products: @ versus *",
+      "math": "Shapes of products, the trace rule, * versus @, which products exist",
+      "lab": "matmul with three loops versus @"
     },
     {
       "day": 9,
-      "theme": "Normalization, Initialization & Residuals",
-      "math": "Variance Propagation → Xavier & He → Dropout → BatchNorm vs. LayerNorm → ResNets",
-      "lab": "BatchNorm1d With Train/Eval and Gradients; LayerNorm and Inverted Dropout; Signal Propagation Experiment; Exam-Restriction Drill: ResBlock in PyTorch"
+      "theme": "Week 3 · Session 1: Systems, inverse, determinant",
+      "math": "2×2 and 3×3 systems, determinant, inverse, np.linalg.solve",
+      "lab": "solve by formula versus np.linalg.solve"
     },
     {
       "day": 10,
-      "theme": "PyTorch Fluency",
-      "math": "Graphs & Leaves → Detach vs. No-Grad → AdamW & Schedules → Custom Autograd",
-      "lab": "Custom Autograd Functions; AdamW With Warmup–Cosine and Global-Norm Clipping; A Scalar Autograd Engine; Exam-Restriction Drill: MLP From Raw Tensors"
+      "theme": "Week 3 · Session 2: Rank and linear independence",
+      "math": "Span, rank, independent columns, what a singular matrix does",
+      "lab": "matrix_rank checks and building dependent columns"
     },
     {
       "day": 11,
-      "theme": "Transformers, Embeddings & LoRA",
-      "math": "Attention Shapes → Masks & Positions → Parameter Counting → LoRA → Decoding",
-      "lab": "Multi-Head Attention in NumPy; Positional Encoding Matrix; LoRA Linear Layer; Exam-Restriction Drill: Decoding"
+      "theme": "Week 3 · Session 3: Projection and least squares",
+      "math": "Projecting onto a line and a plane, residuals, normal equations",
+      "lab": "project and fit_line with lstsq, checked by formula"
     },
     {
       "day": 12,
-      "theme": "Tabular Data, pandas & Visualization",
-      "math": "Groupby & Joins → Encodings → Leakage → Stratified CV → Reading Plots",
-      "lab": "Leak-Free Imputer, Scaler and One-Hot Encoder; Stratified K-Fold and Out-of-Fold Target Encoding; Four Diagnostic Plots; Exam-Restriction Drill: Groupby Without pandas"
+      "theme": "Week 3 · Session 4: Tensor shapes and MLP dimensions",
+      "math": "Tensor ranks, axis alignment, transpose rules, the 1bᵀ bias, MLP forward-pass shapes",
+      "lab": "an MLP forward pass with shape asserts"
     },
     {
       "day": 13,
-      "theme": "SVMs, Kernels & Ensembles",
-      "math": "Dual View → Mercer Kernels → Bagging Variance → Boosting → Pipelines",
-      "lab": "Kernel Ridge and an RBF SVM Decision Function; Regression Stump and Random Forest Bootstrap; Gradient Boosting From Stumps; Exam-Restriction Drill: A Leak-Free Tuned Pipeline"
+      "theme": "Week 3 · Session 5: Quadratic forms and trace tricks",
+      "math": "xᵀAx, symmetric matrices, trace(AB)=trace(BA), shift tricks",
+      "lab": "quadratic forms and trace identities checked numerically"
     },
     {
       "day": 14,
-      "theme": "Concentration Bounds & Duality",
-      "math": "Markov → Chebyshev → Hoeffding → Lagrangian → KKT → Dual Problems",
-      "lab": "Monte Carlo Check of Tail Bounds; Projected Dual Ascent for a QP; Simplex Projection and Softmax, Vectorized; Exam-Restriction Drill: A KKT Checker"
+      "theme": "Week 3 · Session 6: 2×2 eigenvalues",
+      "math": "Characteristic equation, eigenvectors, trace = sum and det = product of eigenvalues",
+      "lab": "np.linalg.eig checks and power iteration"
     },
     {
       "day": 15,
-      "theme": "Full Mock Exam #1",
-      "math": "60-Minute Part 1 → 75-Minute Part 2 → Scoring → Error Log",
-      "lab": "Vectorized Softmax Regression (NumPy); Leak-Free Feature Engineering (pandas); A Small CNN With an Honest Training Loop (PyTorch)",
-      "mock": true
+      "theme": "Week 4 · Session 1: Derivatives",
+      "math": "Power, exponential and log rules, slopes of tangent lines",
+      "lab": "numerical derivative versus the exact one"
     },
     {
       "day": 16,
-      "theme": "Unsupervised Learning & Manifold Geometry",
-      "math": "GMM Responsibilities → EM Monotonicity → K-Means → PCA vs. t-SNE/UMAP",
-      "lab": "K-Means++ and Lloyd's Algorithm, Vectorized; A Numerically Stable GMM-EM; DBSCAN From Scratch; Exam-Restriction Drill: Neighbor Preservation of an Embedding"
+      "theme": "Week 4 · Session 2: Partial and directional derivatives",
+      "math": "Partials, the gradient vector, directional derivatives",
+      "lab": "numerical gradient of a 2-variable function"
     },
     {
       "day": 17,
-      "theme": "Numerical Stability & Conditioning",
-      "math": "Floating Point → Cancellation → Condition Numbers → QR/SVD/Cholesky → Stable Losses",
-      "lab": "Three Least-Squares Solvers on a Vandermonde Matrix; Cholesky, Log-Determinant and Gaussian Log-Density; Stable Losses and Online Statistics; Exam-Restriction Drill: A Gradient Checker That Explains Itself"
+      "theme": "Week 4 · Session 3: Gradient descent",
+      "math": "Step size, convergence on a bowl, overshooting, linear regression by GD",
+      "lab": "gradient_descent on 1-D and 2-D problems"
     },
     {
       "day": 18,
-      "theme": "Matrix Calculus & Einsum",
-      "math": "Trace Derivatives → Jacobians → JVP vs. VJP → Einsum Contractions → FLOPs",
-      "lab": "VJPs for Common Layers; A Two-Operand Einsum From Scratch; Multi-Head Attention, Covariance and Bilinear Forms by Einsum; Exam-Restriction Drill: Optimal Contraction Order"
+      "theme": "Week 4 · Session 4: Matrix gradients",
+      "math": "∇_W of xᵀWy, ‖Wx−y‖², shapes of gradients",
+      "lab": "matrix gradients checked by finite differences"
     },
     {
       "day": 19,
-      "theme": "Sequence Modeling & Tokenization",
-      "math": "BPE → N-Grams & Perplexity → RNN Gradients → LSTM Gates → KV Cache",
-      "lab": "BPE Tokenizer in Pure Python; LSTM Cell: Forward and Backward in NumPy; Cached Attention; Exam-Restriction Drill: Beam Search and Perplexity"
+      "theme": "Week 4 · Session 5: Sigmoid, softmax and their derivatives",
+      "math": "Sigmoid, stable softmax, BCE and cross-entropy derivatives",
+      "lab": "stable softmax and cross_entropy with gradient checks"
     },
     {
       "day": 20,
-      "theme": "Full Mock Exam #2",
-      "math": "200+-Tier Part 1 → Un-Scaffolded Part 2 → Scoring → Error Log",
-      "lab": "Robust Ridge Pipeline (NumPy); Masked Sequence Classifier (PyTorch); Group Report With Missing Data (pandas)",
-      "mock": true
+      "theme": "Week 4 · Session 6: Computational graphs and backprop",
+      "math": "Chain rule through a graph, backprop through a 2-layer network",
+      "lab": "manual backprop for a tiny MLP, checked numerically"
     },
     {
       "day": 21,
-      "theme": "Deep Error Audit & Weak-Spot Surgery",
-      "math": "Error Log → Root Causes → Twin Problems → Half-Time Re-Implementation",
-      "lab": "Half-Time Softmax Regression; Half-Time Leak-Free Features; Half-Time Attention With Padding; Exam-Restriction Drill: A Training Loop From Memory"
+      "theme": "Week 5 · Session 1: Probability and Bayes",
+      "math": "Conditional probability, Bayes' theorem, test accuracy puzzles",
+      "lab": "Bayes calculator and a simulation"
     },
     {
       "day": 22,
-      "theme": "Adversarial Edge Cases & Bug Diagnostics",
-      "math": "Silent Broadcasting → Singular Matrices → Overflow Traps → Six Broken Programs",
-      "lab": "Broken 1: The Broadcast Loss; Broken 2: Softmax Regression With Three Bugs; Broken 3: Train/Eval and Detached Loss (PyTorch); Broken 4: The Leaky Evaluation; Broken 5: Attention That Looks Into the Future; Broken 6: Adam and K-Means Details"
+      "theme": "Week 5 · Session 2: Expectation and Gaussians",
+      "math": "Expected value, variance, conditional expectation, Gaussian PDFs",
+      "lab": "simulate and compare with exact expectations"
     },
     {
       "day": 23,
-      "theme": "Full Mock Exam #3",
-      "math": "Strict 3-Minute Pacing → 20 Problems → Full Notebook With Derivations → Scoring",
-      "lab": "Bayesian Linear Regression; Label Smoothing and Early Stopping (PyTorch); Cost-Sensitive Threshold (NumPy/scikit-learn)",
-      "mock": true
+      "theme": "Week 5 · Session 3: Entropy, cross-entropy and KL",
+      "math": "Shannon entropy, cross-entropy, KL divergence and when it is zero",
+      "lab": "entropy and kl functions with checks"
     },
     {
       "day": 24,
-      "theme": "Official 2026 Round 1: Full Run",
-      "math": "Open the Real Paper → Timed Non-Coding Run → Timed Coding Run → Full Check → Extensions",
-      "lab": "Parts 4.2 and 5.3–5.9 Harness; Parts 5.11–5.15 Harness; Part 7 Harness: Threshold, Linear, Triangle; Parts 8 and 9 Harness: Frozen Backbone and kNN-Only Model",
-      "mock": true
+      "theme": "Week 5 · Session 4: MLE and MAP",
+      "math": "Maximum likelihood for coins and Gaussians, priors and MAP",
+      "lab": "fit a Gaussian by MLE, compare with MAP"
     },
     {
       "day": 25,
-      "theme": "3-Digit Encoding & Strategic Blanking",
-      "math": "Read the Encoding Twice → 25 Rapid-Fire Problems → 30-Second Triage → Sanity-Check Harness",
-      "lab": "Encoders; Matrix and Gradient Checks; Probability Checks: Exact and Simulated"
+      "theme": "Week 5 · Session 5: Orthogonal matrices and the spectral theorem",
+      "math": "Orthogonal matrices, A = QΛQᵀ, covariance matrices",
+      "lab": "eigendecomposition of a covariance matrix"
     },
     {
       "day": 26,
-      "theme": "Colab Markdown & Derivation Clarity",
-      "math": "Claim → Key Step → Check → Labeled Plots → A Notebook a Judge Can Grade",
-      "lab": "Graded Notebook: Polynomial Regression and Bias–Variance; Graded Notebook: Regularization Path; Graded Notebook: Training Curves With Error Bars (PyTorch); Exam-Restriction Drill: A Self-Grading Notebook"
+      "theme": "Week 5 · Session 6: SVD, Eckart–Young and PCA",
+      "math": "A = UΣVᵀ, Frobenius and spectral norms, best rank-k error, PCA",
+      "lab": "pca(X, k) and low-rank reconstruction error"
     },
     {
       "day": 27,
-      "theme": "Dress Rehearsal: Full Mock Exam #4",
-      "math": "12:00–1:00 Part 1 → 1:30–2:45 Part 2 With Recording → Score Against 105 → Final Error Log",
-      "lab": "Semi-Supervised GMM (NumPy); Gradient Accumulation and Clipping (PyTorch); Robust Tabular Submission (scikit-learn)",
-      "mock": true
+      "theme": "Week 6 · Session 1: Closed-form regression and ridge",
+      "math": "Normal equations, ridge regression, bias and variance",
+      "lab": "ridge closed form versus sklearn"
     },
     {
       "day": 28,
-      "theme": "Cross-Topic Synthesis Drills",
-      "math": "SVD × Ridge → Softmax × KL → Conv × Backprop → End-to-End Pipeline",
-      "lab": "Pipeline I: Images, PCA and an MLP; Pipeline II: A Small CNN Against the MLP; Pipeline III: Tabular Classification With ROC-AUC; Exam-Restriction Drill: Conv2D Training Step From Scratch"
+      "theme": "Week 6 · Session 2: Logistic regression, margins, trees",
+      "math": "Log-loss, decision boundaries, margins, Gini and entropy impurity",
+      "lab": "logistic regression by GD and a Gini split"
     },
     {
       "day": 29,
-      "theme": "Master Formula & Tensor Invariant Review",
-      "math": "25 Identities From Memory → Invariant Checks → 30-Minute Clean-Code Warm-Up",
-      "lab": "Stable Softmax; Sample Covariance; Pairwise Distances; Two-Layer PyTorch Module"
+      "theme": "Week 6 · Session 3: Optimizers: SGD, momentum, Adam",
+      "math": "Mini-batches, momentum, Adam's update and bias correction",
+      "lab": "Adam from scratch versus torch.optim.Adam"
     },
     {
       "day": 30,
-      "theme": "Rest, Setup Check & Exam Readiness",
-      "math": "Light Review → 3-Digit Checklist → 35/20/5 Pacing Plan → Setup Check → Sleep",
-      "lab": "The Smoke Test: check that Python, NumPy and PyTorch all run before the exam"
+      "theme": "Week 6 · Session 4: Metrics and ranking",
+      "math": "Confusion matrix, precision, recall, F1, ROC and AUC",
+      "lab": "metrics and AUC from scores"
+    },
+    {
+      "day": 31,
+      "theme": "Week 6 · Session 5: pandas, encodings and leakage",
+      "math": "groupby and joins, one-hot encoding, leakage, stratified cross-validation",
+      "lab": "a clean pandas pipeline with stratified CV"
+    },
+    {
+      "day": 32,
+      "theme": "Week 6 · Session 6: SVMs, kernels and ensembles",
+      "math": "Hinge loss, the dual view, kernels, bagging and boosting",
+      "lab": "kernel matrix checks and a bagging experiment"
+    },
+    {
+      "day": 33,
+      "theme": "Week 7 · Session 1: Convolution and output shapes",
+      "math": "Cross-correlation, stride, padding, the output size formula",
+      "lab": "conv2d with loops versus torch"
+    },
+    {
+      "day": 34,
+      "theme": "Week 7 · Session 2: Parameters and receptive fields",
+      "math": "Counting CNN parameters, receptive fields, conv backprop",
+      "lab": "count parameters of a small CNN"
+    },
+    {
+      "day": 35,
+      "theme": "Week 7 · Session 3: Initialization and dropout",
+      "math": "Variance propagation, Xavier and He init, dropout scaling",
+      "lab": "activation statistics under different inits"
+    },
+    {
+      "day": 36,
+      "theme": "Week 7 · Session 4: BatchNorm, LayerNorm and ResNets",
+      "math": "Normalization axes, train versus eval mode, residual connections",
+      "lab": "BatchNorm and LayerNorm by hand versus torch"
+    },
+    {
+      "day": 37,
+      "theme": "Week 7 · Session 5: PyTorch autograd",
+      "math": "Graphs and leaves, requires_grad, detach versus no_grad",
+      "lab": "autograd experiments and a custom Function"
+    },
+    {
+      "day": 38,
+      "theme": "Week 7 · Session 6: Training loops",
+      "math": "nn.Module, AdamW, learning-rate schedules, a full training loop",
+      "lab": "train a small classifier in PyTorch"
+    },
+    {
+      "day": 39,
+      "theme": "Week 8 · Session 1: Attention shapes and masks",
+      "math": "Scaled dot-product attention, shapes, causal masks",
+      "lab": "an attention head in NumPy and torch"
+    },
+    {
+      "day": 40,
+      "theme": "Week 8 · Session 2: Transformers, LoRA and decoding",
+      "math": "Positional encodings, parameter counts, LoRA, greedy and top-k decoding",
+      "lab": "count transformer parameters, apply LoRA"
+    },
+    {
+      "day": 41,
+      "theme": "Week 8 · Session 3: Concentration bounds",
+      "math": "Markov, Chebyshev and Hoeffding",
+      "lab": "compare bounds with simulations"
+    },
+    {
+      "day": 42,
+      "theme": "Week 8 · Session 4: Lagrangians and duality",
+      "math": "Lagrange multipliers, KKT conditions, dual problems",
+      "lab": "solve small constrained problems and check KKT"
+    },
+    {
+      "day": 43,
+      "theme": "Week 8 · Session 5: Mock #1: paper part",
+      "math": "60-minute timed paper part (old Day 15 Mock Exam 1)",
+      "lab": "score and log every error",
+      "mock": true
+    },
+    {
+      "day": 44,
+      "theme": "Week 8 · Session 6: Mock #1: coding part",
+      "math": "75-minute timed coding part",
+      "lab": "score and redo every miss",
+      "mock": true
+    },
+    {
+      "day": 45,
+      "theme": "Week 9 · Session 1: Unsupervised learning",
+      "math": "k-means, GMM responsibilities, EM, PCA versus t-SNE/UMAP",
+      "lab": "EM for a 1-D Gaussian mixture"
+    },
+    {
+      "day": 46,
+      "theme": "Week 9 · Session 2: Numerical stability",
+      "math": "Floating point, cancellation, condition numbers, QR/SVD/Cholesky, stable losses",
+      "lab": "log-sum-exp and conditioning experiments"
+    },
+    {
+      "day": 47,
+      "theme": "Week 9 · Session 3: Matrix calculus and einsum",
+      "math": "Trace derivatives, Jacobians, JVP versus VJP, einsum, FLOP counts",
+      "lab": "einsum rewrites and FLOP counts"
+    },
+    {
+      "day": 48,
+      "theme": "Week 9 · Session 4: Sequence models and tokenization",
+      "math": "BPE, n-grams and perplexity, RNN gradients, LSTM gates, KV cache",
+      "lab": "a tiny BPE tokenizer and a bigram model"
+    },
+    {
+      "day": 49,
+      "theme": "Week 9 · Session 5: Bug diagnostics",
+      "math": "Silent broadcasting, singular matrices, overflow, six broken programs (old Day 22)",
+      "lab": "find and fix six broken programs"
+    },
+    {
+      "day": 50,
+      "theme": "Week 9 · Session 6: Mock #2 and error audit",
+      "math": "Full timed mock in the 200+ style, then root causes and twin problems (old Day 20 Mock Exam 2; audit with the Day 21 file in the same folder)",
+      "lab": "redo every miss at half time",
+      "mock": true
+    },
+    {
+      "day": 51,
+      "theme": "Week 10 · Session 1: Mock #3: strict pacing",
+      "math": "20 problems at 3 minutes each, full notebook with derivations (old Day 23 Mock Exam 3)",
+      "lab": "score and log every error",
+      "mock": true
+    },
+    {
+      "day": 52,
+      "theme": "Week 10 · Session 2: Official 2026 paper: paper part",
+      "math": "Timed run of the paper's non-coding parts",
+      "lab": "check answers and log errors; the old Day 24 workbook in the same folder has the checking harness",
+      "fileKey": "problems2026",
+      "mock": true
+    },
+    {
+      "day": 53,
+      "theme": "Week 10 · Session 3: Official 2026 paper: coding part",
+      "math": "Timed run of the paper's coding parts",
+      "lab": "Colab notebook for the coding parts",
+      "fileKey": "problems2026",
+      "mock": true
+    },
+    {
+      "day": 54,
+      "theme": "Week 10 · Session 4: 3-digit encoding and clear notebooks",
+      "math": "Reading the encoding twice, 30-second triage, claim/step/check write-ups (old Day 25; then the Day 26 notebook-clarity file in the same folder)",
+      "lab": "a sanity-check harness and a notebook a judge can grade"
+    },
+    {
+      "day": 55,
+      "theme": "Week 10 · Session 5: Dress rehearsal: Mock #4",
+      "math": "Full mock on exam timing, scored against the real scale (old Day 27 Mock Exam 4)",
+      "lab": "final error log and the last fixes",
+      "mock": true
+    },
+    {
+      "day": 56,
+      "theme": "Week 10 · Session 6: Formula review and exam-day setup",
+      "math": "25 identities from memory, cross-topic drills, pacing plan (old Day 29; Day 28 cross-topic drills and the Day 30 setup check are in the same folder)",
+      "lab": "Colab setup check, then rest before Feb 19"
     }
   ]
 }

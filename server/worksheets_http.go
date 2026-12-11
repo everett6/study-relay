@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"study-relay/drivepdf"
 	"study-relay/drivesync"
@@ -359,7 +360,7 @@ func (s *Server) downloadWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 		mime = "application/octet-stream"
 	}
 	baseName := origName
-	if origExt := filepath.Ext(baseName); origExt != "" && (strings.EqualFold(origExt, "."+format) || origName == item.DriveFilename) {
+	if origExt := filepath.Ext(baseName); origExt != "" && (strings.EqualFold(origExt, "."+format) || origName == item.DriveFilename || knownDocExt(origExt)) {
 		baseName = strings.TrimSuffix(baseName, origExt)
 	}
 	name := drivepdf.SanitizeFilename(baseName, format)
@@ -392,7 +393,9 @@ func (s *Server) assignWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/worksheets/sync
 func (s *Server) syncWorksheetsHTTP(w http.ResponseWriter, r *http.Request) {
-	res, err := s.syncDriveAll(r.Context())
+	cctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	res, err := s.syncDriveAll(cctx)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -586,4 +589,13 @@ func strPtr(s string) *string {
 	}
 	v := s
 	return &v
+}
+
+// knownDocExt reports whether ext is a known document extension.
+func knownDocExt(ext string) bool {
+	switch strings.ToLower(ext) {
+	case ".pdf", ".md", ".html", ".htm", ".txt", ".docx", ".xlsx", ".pptx", ".png", ".jpg", ".jpeg", ".tex":
+		return true
+	}
+	return false
 }

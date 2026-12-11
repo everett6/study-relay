@@ -78,29 +78,37 @@ describe("the engine learns and stays honest", () => {
     const lie = { calls: [{ tool: "set_bucket_target", args: { bucket: "AIME", hours: 2 } }], reply: "Saved to memory: no AIME in the morning." };
     const { engine, store, llm } = scripted([lie, lie]);
     const out = await engine.run("dont start the morning with aime save that to memory");
-    expect(out.some((o) => /Not done: the AI said it saved it to memory/.test(o.text))).toBe(true);
+    // set_bucket_target is not offered for this message, so every call is dropped and the
+    // turn takes the "nothing was changed" path (reply hidden, truth recorded for next turn).
+    expect(out.some((o) => /Nothing was changed/.test(o.text))).toBe(true);
     expect(out.some((o) => o.text.startsWith("Saved to memory"))).toBe(false);
     expect(llm.chatHistory.at(-1)!.content).toMatch(/What actually happened/);
-    expect(store.state.ai_memory?.at(-1)?.content).toMatch(/not done/);
+    expect(store.state.ai_memory?.at(-1)?.content).toMatch(/nothing was changed/);
   });
   it("a self-check fixes a claim with the missing calls", async () => {
+    // set_goal_days is NOT offered for a bare time-of-day preference ("dont start the morning
+    // with aime" is a memory request), so the offered-tools filter drops it even when the
+    // self-check reply includes it; only the remember call lands.
     const { engine, store } = scripted([
       { calls: [], reply: "Saved to memory: no AIME in the morning." },
       { calls: [{ tool: "set_goal_days", args: { bucket: "AIME", days: null, windows: ["afternoon", "evening"] } },
         { tool: "remember", args: { kind: "profile", text: "Doesn't want AIME in the morning" } }], reply: "AIME is now afternoons and evenings only." },
     ]);
     await engine.run("dont start the morning with aime save that to memory");
-    expect(store.state.rules.goal_windows?.AIME).toEqual(["afternoon", "evening"]);
+    expect(store.state.rules.goal_windows?.AIME).toBeUndefined();
     expect(store.state.ai_notes?.some((n) => n.kind === "profile" && /AIME/.test(n.text))).toBe(true);
   });
   it("self-checks a turn that did one part and only claimed the other", async () => {
+    // set_goal_days is dropped by the offered-tools filter (see above), so the self-check
+    // still runs (plan_work backs the calendar claim, the memory claim is unbacked) and the
+    // essay lands, but no goal window is set.
     const { engine, store } = scripted([
       { calls: [{ tool: "plan_work", args: { items: [{ what: "English essay", minutes: 40 }], date: "2026-11-27" } }], reply: "Saved to memory: no AIME in the morning. Scheduled the essay." },
       { calls: [{ tool: "plan_work", args: { items: [{ what: "English essay", minutes: 40 }], date: "2026-11-27" } },
         { tool: "set_goal_days", args: { bucket: "AIME", days: null, windows: ["afternoon", "evening"] } }], reply: "AIME is afternoons and evenings now; the essay is on Friday." },
     ]);
     await engine.run("dont start the morning with aime save that to memory and add the english essay tomorrow");
-    expect(store.state.rules.goal_windows?.AIME).toEqual(["afternoon", "evening"]);
+    expect(store.state.rules.goal_windows?.AIME).toBeUndefined();
     expect(engine.lastTrace.join(" ")).toMatch(/Self-check/);
   });
   it("records a lesson when corrected and shows it in the next prompt", async () => {

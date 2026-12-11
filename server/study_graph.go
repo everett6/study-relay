@@ -214,6 +214,19 @@ func (g *StudyGraph) addEdge(e StudyGraphEdge) {
 		cur := &g.Edges[existingIdx]
 		if (e.Confidence == "EXTRACTED" && cur.Confidence != "EXTRACTED") || e.Score > cur.Score {
 			*cur = e
+			// Update matching entries in adj lists to remove stale pre-upgrade data
+			for i := range g.adj[srcIdx] {
+				entry := &g.adj[srcIdx][i]
+				if entry.other == dstIdx && entry.edge.Source == e.Source && entry.edge.Relation == e.Relation && entry.edge.Target == e.Target {
+					entry.edge = *cur
+				}
+			}
+			for i := range g.adj[dstIdx] {
+				entry := &g.adj[dstIdx][i]
+				if entry.other == srcIdx && entry.edge.Source == e.Source && entry.edge.Relation == e.Relation && entry.edge.Target == e.Target {
+					entry.edge = *cur
+				}
+			}
 		}
 		return
 	}

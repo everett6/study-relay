@@ -63,6 +63,26 @@ export function isPianoItem(item: { title: string; course?: string }): boolean {
   return /\bpiano\b/i.test(`${item.course ?? ""} ${item.title}`);
 }
 
+const DO_TODAY_RE = /\b(need\s+to\s+do|must\s+do|have\s+to\s+do|do\s+(?:this|it)|finish)\s+(?:this\s+|it\s+)?(?:today|tonight)\b/i;
+
+export function isDoTodayTask(t: Pick<Task, "do_today" | "due_at" | "title" | "description" | "priority">, now: Date): boolean {
+  const todayStr = fmtDate(now);
+  // Explicit "need to do today" phrasing always counts (even for a future-due task the
+  // student just phrased that way); low priority only suppresses the due-today shortcut below.
+  const phrased = DO_TODAY_RE.test(`${t.title} ${t.description ?? ""}`);
+  if (phrased) return true;
+  if (t.due_at) {
+    const dueDay = fmtDate(parseLocal(t.due_at));
+    if (dueDay < todayStr) return true; // overdue
+    if (dueDay === todayStr) return t.priority !== "low";
+    // Future due date: a stale do_today flag (auto-set on an earlier day, or left over
+    // after the due date moved out) must NOT force the task onto today. Only an
+    // explicit pin on a task with no due date (below) still forces today.
+    return false;
+  }
+  return !!t.do_today;
+}
+
 export function isThinkAcademyOrAIME(item: { bucket?: string; course?: string; title?: string }): boolean {
   if (item.bucket === "AIME" || item.course === "AIME") return true;
   return /\bthink\s*academy\b|\baime\b/i.test(`${item.course ?? ""} ${item.title ?? ""}`);
@@ -96,6 +116,28 @@ function splitAimeSessions(minutes: number, blockMin: number, minBlockMin: numbe
   return splitChunks(mins, Math.max(blockMin, 45), minBlockMin);
 }
 
+/** Piano time the planner must leave free: live piano events plus existing piano
+ *  blocks (the engine strips piano blocks out of plan() and re-adds them afterwards,
+ *  so without reserving them here new blocks would be planned on top of piano). */
+export function pianoBusySpans(r: Rules, events: CalEvent[], blocks: Block[], pianoTaskIds: ReadonlySet<string>, day: Date): [Date, Date][] {
+  const d0 = startOfDay(day), d1 = addDays(d0, 1), pad = Math.max(0, r.break_min) * 60000;
+  const out: [Date, Date][] = [];
+  for (const ev of events) {
+    if (ev.deleted_at || !isPianoItem(ev)) continue;
+    const s = parseLocal(ev.start), e = parseLocal(ev.end);
+    if (e <= d0 || s >= d1) continue;
+    out.push([new Date(s.getTime() - pad), new Date(e.getTime() + pad)]);
+  }
+  for (const b of blocks) {
+    if (b.deleted_at || b.status === "missed") continue;
+    if (!isPianoItem(b) && !(b.task_id && pianoTaskIds.has(b.task_id))) continue;
+    const s = parseLocal(b.start), e = parseLocal(b.end);
+    if (e <= d0 || s >= d1) continue;
+    out.push([new Date(s.getTime() - pad), new Date(e.getTime() + pad)]);
+  }
+  return out;
+}
+
 export const HIDDEN_HOLD_RE = /^((skipped|removed) block|late start)$/i;
 export function isHiddenHold(f: { kind: string; title: string }): boolean {
   return f.kind === "blackout" && HIDDEN_HOLD_RE.test(f.title.trim());
@@ -116,7 +158,7 @@ export function isRecommendationSpan(f: { kind: string }): boolean {
  *  planner caps it at midnight (it plans one calendar day at a time). */
 export const sleepMin = (r: Rules): number => { const m = hm(r.sleep_cutoff || "22:30"); return m < 12 * 60 ? 24 * 60 : m; };
 
-export function fixedSpans(r: Rules, day: Date, events: CalEvent[]): Fixed[] {
+export function fixedSpans(r: Rules, day: Date, events: CalEvent[], opts?: { includePiano?: boolean }): Fixed[] {
   const out: Fixed[] = [];
   const add = (kind: string, title: string, s: Date, e: Date) => { if (e > s) out.push({ kind, title, s, e }); };
   if (isSchoolDay(r, day)) {
@@ -131,7 +173,8 @@ export function fixedSpans(r: Rules, day: Date, events: CalEvent[]): Fixed[] {
   add("sleep", "Sleep (hard cutoff)", atMin(day, sleepMin(r)), atMin(day, 24 * 60));
   const d0 = startOfDay(day), d1 = addDays(d0, 1);
   for (const ev of events) {
-    if (isPianoItem(ev)) continue;
+    if (ev.deleted_at) continue; // tombstone: a deleted event protects no time
+    if (!opts?.includePiano && isPianoItem(ev)) continue;
     const s = parseLocal(ev.start), e = parseLocal(ev.end);
     if (e <= d0 || s >= d1) continue;
     if (ev.kind === "event" && r.event_prep_min > 0 && s >= d0)
@@ -155,16 +198,16 @@ export function studyWindow(r: Rules, day: Date): [Date, Date] {
 }
 
 function quietRanges(r: Rules, day: Date): [Date, Date][] {
-  const list = isSchoolDay(r, day) ? r.quiet_weekday : r.quiet_weekend;
+  const list = r.quiet_by_day?.[String(isoDow(day))] ?? (isSchoolDay(r, day) ? r.quiet_weekday : r.quiet_weekend);
   return list.map((x) => { const [a, b] = x.split("-"); return [atMin(day, hm(a)), atMin(day, hm(b))] as [Date, Date]; });
 }
 
 export function freeIntervals(r: Rules, day: Date, events: CalEvent[], busy: [Date, Date][], now?: Date,
-  opts?: { includeSoftBuffers?: boolean }): Interval[] {
+  opts?: { includeSoftBuffers?: boolean; includePiano?: boolean }): Interval[] {
   if ((r.rest_days ?? []).includes(isoDow(day))) return [];
   const [ws, we] = studyWindow(r, day);
   let pieces: [Date, Date][] = [[ws, we]];
-  const spans = fixedSpans(r, day, events).filter((f) => !isSlotHold(f) && !(opts?.includeSoftBuffers && isRecommendationSpan(f)));
+  const spans = fixedSpans(r, day, events, { includePiano: opts?.includePiano }).filter((f) => !isSlotHold(f) && !(opts?.includeSoftBuffers && isRecommendationSpan(f)));
   const blockers: [Date, Date][] = spans.map((f) => [f.s, f.e] as [Date, Date]).concat(busy);
   if (now && fmtDate(now) === fmtDate(day)) {
     const rounded = new Date(Math.ceil(now.getTime() / 300000) * 300000);
@@ -270,7 +313,7 @@ const effMinutes = (t: Task): number => t.human_minutes ?? t.estimated_minutes;
  *  course's next test. Null = it has stuck (or no day is left before the test). */
 export function nextReviewGap(st: State, now: Date, course: string, prev = 0, shaky = false): number | null {
   const gap = shaky || !prev ? 2 : Math.round(prev * 2.5);
-  const tests = st.tasks.filter((t) => t.status === "open" && t.category === "test" && t.course === course && t.due_at && parseLocal(t.due_at) > now);
+  const tests = st.tasks.filter((t) => !t.deleted_at && t.status === "open" && t.category === "test" && t.course === course && t.due_at && parseLocal(t.due_at) > now);
   const days = Math.min(...tests.map((t) => Math.round((startOfDay(parseLocal(t.due_at!)).getTime() - startOfDay(now).getTime()) / 864e5)));
   const capped = Math.min(gap, days - 1);
   return capped < 1 || gap > 35 ? null : capped;
@@ -279,12 +322,16 @@ export function nextReviewGap(st: State, now: Date, course: string, prev = 0, sh
 /** Spare time before the tightest deadline of the coming week: free time minus the work due by then. */
 export function cushion(st: State, now: Date, pace?: PaceFn): { minutes: number; task: Task } | null {
   const r = st.rules, end = addDays(startOfDay(now), 7);
-  const due = st.tasks.filter((t) => t.status === "open" && !isPianoItem(t) && t.due_at && parseLocal(t.due_at) > now && parseLocal(t.due_at) < end)
+  const due = st.tasks.filter((t) => !t.deleted_at && t.status === "open" && !isPianoItem(t) && t.due_at && parseLocal(t.due_at) > now && parseLocal(t.due_at) < end)
     .sort((a, b) => a.due_at!.localeCompare(b.due_at!));
   // a pinned task block already holds its time, so it leaves both the free time and the work
-  const pinned = st.blocks.filter((b) => b.status === "planned" && b.locked && parseLocal(b.end) > now);
+  const pinned = st.blocks.filter((b) => !b.deleted_at && b.status === "planned" && b.locked && parseLocal(b.end) > now);
   const spans = pinned.map((b) => [parseLocal(b.start), parseLocal(b.end)] as [Date, Date]);
-  const free = Array.from({ length: 7 }, (_, i) => freeIntervals(r, addDays(startOfDay(now), i), st.events, spans, now)).flat();
+  const pianoIds = new Set(st.tasks.filter(isPianoItem).map((t) => t.id));
+  const free = Array.from({ length: 7 }, (_, i) => {
+    const d = addDays(startOfDay(now), i);
+    return freeIntervals(r, d, st.events, spans.concat(pianoBusySpans(r, st.events, st.blocks, pianoIds, d)), now, { includePiano: true });
+  }).flat();
   let need = 0, best: { minutes: number; task: Task } | null = null;
   for (const t of due) {
     const held = pinned.filter((b) => b.task_id === t.id).reduce((n, b) => n + minutesBetween(parseLocal(b.start), parseLocal(b.end)), 0);
@@ -315,8 +362,8 @@ export function plan(state: State, now: Date,
   const dayKeys = days.map(fmtDate);
   const horizonEnd = addDays(today, horizon);
 
-  const pianoTaskIds = new Set(state.tasks.filter(isPianoItem).map((t) => t.id));
-  const taskById = new Map(state.tasks.map((t) => [t.id, t]));
+  const pianoTaskIds = new Set(state.tasks.filter((t) => !t.deleted_at && isPianoItem(t)).map((t) => t.id));
+  const taskById = new Map(state.tasks.filter((t) => !t.deleted_at).map((t) => [t.id, t]));
   // A future planned block only keeps its slot while its task still deserves the time: a task
   // that is gone, finished, dismissed or moved to classwork frees the slot — even a locked one.
   // Done blocks and time already past are always kept (history and the block under way).
@@ -325,13 +372,14 @@ export function plan(state: State, now: Date,
     const t = taskById.get(b.task_id);
     return !t || t.status !== "open" || t.work_mode === "classwork";
   };
-  const kept = state.blocks.filter((b) => !(b.task_id && pianoTaskIds.has(b.task_id)) && !staleHold(b)
+  const kept = state.blocks.filter((b) => !b.deleted_at && !(b.task_id && pianoTaskIds.has(b.task_id)) && !staleHold(b)
     && (b.status === "done" || b.locked || parseLocal(b.start) < now));
   const futureLocked = kept.filter((b) => b.status === "planned" && b.locked && parseLocal(b.start) >= now);
   const busy = new Map<string, [Date, Date][]>();
   const lockedTask = new Map<string, number>();
   const lockedBucketWeek = new Map<string, number>();
   const aimeDaysUsed = new Set<string>();
+  const tier1AimeDays = new Set<string>();
   const tier1AimeWeek = new Map<string, number>();
   for (const b of kept) {
     if (b.status === "missed") continue;
@@ -339,6 +387,7 @@ export function plan(state: State, now: Date,
     if (isThinkAcademyOrAIME(b) || (t && isThinkAcademyOrAIME(t))) {
       const s = parseLocal(b.start), e = parseLocal(b.end);
       aimeDaysUsed.add(b.date || fmtDate(s));
+      tier1AimeDays.add(b.date || fmtDate(s));
       if (b.kind === "task") {
         const wk = isoWeek(s);
         tier1AimeWeek.set(wk, (tier1AimeWeek.get(wk) ?? 0) + minutesBetween(s, e));
@@ -368,7 +417,8 @@ export function plan(state: State, now: Date,
   const focus = subjectFocus(state, now);
 
   const byDay = new Map<string, Interval[]>();
-  days.forEach((d, i) => byDay.set(dayKeys[i], freeIntervals(r, d, state.events, busy.get(dayKeys[i]) ?? [], now)));
+  days.forEach((d, i) => byDay.set(dayKeys[i], freeIntervals(r, d, state.events,
+    (busy.get(dayKeys[i]) ?? []).concat(pianoBusySpans(r, state.events, state.blocks, pianoTaskIds, d)), now, { includePiano: true })));
   if (opts.pace) for (const ivs of byDay.values()) for (const iv of ivs) iv.pace = opts.pace(iv.s, "Goal", r.block_min, "__buckets__");
   const pool = new Pool(byDay, r.break_min, r.min_block_min);
   const out: Block[] = [];
@@ -384,21 +434,24 @@ export function plan(state: State, now: Date,
     for (const hb of r.habits ?? []) {
       const on = hb.days?.length ? hb.days.includes(dow) : !(r.rest_days ?? []).includes(dow);
       if (!on || hb.minutes < 5 || skipped(r, key, hb.id) || kept.some((b) => b.habit === hb.id && b.date === key && b.status !== "missed")) continue;
-      const got = (hb.start && /^\d{2}:\d{2}$/.test(hb.start) ? pool.takeAt(key, parseLocal(`${key}T${hb.start}`), hb.minutes) : null)
-        ?? pool.take([key], hb.minutes, null, null);
+      const hbGoalDays = hb.bucket ? r.goal_days?.[hb.bucket] : undefined;
+      if (hbGoalDays?.length && !hbGoalDays.includes(dow)) continue;
+      const fixedStart = hb.start && /^\d{2}:\d{2}$/.test(hb.start) ? pool.takeAt(key, parseLocal(`${key}T${hb.start}`), hb.minutes) : null;
+      const got = fixedStart ?? pool.take([key], hb.minutes, null, null, false, hb.bucket ? r.goal_windows?.[hb.bucket] : undefined);
       if (!got) continue;
       emit(got.s, got.e, got.quiet, { kind: "bucket", habit: hb.id, bucket: hb.bucket || SCHOOL, title: hb.title, load: 2 });
     }
   }
 
   // ---------------------------------------------------------------- Tier 1
+  const todayStr = fmtDate(now);
   const urgentCut = new Date(now.getTime() + r.preclear_hours * 3600000);
   // deadline = when the planner wants it done (high priority pulls it forward); hard = the real
   // pre-clear/due time (null = no due date), which alone decides whether work is at risk
-  type Req = { t: Task; mins: number; deadline: Date; hard: Date | null; due: Date | null; urgent: boolean; preclear: boolean; late: boolean };
+  type Req = { t: Task; mins: number; deadline: Date; hard: Date | null; due: Date | null; urgent: boolean; preclear: boolean; late: boolean; mustToday: boolean };
   const reqs: Req[] = [];
   for (const t of state.tasks) {
-    if (isPianoItem(t)) continue;
+    if (t.deleted_at || isPianoItem(t)) continue;
     if (t.status !== "open" || t.work_mode === "classwork") continue;
     let mins = effMinutes(t) - t.logged_minutes - (lockedTask.get(t.id) ?? 0);
     if (opts.pace && t.human_minutes == null) mins = Math.round((mins * opts.pace(now, t.task_type, mins, t.course)) / 5) * 5;
@@ -408,18 +461,22 @@ export function plan(state: State, now: Date,
     const due = t.due_at ? parseLocal(t.due_at) : null;
     let pre = t.preclear_by ? parseLocal(t.preclear_by) : null;
     if (pre && pre <= now) pre = null;
-    let deadline = pre ?? due ?? horizonEnd;
+    const mondayAimeFinish = isoDow(now) === 1 && isThinkAcademyOrAIME(t)
+      && /\baime\b/i.test(r.day_focus?.["1"] ?? "")
+      && !!due && due > now && due <= addDays(today, 3);
+    const mustToday = isDoTodayTask(t, now) || mondayAimeFinish;
+    let deadline = mustToday ? atMin(today, 23 * 60 + 59) : (pre ?? due ?? horizonEnd);
     let late = false;
-    if (deadline <= now) { deadline = horizonEnd; late = true; }
-    const hard = late ? null : pre ?? due;
+    if (!mustToday && deadline <= now) { deadline = horizonEnd; late = true; }
+    const hard = mustToday ? atMin(today, 23 * 60 + 59) : (late ? null : pre ?? due);
     // High priority pulls work forward; low priority waits until closer to the deadline.
-    if (t.priority === "high" && deadline > now) {
+    if (!mustToday && t.priority === "high" && deadline > now) {
       const pulled = new Date(now.getTime() + Math.min(2 * 24 * 3600000, (deadline.getTime() - now.getTime()) / 2));
       if (pulled < deadline) deadline = pulled;
-    } else if (t.priority === "low" && due && due > now) {
+    } else if (!mustToday && t.priority === "low" && due && due > now) {
       deadline = due;
     }
-    reqs.push({ t, mins, deadline, hard, due, urgent: late || !!pre || deadline <= urgentCut, preclear: !!pre, late });
+    reqs.push({ t, mins, deadline, hard, due, urgent: mustToday || late || !!pre || deadline <= urgentCut, preclear: !!pre, late, mustToday });
   }
   const tier1Day = new Map<string, number>(), taskDay = new Map<string, number>();
   for (const b of kept) {
@@ -429,49 +486,116 @@ export function plan(state: State, now: Date,
   }
   const between = (a: Date, b: Date) => dayKeys.filter((_k, i) => days[i] >= startOfDay(a) && days[i] <= startOfDay(b));
 
-  const placeTask = ({ t, mins, deadline, hard, due, urgent, preclear, late }: Req) => {
+  // Reserve time on days with an active weekly focus / AIME review / Sunday half-AIME rule so
+  // non-urgent Tier 1 homework spreads around dedicated goals instead of starving them.
+  const sunAimeCap = new Map<string, number>();
+  const wkNowFocus = isoWeek(now);
+  const bucketRemWeek = (key: string) => {
+    const b = state.buckets.find((x) => x.key === key && x.target_hours > 0);
+    if (!b) return 0;
+    return Math.max(0, Math.round((b.target_hours * 60 * t2) / 5) * 5
+      - (b.week === wkNowFocus ? b.logged_minutes : 0)
+      - (lockedBucketWeek.get(`${key}|${wkNowFocus}`) ?? 0));
+  };
+  const friHasAimeReview = /\baime\b/i.test(r.day_focus?.["5"] ?? "") && /\breview\b/i.test(r.day_focus?.["5"] ?? "");
+  const sunHasAimeHalf = /\baime\b/i.test(r.day_focus?.["7"] ?? "") && /\bhalf\b/i.test(r.day_focus?.["7"] ?? "");
+  const thuDual = (r.goal_days?.PHYSICS?.includes(4) ?? false) && (r.goal_days?.RESEARCH?.includes(4) ?? false);
+  const satHasProj = /\bproject\b/i.test(r.day_focus?.["6"] ?? "") && (r.goal_days?.RESEARCH?.includes(6) ?? false);
+  const aimeRemWeek = bucketRemWeek("AIME");
+  const physRemWeek = bucketRemWeek("PHYSICS");
+  const resRemWeek = bucketRemWeek("RESEARCH");
+  const usaRemWeek = bucketRemWeek("USAAIO");
+  for (const [i, k] of dayKeys.entries()) {
+    const dow = isoDow(days[i]);
+    const budget = Math.min(pool.capacity(k), studyCap(r, k, dailyCap));
+    let reserve = 0;
+    if (dow === 7 && sunHasAimeHalf && aimeRemWeek >= r.min_block_min) {
+      reserve = Math.min(aimeRemWeek, Math.floor((budget * 0.5) / 5) * 5);
+    } else if ((dow === 5 && friHasAimeReview || dow === 3 && /\baime\b/i.test(r.day_focus?.["3"] ?? "")) && aimeRemWeek >= r.min_block_min) {
+      reserve = Math.min(aimeRemWeek, r.block_min);
+    } else if (dow === 4 && thuDual && (physRemWeek >= r.min_block_min || resRemWeek >= r.min_block_min)) {
+      const want = (physRemWeek >= r.min_block_min ? r.block_min : 0) + (resRemWeek >= r.min_block_min ? r.block_min : 0);
+      reserve = Math.min(want, Math.floor((budget * 0.55) / 5) * 5);
+    } else if (dow === 6 && satHasProj && resRemWeek >= r.min_block_min) {
+      reserve = Math.min(resRemWeek, r.block_min);
+    } else if (dow === 1 && /\busaaio\b/i.test(r.day_focus?.["1"] ?? "") && usaRemWeek >= r.min_block_min) {
+      reserve = Math.min(usaRemWeek, r.block_min);
+    } else if (dow === 2 && /\bphysics\b/i.test(r.day_focus?.["2"] ?? "") && physRemWeek >= r.min_block_min) {
+      reserve = Math.min(physRemWeek, r.block_min);
+    }
+    if (reserve > 0 && budget - reserve >= r.min_block_min) sunAimeCap.set(k, budget - reserve);
+  }
+
+  // Goal restrictions for Tier-1: a Think Academy/AIME task counts toward the AIME goal, so
+  // goal_days/goal_windows["AIME"] bind it; other tasks have no bucket goal. Deadlines/sleep
+  // still win as a last resort (mustToday/late/overdue) so due work is never dropped for a window.
+  const goalKeyForTask = (t: Task): string | null => (isThinkAcademyOrAIME(t) ? "AIME" : null);
+  const goalDayOk = (t: Task, d: string): boolean => {
+    const k = goalKeyForTask(t);
+    if (!k) return true;
+    const allowed = r.goal_days?.[k];
+    return !allowed?.length || allowed.includes(isoDow(parseLocal(`${d}T12:00:00`)));
+  };
+  const goalWindowsFor = (t: Task) => { const k = goalKeyForTask(t); return k ? r.goal_windows?.[k] : undefined; };
+
+  const placeTask = ({ t, mins, deadline, hard, due, urgent, preclear, late, mustToday }: Req) => {
     const isAimeTask = isThinkAcademyOrAIME(t);
-    const isAimeHw = isAimeTask && mins >= 50;
+    const isAimeHw = isAimeTask && mins >= 50 && !mustToday;
     const chunks = isAimeHw ? splitAimeSessions(mins, r.block_min, r.min_block_min) : splitChunks(mins, r.block_min, r.min_block_min);
     const weak = focusFor(focus, t.course)?.level === "focus";
     // a review waits until the day before it is due; a test gets one block a day, over more days
     const test = t.category === "test";
-    const first = isAimeHw ? addDays(startOfDay(deadline), -Math.max(4, chunks.length * 2 + 1))
+    const first = mustToday ? today
+      : isAimeHw ? addDays(startOfDay(deadline), -Math.max(4, chunks.length * 2 + 1))
       : t.review_gap && !late ? addDays(startOfDay(deadline), t.review_gap > 1 ? -1 : 0) : urgent ? today : t.category && MULTI_DAY.has(t.category)
       ? addDays(startOfDay(deadline), -((test ? chunks.length : Math.ceil(chunks.length / 2)) + 1 + (weak ? 1 : 0)))
       : addDays(startOfDay(deadline), weak ? -4 : -3);
-    const window = between(first < today ? today : first, deadline);
+    const window = mustToday ? [todayStr] : between(first < today ? today : first, deadline);
     const prefer = t.cognitive_load >= 4 || weak ? true : (urgent ? null : false);
     let unplaced = 0;
     const title = t.course ? `${t.course}: ${t.title}` : t.title;
     const takeFromPool = (daysPool: string[], c: number, dl: Date, useCaps: boolean, requireFull = false) => {
       if (!daysPool.length) return null;
       let g = null;
+      const sunMax = (d: string) => sunAimeCap.get(d);
+      const underSun = (d: string) => { const m = sunMax(d); return m == null || (tier1Day.get(d) ?? 0) + c <= m; };
+      const wins = goalWindowsFor(t);
+      // Tier-1 fallbacks (cap / light-day / any-day) must not silently escape goal_days;
+      // goal_windows are passed to Pool.take so a block only lands inside an allowed window.
+      const inGoal = daysPool.filter((d) => goalDayOk(t, d));
+      const goalEscapeOk = mustToday || late; // real deadline pressure beats a standing goal day
+      const poolDays = goalEscapeOk ? daysPool : inGoal;
       if (useCaps) {
-        const spread = isAimeHw ? daysPool : daysPool.filter((d) => !MULTI_DAY.has(t.category) || (taskDay.get(`${t.id}|${d}`) ?? 0) < (test ? 1 : 2) * r.block_min);
-        g = pool.take(spread.filter((d) => (tier1Day.get(d) ?? 0) + c <= studyCap(r, d, dailyCap)), c, dl, prefer, false, undefined, requireFull);
-        // a second sitting on the same day is worth less than a slightly fuller day (unless the student set that limit)
-        if (test) g ??= pool.take(spread.filter((d) => r.day_caps?.[d] == null || (tier1Day.get(d) ?? 0) + c <= r.day_caps[d]), c, dl, prefer, false, undefined, requireFull);
+        const spread = isAimeHw ? poolDays : poolDays.filter((d) => !MULTI_DAY.has(t.category) || (taskDay.get(`${t.id}|${d}`) ?? 0) < (test ? 1 : 2) * r.block_min);
+        g = pool.take(spread.filter((d) => underSun(d) && (tier1Day.get(d) ?? 0) + c <= studyCap(r, d, dailyCap)), c, dl, prefer, false, wins, requireFull);
+        if (test) g ??= pool.take(spread.filter((d) => underSun(d) && (r.day_caps?.[d] == null || (tier1Day.get(d) ?? 0) + c <= r.day_caps[d])), c, dl, prefer, false, wins, requireFull);
+      }
+      if (!mustToday && !urgent) {
+        g ??= pool.take(poolDays.filter(underSun), c, dl, prefer, false, wins, requireFull);
       }
       // a day the student asked to keep light takes extra work only when nowhere else can
-      g ??= pool.take(daysPool.filter((d) => r.day_caps?.[d] == null || (tier1Day.get(d) ?? 0) + c <= r.day_caps[d]), c, dl, prefer, false, undefined, requireFull);
-      g ??= pool.take(daysPool, c, dl, prefer, false, undefined, requireFull);
+      g ??= pool.take(poolDays.filter((d) => r.day_caps?.[d] == null || (tier1Day.get(d) ?? 0) + c <= r.day_caps[d]), c, dl, prefer, false, wins, requireFull);
+      g ??= pool.take(poolDays, c, dl, prefer, false, wins, requireFull);
+      // Last resort only under deadline pressure: nearest in-goal-day slot ignoring windows,
+      // then (mustToday/late only) any day. Never silently outside goal_days otherwise.
+      if (!g && !goalEscapeOk) g = pool.take(inGoal, c, dl, prefer, false, undefined, requireFull);
+      if (!g && goalEscapeOk) g = pool.take(daysPool, c, dl, prefer, false, undefined, requireFull);
       return g;
     };
     const put = (c: number, win: string[], dl: Date, useCaps: boolean): boolean => {
       let got = null;
       if (isAimeHw) {
+        // >=1 day gap is a hard rule for Think Academy/AIME sessions: try a >=2-day gap
+        // first, then distinct days (>=1-day gap). NEVER stack two sittings on one day —
+        // unplaced minutes surface as at-risk/shortfall instead of a same-day fallback.
+        // (A task already due today arrives here with mustToday/late, and its chunks are
+        // placed by the must-today path below / reported at-risk if they cannot fit spaced.)
         const spaced = win.filter((d) => aimeGapOk(d, aimeDaysUsed, 2));
         const distinct = win.filter((d) => aimeGapOk(d, aimeDaysUsed, 1));
-        const notThisTaskDay = win.filter((d) => (taskDay.get(`${t.id}|${d}`) ?? 0) === 0);
-        const allowSameDay = fmtDate(dl) === fmtDate(now) || late;
         got = takeFromPool(spaced, c, dl, useCaps, true)
           ?? takeFromPool(spaced, c, dl, useCaps, false)
           ?? takeFromPool(distinct, c, dl, useCaps, true)
-          ?? takeFromPool(distinct, c, dl, useCaps, false)
-          ?? takeFromPool(notThisTaskDay, c, dl, useCaps, true)
-          ?? takeFromPool(notThisTaskDay, c, dl, useCaps, false)
-          ?? (allowSameDay ? (takeFromPool(win, c, dl, useCaps, true) ?? takeFromPool(win, c, dl, useCaps, false)) : null);
+          ?? takeFromPool(distinct, c, dl, useCaps, false);
       } else {
         got = takeFromPool(win, c, dl, useCaps, false);
       }
@@ -483,6 +607,7 @@ export function plan(state: State, now: Date,
       taskDay.set(`${t.id}|${d}`, (taskDay.get(`${t.id}|${d}`) ?? 0) + dur);
       if (isAimeTask) {
         aimeDaysUsed.add(d);
+        tier1AimeDays.add(d);
         const wk = isoWeek(got.s);
         tier1AimeWeek.set(wk, (tier1AimeWeek.get(wk) ?? 0) + dur);
       }
@@ -490,16 +615,56 @@ export function plan(state: State, now: Date,
       return true;
     };
     while (chunks.length) { const c = chunks.shift()!; if (!put(c, window, deadline, !urgent)) unplaced += c; }
+    // For "must do today" tasks that still have minutes unplaced, squeeze into today's soft buffers
+    // (dinner / after-school decompress / event prep / quiet rules) without touching school, events, or sleep.
+    if (mustToday && unplaced > 0 && !(isAimeHw && aimeDaysUsed.has(todayStr))) {
+      const todayBusy = kept.concat(out)
+        .filter((b) => b.date === todayStr && b.status !== "missed")
+        .map((b) => {
+          const s = parseLocal(b.start), e = parseLocal(b.end);
+          return [s, new Date(e.getTime() + r.break_min * 60000)] as [Date, Date];
+        });
+      const softToday = freeIntervals(r, today, state.events, todayBusy, now, { includeSoftBuffers: true });
+      const softPool = new Pool(new Map([[todayStr, softToday]]), r.break_min, r.min_block_min);
+      const remChunks = splitChunks(unplaced, r.block_min, r.min_block_min);
+      unplaced = 0;
+      while (remChunks.length) {
+        const c = remChunks.shift()!;
+        const got = softPool.take([todayStr], c, deadline, null, false, undefined, false);
+        if (!got) { unplaced += c; continue; }
+        const dur = minutesBetween(got.s, got.e);
+        if (dur < c) remChunks.unshift(c - dur);
+        tier1Day.set(todayStr, (tier1Day.get(todayStr) ?? 0) + dur);
+        taskDay.set(`${t.id}|${todayStr}`, (taskDay.get(`${t.id}|${todayStr}`) ?? 0) + dur);
+        if (isAimeTask) {
+          aimeDaysUsed.add(todayStr);
+          tier1AimeDays.add(todayStr);
+          const wk = isoWeek(got.s);
+          tier1AimeWeek.set(wk, (tier1AimeWeek.get(wk) ?? 0) + dur);
+        }
+        // Keep pool synchronized for any subsequent tasks on today
+        const beforeToday = pool.byDay.get(todayStr) ?? [];
+        const bEnd = new Date(got.e.getTime() + r.break_min * 60000);
+        pool.byDay.set(todayStr, beforeToday.flatMap((iv) => {
+          if (bEnd <= iv.s || got.s >= iv.e) return [iv];
+          const parts: Interval[] = [];
+          if (got.s > iv.s) parts.push({ ...iv, e: new Date(got.s.getTime() - r.break_min * 60000) });
+          if (bEnd < iv.e) parts.push({ ...iv, s: bEnd });
+          return parts;
+        }).filter((iv) => minutesBetween(iv.s, iv.e) >= r.min_block_min));
+        emit(got.s, got.e, got.quiet, { kind: "task", task_id: t.id, bucket: SCHOOL, title, load: t.cognitive_load });
+      }
+    }
     // a pulled-forward (high priority) or no-due-date deadline is only a wish: what did not fit
     // before it still has until the real deadline (or the end of the horizon)
     const real = hard ?? horizonEnd;
-    if (unplaced && real > deadline) {
+    if (!mustToday && unplaced && real > deadline) {
       const spill = splitChunks(unplaced, r.block_min, r.min_block_min);
       unplaced = 0;
       chunks.push(...spill);
       while (chunks.length) { const c = chunks.shift()!; if (!put(c, between(today, real), real, true)) unplaced += c; }
     }
-    if (unplaced && preclear && due && due > deadline) {
+    if (!mustToday && unplaced && preclear && due && due > deadline) {
       const moved = unplaced; unplaced = 0;
       const spill = splitChunks(moved, r.block_min, r.min_block_min);
       chunks.push(...spill);
@@ -509,14 +674,15 @@ export function plan(state: State, now: Date,
     }
     // work for deadlines past the horizon is planned later as days roll into view: not at risk
     // and a task with no due date is never "at risk" (overdue work still is)
-    if (unplaced && (late || (hard != null && hard <= horizonEnd))) atRisk.push({ task_id: t.id, title: t.title, minutes: unplaced,
-      reason: "not enough free time before the deadline (sleep and buffers are protected)" });
+    if (unplaced && (mustToday || late || (hard != null && hard <= horizonEnd))) atRisk.push({ task_id: t.id, title: t.title, minutes: unplaced,
+      reason: mustToday ? "not enough free time today before sleep cutoff" : "not enough free time before the deadline (sleep and buffers are protected)" });
   };
   // earliest deadline first (keeps everything feasible); within the same day the priority matrix
   // (urgent x important, plus quick wins) decides who gets the better slots
   const prio = new Map(reqs.map((x) => [x.t.id, priorityScore(taskSignals(x.t, state, now))]));
   const dayOf = (d: Date) => fmtDate(d);
-  const byMatrix = (a: Req, b: Req) => dayOf(a.deadline).localeCompare(dayOf(b.deadline))
+  const byMatrix = (a: Req, b: Req) => Number(!a.mustToday) - Number(!b.mustToday)
+    || dayOf(a.deadline).localeCompare(dayOf(b.deadline))
     || (prio.get(b.t.id)! - prio.get(a.t.id)!) || a.deadline.getTime() - b.deadline.getTime();
   reqs.filter((x) => x.urgent).sort((a, b) => byMatrix(a, b) || b.t.cognitive_load - a.t.cognitive_load).forEach(placeTask);
   reqs.filter((x) => !x.urgent).sort(byMatrix).forEach(placeTask);
@@ -536,7 +702,7 @@ export function plan(state: State, now: Date,
     for (const d of all) {
       const k = fmtDate(d);
       caps.set(k, d < today ? 0 : byDay.has(k) ? pool.capacity(k)
-        : freeIntervals(r, d, state.events, []).reduce((a, iv) => a + minutesBetween(iv.s, iv.e), 0));
+        : freeIntervals(r, d, state.events, pianoBusySpans(r, state.events, state.blocks, pianoTaskIds, d), undefined, { includePiano: true }).reduce((a, iv) => a + minutesBetween(iv.s, iv.e), 0));
     }
     const queue = new Map<string, { b: (typeof buckets)[number]; c: number }[]>();
     const sessions: { b: (typeof buckets)[number]; cs: number[] }[] = [];
@@ -575,8 +741,20 @@ export function plan(state: State, now: Date,
       if (ses.b.key === "AIME") aimeDaysUsed.add(k);
       (queue.get(k) ?? queue.set(k, []).get(k)!).push(...ses.cs.map((c) => ({ b: ses.b, c })));
     };
-    const pickDay = (ses: (typeof sessions)[number]) => {
-      const fits = (k: string) => usedTime.get(k)! + span(ses) <= caps.get(k)! && study(ses) <= capLeft(k, ses.b.key);
+    const pickDay = (ses: (typeof sessions)[number], pass: number) => {
+      const fits = (k: string) => {
+        if (usedTime.get(k)! + span(ses) > caps.get(k)! || study(ses) > capLeft(k, ses.b.key)) return false;
+        const dow = isoDow(parseLocal(`${k}T12:00:00`));
+        // On Thursday (or any day shared by Physics + Project in goal_days), split pass 1 evenly so both goals get room.
+        if (pass === 1 && dow === 4 && (r.goal_days?.PHYSICS?.includes(4) ?? false) && (r.goal_days?.RESEARCH?.includes(4) ?? false)
+          && (ses.b.key === "PHYSICS" || ses.b.key === "RESEARCH")) {
+          const dayRoom = Math.min(caps.get(k)!, Math.max(0, studyCap(r, k, dailyCap) - (tier1Day.get(k) ?? 0)));
+          const shareLimit = Math.max(r.min_block_min, Math.floor((dayRoom * 0.55) / 5) * 5);
+          const alreadyThisGoal = (queue.get(k) ?? []).filter((q) => q.b.key === ses.b.key).reduce((s, q) => s + q.c, 0);
+          if (alreadyThisGoal + study(ses) > shareLimit) return false;
+        }
+        return true;
+      };
       const load = (k: string) => usedTime.get(k)! / Math.max(1, caps.get(k)!);
       const allowed = r.goal_days?.[ses.b.key];
       const okDay = (k: string) => !skipped(r, k, ses.b.key) &&
@@ -584,10 +762,12 @@ export function plan(state: State, now: Date,
       const pick = (ok: (k: string) => boolean) =>
         elig.filter((k) => okDay(k) && fits(k) && ok(k)).sort((a, z) => load(a) - load(z) || a.localeCompare(z))[0];
       if (ses.b.key === "AIME") {
+        // Hard spacing: never on a day already used by any AIME/Think Academy sitting
+        // (Tier-1 days are seeded into aimeDaysUsed); prefer >=2-day gaps, then >=1-day.
         return pick((d) => aimeGapOk(d, aimeDaysUsed, 2) && subj.get(d)!.size < maxSubj(d))
           ?? pick((d) => aimeGapOk(d, aimeDaysUsed, 2))
-          ?? pick((d) => !aimeDaysUsed.has(d) && subj.get(d)!.size < maxSubj(d))
-          ?? pick((d) => !aimeDaysUsed.has(d));
+          ?? pick((d) => aimeGapOk(d, aimeDaysUsed, 1) && subj.get(d)!.size < maxSubj(d))
+          ?? pick((d) => aimeGapOk(d, aimeDaysUsed, 1));
       }
       return pick((d) => !subj.get(d)!.has(ses.b.key) && subj.get(d)!.size < maxSubj(d))
         ?? pick((d) => subj.get(d)!.has(ses.b.key) || subj.get(d)!.size < maxSubj(d))
@@ -596,12 +776,12 @@ export function plan(state: State, now: Date,
     // pass 1: whole sittings (up to two blocks); pass 2: what did not fit, one block at a time
     const singles: typeof sessions = [];
     for (const ses of byRound(sessions)) {
-      const k = pickDay(ses);
+      const k = pickDay(ses, 1);
       if (k) place(ses, k);
       else for (const c of ses.cs) { const one = { b: ses.b, cs: [c] }; rank.set(one, rank.get(ses)!); singles.push(one); }
     }
     for (const ses of byRound(singles)) {
-      const k = pickDay(ses);
+      const k = pickDay(ses, 2);
       if (k) place(ses, k);
       else shortfall[ses.b.key] = (shortfall[ses.b.key] ?? 0) + study(ses);
     }
@@ -621,19 +801,38 @@ export function plan(state: State, now: Date,
         .flat();
       for (const item of ordered) {
         const { b, c } = item;
-        if (skipped(r, k, b.key) || (b.key === "AIME" && !fromQueue.has(item) && aimeDaysUsed.has(k))) { carry.push({ b, c }); continue; }
+        if (skipped(r, k, b.key)) { carry.push({ b, c }); continue; }
+        // Carry-over must respect goal_days too (the queue day was picked with them, but a
+        // carried item lands on later days): never spill onto a disallowed weekday.
+        const allowedDays = r.goal_days?.[b.key];
+        if (allowedDays?.length && !allowedDays.includes(isoDow(parseLocal(`${k}T12:00:00`)))) { carry.push({ b, c }); continue; }
+        // AIME spacing in carry-over: items queued for exactly this day were already
+        // spacing-validated when the day was picked, so they emit. A carried item may
+        // not land on a Tier-1 AIME day or within 1 day of any AIME day already emitted
+        // this week (tier1AimeDays + aimeDaysUsed as updated by emitted Tier-2 blocks).
+        if (b.key === "AIME" && !fromQueue.has(item) && !aimeGapOk(k, tier1AimeDays, 1)) { carry.push({ b, c }); continue; }
+        if (b.key === "AIME" && !fromQueue.has(item) && aimeDaysUsed.has(k)) { carry.push({ b, c }); continue; }
         let left = c;
         while (left >= r.min_block_min) {
           const usedToday = tier1Day.get(k) ?? 0;
           const roomToday = studyCap(r, k, dailyCap) + (b.key.startsWith("REVIEW:") ? r.block_min : 0) - usedToday;
           if (roomToday < r.min_block_min) break;
-          const got = pool.take([k], Math.min(left, roomToday), null, b.load >= 4, !!opts.pace, r.goal_windows?.[b.key]);
+          // Prefer an in-goal-window slot; only if none fits today, take the day's slot
+          // (carry-over is already past its queued day, so don't lose it entirely) — but
+          // never on a disallowed goal day (guarded above).
+          const got = pool.take([k], Math.min(left, roomToday), null, b.load >= 4, !!opts.pace, r.goal_windows?.[b.key])
+            ?? pool.take([k], Math.min(left, roomToday), null, b.load >= 4, !!opts.pace, undefined);
           if (!got) break;
           const placed = minutesBetween(got.s, got.e);
           left -= placed;
           tier1Day.set(k, usedToday + placed);
           if (b.key === "AIME") aimeDaysUsed.add(k);
-          emit(got.s, got.e, got.quiet, { kind: "bucket", bucket: b.key.startsWith("REVIEW:") ? SCHOOL : b.key, title: b.name, load: b.load });
+          const dow = String(isoDow(got.s));
+          const focusHint = r.day_focus?.[dow] ?? "";
+          let blockTitle = b.name;
+          if (b.key === "AIME" && /\breview\b/i.test(focusHint)) blockTitle = "AIME Review";
+          else if (b.key === "RESEARCH" && /\bproject\b/i.test(focusHint)) blockTitle = "Synopsys Project";
+          emit(got.s, got.e, got.quiet, { kind: "bucket", bucket: b.key.startsWith("REVIEW:") ? SCHOOL : b.key, title: blockTitle, load: b.load });
         }
         if (left >= r.min_block_min) carry.push({ b, c: left });
       }
@@ -649,6 +848,7 @@ export function plan(state: State, now: Date,
 
 /** Validate a manual edit against protected time. Returns an error message or null. */
 export function validateBlock(r: Rules, events: CalEvent[], start: string, end: string): string | null {
+  events = events.filter((e) => !e.deleted_at);
   const s = parseLocal(start), e = parseLocal(end);
   if (e <= s || fmtDate(s) !== fmtDate(e)) return "block must start and end on the same day";
   const [ws, we] = studyWindow(r, s);

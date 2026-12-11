@@ -31,12 +31,12 @@ const remainingMin = (t: Task) => Math.max(0, (t.human_minutes ?? t.estimated_mi
 
 /** Raw 0..1 signals for one task. */
 export function taskSignals(t: Task, state: Pick<State, "tasks" | "grades" | "flags">, now: Date): Signals {
-  // urgency: overdue = 1, then it falls off over two weeks (half-way at 3 days; "urgent" = due within ~3.5 days)
-  let urgency = 0.05;
+  // urgency: do_today or overdue = 1, then it falls off over two weeks (half-way at 3 days; "urgent" = due within ~3.5 days)
+  let urgency = t.do_today ? 1 : 0.05;
   const due = t.due_at ? parseLocal(t.due_at) : null;
   const pre = t.preclear_by ? parseLocal(t.preclear_by) : null;
   const dl = pre && pre > now ? pre : due;
-  if (dl) {
+  if (!t.do_today && dl) {
     const h = (dl.getTime() - now.getTime()) / 3600000;
     // a malformed date gives NaN, which would poison the sort; treat it as "no deadline"
     if (Number.isFinite(h)) urgency = h <= 0 ? 1 : Math.max(0.1, clamp(1 / (1 + h / 72)));
@@ -58,8 +58,187 @@ export function taskSignals(t: Task, state: Pick<State, "tasks" | "grades" | "fl
   return { urgency, importance, effort, impact };
 }
 
-export function quadrant(s: Signals): Quadrant {
-  const u = s.urgency >= 0.45, i = s.importance >= 0.5;
+export interface MatrixWeights {
+  urgency: number;
+  importance: number;
+  quickWin: number;
+}
+
+export interface MatrixRankOptions {
+  tasks?: Task[];
+  urgencyCutoff?: number;
+  importanceCutoff?: number;
+  weights?: MatrixWeights;
+}
+
+export const DEFAULT_MATRIX_WEIGHTS: MatrixWeights = { urgency: 0.45, importance: 0.4, quickWin: 0.15 };
+
+/** Remaining minutes for a task (estimate minus logged, never negative). */
+export function taskRemainingMinutes(t: Task): number {
+  return remainingMin(t);
+}
+
+// ---------------------------------------------------------------- preset weight profiles
+
+export type MatrixPresetId = "balanced" | "exam-cram" | "deep-work" | "quick-wins";
+
+export interface MatrixPreset {
+  id: MatrixPresetId;
+  label: string;
+  hint: string;
+  weights: MatrixWeights;
+  urgencyCutoff: number;
+  importanceCutoff: number;
+}
+
+/** One-click tuner profiles. Weights should sum to ~1; cutoffs move the quadrant lines too. */
+export const MATRIX_PRESETS: MatrixPreset[] = [
+  {
+    id: "balanced",
+    label: "Balanced",
+    hint: "Default blend of deadlines, grade impact and quick wins",
+    weights: { ...DEFAULT_MATRIX_WEIGHTS },
+    urgencyCutoff: 0.45,
+    importanceCutoff: 0.5,
+  },
+  {
+    id: "exam-cram",
+    label: "Exam Cram",
+    hint: "Deadlines dominate — surface everything due soon",
+    weights: { urgency: 0.65, importance: 0.25, quickWin: 0.1 },
+    urgencyCutoff: 0.4,
+    importanceCutoff: 0.45,
+  },
+  {
+    id: "deep-work",
+    label: "Deep Work",
+    hint: "Grade impact dominates — protect long, important work",
+    weights: { urgency: 0.25, importance: 0.6, quickWin: 0.15 },
+    urgencyCutoff: 0.55,
+    importanceCutoff: 0.4,
+  },
+  {
+    id: "quick-wins",
+    label: "Quick Wins",
+    hint: "Boost short, high-value tasks you can clear fast",
+    weights: { urgency: 0.35, importance: 0.25, quickWin: 0.4 },
+    urgencyCutoff: 0.45,
+    importanceCutoff: 0.5,
+  },
+];
+
+export function presetById(id: string): MatrixPreset | undefined {
+  return MATRIX_PRESETS.find((p) => p.id === id);
+}
+
+const weightsClose = (a: MatrixWeights, b: MatrixWeights, eps = 0.001) =>
+  Math.abs(a.urgency - b.urgency) <= eps && Math.abs(a.importance - b.importance) <= eps && Math.abs(a.quickWin - b.quickWin) <= eps;
+
+/** The preset matching the current tuner settings, or null when the user has customized ("Custom"). */
+export function activePresetId(weights: MatrixWeights, urgencyCutoff: number, importanceCutoff: number): MatrixPresetId | null {
+  const hit = MATRIX_PRESETS.find(
+    (p) => weightsClose(p.weights, weights) && Math.abs(p.urgencyCutoff - urgencyCutoff) <= 0.001 && Math.abs(p.importanceCutoff - importanceCutoff) <= 0.001,
+  );
+  return hit?.id ?? null;
+}
+
+// ---------------------------------------------------------------- quadrant capacity / stats
+
+export interface QuadrantStat {
+  quadrant: Quadrant;
+  count: number;
+  minutes: number;
+}
+
+export interface QuadrantCapacity {
+  perQuadrant: Record<Quadrant, QuadrantStat>;
+  totalMinutes: number;
+  /** Remaining minutes in the "Do now" quadrant. */
+  doNowMinutes: number;
+  freeTodayMinutes: number;
+  /** freeTodayMinutes - doNowMinutes (negative when overloaded). */
+  remainingFreeMinutes: number;
+  /** How much Do-now work exceeds today's free time (0 when it fits). */
+  overByMinutes: number;
+  /** doNowMinutes / freeTodayMinutes; Infinity when there is no free time but Do-now work exists. */
+  utilization: number;
+  feasible: boolean;
+  /** Do-now tasks (in ranked order) that cumulatively fit in freeTodayMinutes. */
+  fitsCount: number;
+  fitsMinutes: number;
+}
+
+/** Count + remaining minutes per quadrant for an already-ranked list. */
+export function quadrantStats(ranked: TaskRank[]): Record<Quadrant, QuadrantStat> {
+  const out = {} as Record<Quadrant, QuadrantStat>;
+  for (const q of ["do", "schedule", "quick", "later"] as Quadrant[]) out[q] = { quadrant: q, count: 0, minutes: 0 };
+  for (const r of ranked) {
+    const s = out[r.quadrant];
+    s.count += 1;
+    s.minutes += taskRemainingMinutes(r.task);
+  }
+  return out;
+}
+
+/** Compare total "Do now" remaining minutes against today's free minutes. */
+export function quadrantCapacity(ranked: TaskRank[], freeTodayMinutes: number): QuadrantCapacity {
+  const perQuadrant = quadrantStats(ranked);
+  const doNowMinutes = perQuadrant.do.minutes;
+  const free = Math.max(0, Number.isFinite(freeTodayMinutes) ? freeTodayMinutes : 0);
+  let fitsCount = 0;
+  let fitsMinutes = 0;
+  for (const r of ranked) {
+    if (r.quadrant !== "do") continue;
+    const m = taskRemainingMinutes(r.task);
+    if (fitsMinutes + m > free) break;
+    fitsMinutes += m;
+    fitsCount += 1;
+  }
+  return {
+    perQuadrant,
+    totalMinutes: ranked.reduce((a, r) => a + taskRemainingMinutes(r.task), 0),
+    doNowMinutes,
+    freeTodayMinutes: free,
+    remainingFreeMinutes: free - doNowMinutes,
+    overByMinutes: Math.max(0, doNowMinutes - free),
+    utilization: free > 0 ? doNowMinutes / free : doNowMinutes > 0 ? Number.POSITIVE_INFINITY : 0,
+    feasible: doNowMinutes <= free,
+    fitsCount,
+    fitsMinutes,
+  };
+}
+
+// ---------------------------------------------------------------- keyboard navigation helpers
+
+const QUAD_KEYS: Quadrant[] = ["do", "schedule", "quick", "later"];
+
+/** Map a "1".."4" shortcut key to a quadrant (same order as QUAD_KEYS), else null. */
+export function quadrantForKey(key: string): Quadrant | null {
+  const n = Number(key);
+  return Number.isInteger(n) && n >= 1 && n <= QUAD_KEYS.length ? QUAD_KEYS[n - 1] : null;
+}
+
+/**
+ * Next/previous task id in an ordered list, wrapping around.
+ * Unknown current id: forward delta lands on the first item, backward on the last.
+ */
+export function nextTaskId(ids: string[], currentId: string | null, delta: number): string | null {
+  if (!ids.length) return null;
+  const step = Math.trunc(delta) || 1;
+  const idx = currentId ? ids.indexOf(currentId) : -1;
+  if (idx < 0) return step >= 0 ? ids[0] : ids[ids.length - 1];
+  const next = ((idx + step) % ids.length + ids.length) % ids.length;
+  return ids[next];
+}
+
+/** Scatter bubble radius (px) for a remaining-minutes value, clamped so tiny/huge tasks stay clickable. */
+export function scatterRadiusForMinutes(minutes: number): number {
+  if (!Number.isFinite(minutes) || minutes <= 0) return 8;
+  return Math.max(8, Math.min(18, 7 + Math.sqrt(minutes) * 0.8));
+}
+
+export function quadrant(s: Signals, urgencyCutoff = 0.45, importanceCutoff = 0.5): Quadrant {
+  const u = s.urgency >= urgencyCutoff, i = s.importance >= importanceCutoff;
   return u && i ? "do" : i ? "schedule" : u ? "quick" : "later";
 }
 
@@ -69,19 +248,33 @@ export function effortImpact(s: Signals): EffortImpact {
 }
 
 /** One number for ordering: urgency and importance dominate, small wins get a nudge. */
-export function priorityScore(s: Signals): number {
-  return 0.45 * s.urgency + 0.4 * s.importance + 0.15 * (1 - s.effort) * s.impact;
+export function priorityScore(s: Signals, w: MatrixWeights = DEFAULT_MATRIX_WEIGHTS): number {
+  const total = w.urgency + w.importance + w.quickWin;
+  const norm = total > 0 ? total : 1;
+  return (w.urgency / norm) * s.urgency + (w.importance / norm) * s.importance + (w.quickWin / norm) * (1 - s.effort) * s.impact;
 }
 
 export interface TaskRank { task: Task; signals: Signals; score: number; quadrant: Quadrant; kind: EffortImpact; why: string }
 
+/** Open tasks ranked by the priority matrix with optional custom cutoffs and weights. */
+export function rankTasksWithOptions(
+  state: Pick<State, "tasks" | "grades" | "flags">,
+  now: Date,
+  opts: MatrixRankOptions = {},
+): TaskRank[] {
+  const uCut = opts.urgencyCutoff ?? 0.45;
+  const iCut = opts.importanceCutoff ?? 0.5;
+  const weights = opts.weights ?? DEFAULT_MATRIX_WEIGHTS;
+  return (opts.tasks ?? state.tasks.filter((t) => t.status === "open")).map((task) => {
+    const signals = taskSignals(task, state, now);
+    const q = quadrant(signals, uCut, iCut), kind = effortImpact(signals);
+    return { task, signals, score: priorityScore(signals, weights), quadrant: q, kind, why: whyLine(signals, q, kind) };
+  }).sort((a, b) => b.score - a.score);
+}
+
 /** Open tasks ranked by the priority matrix, best first. */
 export function rankTasks(state: Pick<State, "tasks" | "grades" | "flags">, now: Date, tasks?: Task[]): TaskRank[] {
-  return (tasks ?? state.tasks.filter((t) => t.status === "open")).map((task) => {
-    const signals = taskSignals(task, state, now);
-    const q = quadrant(signals), kind = effortImpact(signals);
-    return { task, signals, score: priorityScore(signals), quadrant: q, kind, why: whyLine(signals, q, kind) };
-  }).sort((a, b) => b.score - a.score);
+  return rankTasksWithOptions(state, now, { tasks });
 }
 
 function whyLine(s: Signals, q: Quadrant, k: EffortImpact): string {

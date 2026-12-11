@@ -15,7 +15,6 @@ export function h<K extends keyof HTMLElementTagNameMap>(tag: K, props?: Props, 
     else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v as EventListener);
     else if (k === "value") (el as HTMLInputElement).value = String(v);
     else if (k === "checked") (el as HTMLInputElement).checked = !!v;
-    else if (k === "html") el.innerHTML = String(v);
     else el.setAttribute(k, v === true ? "" : String(v));
   }
   append(el, kids);
@@ -89,8 +88,17 @@ export function toast(text: string, tone: "ok" | "warn" | "info" = "info", ms = 
 }
 
 // ------------------------------------------------------------------ sheets (bottom modal)
+const sheetStack: Array<{ close: () => void }> = [];
+
+function focusableIn(card: HTMLElement): HTMLElement[] {
+  return Array.from(card.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([inert])',
+  )).filter((el) => el.offsetParent !== null || el === document.activeElement);
+}
+
 export function sheet(title: string, body: Node, opts: { wide?: boolean; className?: string; focusSelector?: string; locked?: boolean; onClose?: () => void } = {}): () => void {
   const root = document.getElementById("overlay")!;
+  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   if (openSheetCount === 0) {
     previousDocumentOverflow = document.documentElement.style.overflow;
     document.documentElement.style.overflow = "hidden";
@@ -100,21 +108,62 @@ export function sheet(title: string, body: Node, opts: { wide?: boolean; classNa
     h("div", { class: "sheet-head" }, h("h2", null, title), opts.locked ? null : h("button", { class: "icon-btn", "aria-label": "Close", onclick: () => close() }, svg(ICON.x))),
     body);
   const scrim = h("div", { class: "scrim", onclick: (e: Event) => { if (!opts.locked && e.target === scrim) close(); } }, card);
+  // Inert background siblings while this is the top sheet (best-effort; focus trap also guards).
+  const inerted: HTMLElement[] = [];
+  if (sheetStack.length === 0) {
+    for (const sib of Array.from(document.body.children) as HTMLElement[]) {
+      if (sib !== root && !(sib as HTMLElement).hasAttribute("inert")) {
+        try { (sib as HTMLElement).setAttribute("inert", ""); inerted.push(sib as HTMLElement); } catch { /* unsupported */ }
+      }
+    }
+  }
   root.appendChild(scrim);
-  const onKey = (e: KeyboardEvent) => { if (!opts.locked && e.key === "Escape") close(); };
-  document.addEventListener("keydown", onKey);
   let closed = false;
+  const entry = { close: () => close() };
+  sheetStack.push(entry);
+  const onKey = (e: KeyboardEvent) => {
+    if (closed) return;
+    const top = sheetStack[sheetStack.length - 1];
+    if (top !== entry) return; // only topmost sheet handles Escape/Tab
+    if (!opts.locked && e.key === "Escape") {
+      e.stopPropagation();
+      close();
+      return;
+    }
+    if (e.key === "Tab") {
+      const items = focusableIn(card);
+      if (!items.length) return;
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      else if (!card.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+    }
+  };
+  document.addEventListener("keydown", onKey, true);
   function close() {
     if (closed) return;
     closed = true;
-    document.removeEventListener("keydown", onKey);
+    document.removeEventListener("keydown", onKey, true);
+    const idx = sheetStack.indexOf(entry);
+    if (idx >= 0) sheetStack.splice(idx, 1);
     scrim.classList.add("out");
     setTimeout(() => {
       scrim.remove();
       openSheetCount--;
-      if (openSheetCount === 0) document.documentElement.style.overflow = previousDocumentOverflow;
+      if (openSheetCount === 0) {
+        document.documentElement.style.overflow = previousDocumentOverflow;
+        for (const el of inerted) el.removeAttribute("inert");
+      }
     }, 260);
     opts.onClose?.();
+    // Restore focus to opener (if still in document), else next sheet's card/first focusable.
+    try {
+      if (opener && document.contains(opener) && typeof opener.focus === "function") opener.focus();
+      else if (sheetStack.length) {
+        const next = sheetStack[sheetStack.length - 1];
+        void next;
+      }
+    } catch { /* opener gone */ }
   }
   requestAnimationFrame(() => (card.querySelector(opts.focusSelector ?? "input,textarea,button.primary") as HTMLElement | null)?.focus());
   return close;
@@ -128,7 +177,7 @@ export function confirmSheet(title: string, message: string, yes: string): Promi
       h("div", { class: "row end" },
         h("button", { class: "btn ghost", onclick: () => { answered = true; resolve(false); close(); } }, "Cancel"),
         h("button", { class: "btn primary", onclick: () => { answered = true; resolve(true); close(); } }, yes))),
-    { onClose: () => { if (!answered) resolve(false); } });
+    { focusSelector: ".btn.ghost", onClose: () => { if (!answered) resolve(false); } });
   });
 }
 

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,14 +33,28 @@ type oauthStore struct {
 	codes map[string]oauthCode
 }
 
+// trustedProxyEnabled reports whether X-Forwarded-* headers may be trusted.
+// Only set RELAY_TRUSTED_PROXY=1 when the relay sits behind a proxy that
+// strips/sets these headers itself; otherwise any client could spoof them
+// (e.g. to poison OAuth issuer/redirect metadata).
+func trustedProxyEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("RELAY_TRUSTED_PROXY")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
 func externalBaseURL(r *http.Request) string {
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	host := r.Host
+	if r.TLS != nil {
 		scheme = "https"
 	}
-	host := r.Host
-	if xf := r.Header.Get("X-Forwarded-Host"); xf != "" {
-		host = xf
+	if trustedProxyEnabled() {
+		if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xf != "" {
+			host = xf
+		}
 	}
 	return scheme + "://" + host
 }
@@ -81,8 +96,10 @@ func validRedirectURI(uri string) bool {
 }
 
 func (s *Server) verifyOAuthToken(tok, wantKind string) bool {
-	if s.cfg.Token == "" {
-		return true
+	// Fail closed: with no signing secret there is nothing to verify against,
+	// so an empty Token must never validate a token (or an empty one).
+	if s.cfg.Token == "" || strings.TrimSpace(tok) == "" {
+		return false
 	}
 	parts := strings.Split(tok, ".")
 	if len(parts) != 3 || parts[0] != wantKind {

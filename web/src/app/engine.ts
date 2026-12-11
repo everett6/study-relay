@@ -5,9 +5,9 @@ import type { Block, CalEvent, Draft, InboxItem, Session, State, Subtimer, Subti
 import { classify, type FlagIn } from "../core/canvas";
 import { TASK_TYPE } from "../ai/heuristics";
 import { SCHOOL } from "../core/types";
-import { addDays, fmtDate, fmtLocal, hm, hm12, isoWeek, parseLocal, startOfDay } from "../core/time";
+import { addDays, fmtDate, fmtLocal, hm, hm12, isoWeek, mondayOf, parseLocal, startOfDay } from "../core/time";
 import { focusFor, matchCourse, recordGrades, subjectFocus } from "../core/grades";
-import { customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem, nextReviewGap, plan, splitChunks, studyWindow, validateBlock, type PaceFn, studyCap } from "../core/schedule";
+import { customTitle, fixedSpans, freeIntervals, isDoTodayTask, isHiddenHold, isPianoItem, nextReviewGap, plan, splitChunks, studyWindow, validateBlock, type PaceFn, studyCap } from "../core/schedule";
 import { Store, api } from "../core/store";
 import { CfCScheduler, features } from "../ai/cfcScheduler";
 import { applyEstimate, heuristicEstimate, matchTasks, parseDate, resolveBucket, resolveTarget, validateSchedulePatch, type ToolCall } from "../ai/heuristics";
@@ -17,7 +17,7 @@ import { resolveWork, schedulePieces, type WorkItem, type WorkPlan } from "./pla
 import { parseWorkList } from "../ai/heuristics";
 import { betterTry, canTry, failed, inventedTimes, previewOf } from "./turn";
 import { undoInto } from "../core/undo";
-import { applyTimeEdit, checkRange, describeWork, findOnCalendar, LATE_START, minutesOf, shiftPlan, spanOf, type Found } from "./blocks";
+import { applyTimeEdit, checkRange, describeWork, findAutoSlot, findOnCalendar, LATE_START, minutesOf, shiftPlan, spanOf, type Found } from "./blocks";
 
 export const SLASH_HELP = "Commands:\n" +
   "/calendar <work> [day] [morning|afternoon|evening] — puts each piece of work on your calendar at good times, e.g. “/calendar english hw, physics worksheet, AIME friday”\n" +
@@ -106,7 +106,7 @@ export const TRACE_ACTIONS: Record<ToolCall["tool"], string> = {
 export function planKey(st: State): string {
   const pianoTaskIds = new Set(st.tasks.filter(isPianoItem).map((t) => t.id));
   const parts = JSON.stringify([
-    st.tasks.filter((t) => !isPianoItem(t)).map((t) => [t.id, t.status, t.due_at, t.estimated_minutes, t.human_minutes, t.cognitive_load, t.preclear_by, t.course, t.work_mode, t.title, t.description, t.category, t.priority, t.points, t.logged_minutes, t.review_gap]),
+    st.tasks.filter((t) => !isPianoItem(t)).map((t) => [t.id, t.status, t.due_at, t.do_today, t.estimated_minutes, t.human_minutes, t.cognitive_load, t.preclear_by, t.course, t.work_mode, t.title, t.description, t.category, t.priority, t.points, t.logged_minutes, t.review_gap]),
     st.events.filter((e) => !isPianoItem(e)).map((e) => [e.id, e.kind, e.start, e.end, e.title]),
     st.buckets.map((b) => [b.key, b.target_hours, b.logged_minutes, b.load]),
     st.rules,
@@ -128,7 +128,7 @@ const dayLabel = (d: string) => new Date(`${d}T12:00`).toLocaleDateString("en-US
 const FREE_FIRST = new Set<ToolCall["tool"]>(["delete_task", "delete_event", "remove_block", "clear_day", "cancel_study", "days_off", "set_goal_days"]);
 const rank = (t: ToolCall["tool"]): number => FREE_FIRST.has(t) ? 0 : t === "keep_block" ? 1 : t === "move_block" || t === "edit_block" || t === "shift_day" ? 2 : 3;
 const inOrder = (calls: ToolCall[]): ToolCall[] => [...calls].sort((a, b) => rank(a.tool) - rank(b.tool));
-const CLAIMS_CHANGE = /\b(i'?ve|i have|i)\s+(moved|removed|cleared|updated|changed|set|added|adjusted|rescheduled|blocked|scheduled)\b|^(updated|moved|removed|cleared|changed|set|added|done)\b/i;
+const CLAIMS_CHANGE = /\b(i'?ve|i have|i)\s+(moved|removed|cleared|updated|changed|set|added|adjusted|rescheduled|blocked|scheduled|saved|stored|noted|remembered)\b|^(updated|moved|removed|cleared|changed|set|added|done|saved)\b/i;
 
 /** Keep removed routines (and a goal the student took off) away from those days, or the planner puts them back. */
 function keepOff(s: State, gone: Block[], today: string, goal: string | null = null): void {
@@ -208,7 +208,11 @@ function findMissingThinkAcademyWeek(st: State, now: Date): { classDate: string;
   if (!upcoming) return null;
   const classDate = fmtDate(upcoming.start);
   const classWeek = isoWeek(upcoming.start);
-  const dueAt = `${classDate}T17:30`;
+  let dueAt = `${classDate}T17:30`;
+  if (/\baime\b/i.test(st.rules.day_focus?.["1"] ?? "")) {
+    const mon = mondayOf(upcoming.start);
+    if (mon > now && mon < upcoming.start) dueAt = `${fmtDate(mon)}T20:00`;
+  }
   const id = `ta-hw-${classDate}`;
 
   const exists = st.tasks.some((t) => {
@@ -348,7 +352,15 @@ export class Engine {
       }
       this.replanInto(st);
     });
-    if (!this.llm.ready) return todo.length;
+    if (this.llm.ready) await this.refineTasks(todo.map((t) => t.id));
+    return todo.length;
+  }
+
+  private async refineTasks(ids: string[]): Promise<void> {
+    if (!ids.length || !this.llm.ready) return;
+    const idSet = new Set(ids);
+    const todo = this.state.tasks.filter((t) => idSet.has(t.id) && t.status === "open" && !isPianoItem(t) && t.human_minutes == null);
+    if (!todo.length) return;
     const focus = subjectFocus(this.state, this.clock());
     const refined: [string, ReturnType<typeof heuristicEstimate>][] = [];
     for (const t of todo) {
@@ -368,7 +380,6 @@ export class Engine {
         this.replanInto(st);
       });
     }
-    return todo.length;
   }
 
   /** Human correction from the matrix: exact override + an online CfC update. */
@@ -511,6 +522,187 @@ export class Engine {
     });
   }
 
+  /** Set explicit priority (`high` / `normal` / `low`) for a task and replan. */
+  setTaskPriority(taskId: string, priority: "high" | "normal" | "low"): void {
+    const t = this.state.tasks.find((x) => x.id === taskId);
+    if (!t) return;
+    this.manual(`Set priority (${priority}): ${t.title}`, (st) => {
+      const tk = st.tasks.find((x) => x.id === taskId);
+      if (tk) tk.priority = priority;
+    });
+  }
+
+  /** Toggle strict `do_today` on a task and replan immediately. */
+  setTaskDoToday(taskId: string, doToday: boolean): void {
+    const t = this.state.tasks.find((x) => x.id === taskId);
+    if (!t) return;
+    this.manual(`${doToday ? "Do today" : "Unpin from today"}: ${t.title}`, (st) => {
+      const tk = st.tasks.find((x) => x.id === taskId);
+      if (tk) tk.do_today = doToday;
+    });
+  }
+
+  /** Move a task to a Priority Matrix quadrant by updating its importance (`priority`) & urgency (`do_today`) and replanning. */
+  moveTaskToQuadrant(taskId: string, quadrant: "do" | "schedule" | "quick" | "later"): void {
+    const t = this.state.tasks.find((x) => x.id === taskId);
+    if (!t) return;
+    const map: Record<"do" | "schedule" | "quick" | "later", { priority: "high" | "low"; doToday: boolean; label: string }> = {
+      do: { priority: "high", doToday: true, label: "Do now" },
+      schedule: { priority: "high", doToday: false, label: "Plan it" },
+      quick: { priority: "low", doToday: true, label: "Quick" },
+      later: { priority: "low", doToday: false, label: "Later" },
+    };
+    const next = map[quadrant];
+    this.manual(`Move to ${next.label}: ${t.title}`, (st) => {
+      const tk = st.tasks.find((x) => x.id === taskId);
+      if (!tk) return;
+      tk.priority = next.priority;
+      tk.do_today = next.doToday;
+    });
+  }
+
+  /** Apply a batch update across multiple selected tasks (e.g. from Matrix multi-select) and replan once. */
+  batchUpdateTasks(
+    ids: string[],
+    patch: { priority?: "high" | "normal" | "low"; do_today?: boolean; done?: boolean },
+  ): number {
+    const idSet = new Set(ids);
+    const matches = this.state.tasks.filter((t) => idSet.has(t.id) && t.status === "open");
+    if (!matches.length) return 0;
+    const now = this.clock();
+    this.manual(`Update ${matches.length} task${matches.length === 1 ? "" : "s"}`, (st) => {
+      for (const tk of st.tasks) {
+        if (!idSet.has(tk.id) || tk.status !== "open") continue;
+        if (patch.priority) tk.priority = patch.priority;
+        if (patch.do_today !== undefined) tk.do_today = patch.do_today;
+        if (patch.done) {
+          tk.status = "done";
+          st.blocks = st.blocks.filter((b) => !(b.task_id === tk.id && b.status === "planned" && parseLocal(b.end) > now));
+        }
+      }
+    });
+    return matches.length;
+  }
+
+  /** Apply free-model Matrix distillation updates across selected open tasks in one replan. */
+  applyMatrixDistill(items: {
+    task_id: string;
+    quadrant?: "do" | "schedule" | "quick" | "later";
+    priority: "high" | "normal" | "low";
+    do_today: boolean;
+    est_minutes: number;
+    cognitive_load: number;
+    first_step?: string;
+  }[]): number {
+    const byId = new Map(items.map((it) => [it.task_id, it]));
+    let changed = 0;
+    const now = this.clock();
+    this.manual(`AI Distill (${items.length} task${items.length === 1 ? "" : "s"})`, (st) => {
+      const quadMap: Record<"do" | "schedule" | "quick" | "later", { priority: "high" | "low"; doToday: boolean }> = {
+        do: { priority: "high", doToday: true },
+        schedule: { priority: "high", doToday: false },
+        quick: { priority: "low", doToday: true },
+        later: { priority: "low", doToday: false },
+      };
+      let observed = false;
+      for (const tk of st.tasks) {
+        if (tk.status !== "open") continue;
+        const patch = byId.get(tk.id);
+        if (!patch) continue;
+        changed++;
+        // Honor the model's quadrant exactly like moveTaskToQuadrant when present;
+        // otherwise fall back to the item's explicit priority/do_today.
+        const quad = patch.quadrant && patch.quadrant in quadMap ? quadMap[patch.quadrant] : null;
+        tk.priority = quad ? quad.priority : patch.priority;
+        tk.do_today = quad ? quad.doToday : patch.do_today;
+        tk.cognitive_load = Math.max(1, Math.min(5, Math.round(patch.cognitive_load)));
+        if (patch.est_minutes >= 5 && Number.isFinite(patch.est_minutes)) {
+          const mins = Math.max(5, Math.min(480, Math.round(patch.est_minutes)));
+          if (tk.human_minutes == null) {
+            // No human override yet: the distilled estimate becomes the AI estimate
+            // (never human_minutes — that field is reserved for the student's own numbers).
+            const ai = tk.llm_minutes || tk.estimated_minutes;
+            tk.llm_minutes = mins;
+            tk.estimated_minutes = mins;
+            tk.est_source = "llm";
+            tk.recommended_45m_blocks = splitChunks(mins, st.rules.block_min, st.rules.min_block_min);
+            if (ai > 0) {
+              this.cfc.observe(now, features(now, tk.task_type, ai, this.cfc.paceFor(tk.course), this.energyNow(st), false), mins / ai, tk.course);
+              observed = true;
+            }
+          } else {
+            // Preserve the human estimate untouched; only learn from the ratio.
+            const ai = tk.llm_minutes || tk.estimated_minutes;
+            if (ai > 0) {
+              this.cfc.observe(now, features(now, tk.task_type, ai, this.cfc.paceFor(tk.course), this.energyNow(st), false), mins / ai, tk.course);
+              observed = true;
+            }
+            tk.est_source = "human";
+          }
+        }
+        if (patch.first_step?.trim()) {
+          tk.first_step = patch.first_step.trim().slice(0, 240);
+          tk.first_step_done = false;
+        }
+      }
+      if (observed) st.cfc = this.cfc.toJSON();
+    });
+    return changed;
+  }
+
+  /** Apply free-model Homework distillation (estimate, load, first step, ordered steps) and replan. */
+  applyHomeworkDistill(
+    taskId: string,
+    res: { est_minutes: number; cognitive_load: number; first_step: string; steps: { title: string; minutes: number; load: number }[] },
+  ): void {
+    const t = this.state.tasks.find((x) => x.id === taskId);
+    if (!t) return;
+    const now = this.clock();
+    this.manual(`Distill HW: ${t.title}`, (st) => {
+      const tk = st.tasks.find((x) => x.id === taskId);
+      if (!tk) return;
+      if (res.est_minutes >= 5 && Number.isFinite(res.est_minutes)) {
+        const mins = Math.max(5, Math.min(480, Math.round(res.est_minutes)));
+        const ai = tk.llm_minutes || tk.estimated_minutes;
+        if (tk.human_minutes == null) {
+          tk.llm_minutes = mins;
+          tk.estimated_minutes = mins;
+          tk.est_source = "llm";
+          tk.recommended_45m_blocks = splitChunks(mins, st.rules.block_min, st.rules.min_block_min);
+        } else {
+          tk.est_source = "human";
+        }
+        if (ai > 0) {
+          this.cfc.observe(now, features(now, tk.task_type, ai, this.cfc.paceFor(tk.course), this.energyNow(st), false), mins / ai, tk.course);
+          st.cfc = this.cfc.toJSON();
+        }
+      }
+      tk.cognitive_load = Math.max(1, Math.min(5, Math.round(res.cognitive_load)));
+      if (res.steps?.length) {
+        // Clamp + dedupe (case-insensitive on title) so re-distilling never grows
+        // or duplicates the step list; done steps are kept first, then new open steps.
+        const seen = new Set<string>();
+        const clean = (s: { title: string; minutes: number; load: number; done?: boolean }) => {
+          const title = (s.title ?? "").trim().slice(0, 200);
+          if (!title) return null;
+          const key = title.toLowerCase();
+          if (seen.has(key)) return null;
+          seen.add(key);
+          const minutes = Number.isFinite(s.minutes) ? Math.max(5, Math.min(240, Math.round(s.minutes))) : 15;
+          const load = Number.isFinite(s.load) ? Math.max(1, Math.min(5, Math.round(s.load))) : Math.max(1, Math.min(5, Math.round(tk.cognitive_load ?? 3)));
+          return { ...s, title, minutes, load };
+        };
+        const doneSteps = (tk.steps ?? []).filter((s) => s.done).map(clean).filter((s): s is NonNullable<typeof s> => !!s);
+        const fresh = res.steps.slice(0, 8).map(clean).filter((s): s is NonNullable<typeof s> => !!s);
+        // Cap total steps (done + fresh) so repeated distills stay bounded.
+        tk.steps = [...doneSteps, ...fresh].slice(0, 12);
+      }
+      const nextStep = tk.steps?.find((s) => !s.done);
+      tk.first_step = res.first_step?.trim()?.slice(0, 300) || (nextStep ? `${nextStep.title} (${nextStep.minutes} min)` : tk.first_step);
+      tk.first_step_done = false;
+    });
+  }
+
   /** Apply a probability threshold (0..1) from the Classwork Probability Matrix to open tasks. */
   applyClassworkThreshold(threshold: number, setRestHomework = false): { classwork: number; homework: number } {
     const now = this.clock();
@@ -607,6 +799,37 @@ export class Engine {
     const before = structuredClone(this.state);
     this.store.update((s) => { fn(s); this.replanInto(s); });
     this.pushUndo(before, label, { manual: true });
+  }
+
+  /** Place a block automatically by duration without requiring manual start/end times. */
+  addAutoBlock(spec: { kind: "study" | "busy" | "event"; title?: string; goal?: string; taskId?: string; dates: string[]; durationMin: number }): string | null {
+    const dates = [...new Set(spec.dates)].sort();
+    if (!dates.length) return "Pick a date.";
+    const dur = Math.round(spec.durationMin);
+    if (!Number.isFinite(dur) || dur < 5) return "Duration must be at least 5 minutes.";
+    const title = (spec.title ?? "").trim().slice(0, 80);
+    const task = spec.taskId ? this.state.tasks.find((t) => t.id === spec.taskId) : undefined;
+    const goal = this.state.buckets.find((b) => b.key === spec.goal);
+    if (isPianoItem({ title: task ? task.title : title, course: task?.course })) return "Piano isn't planned here, so it can't be added.";
+    const now = this.clock();
+    const planned: { date: string; start: string; end: string; quiet: boolean }[] = [];
+    for (const d of dates) {
+      const slot = findAutoSlot(this.state, d, dur, { goal: spec.goal, taskId: spec.taskId, kind: spec.kind, now });
+      if ("error" in slot) return slot.error;
+      planned.push({ date: d, start: slot.start, end: slot.end, quiet: slot.quiet });
+    }
+    const made = planned.map((p) => ({ id: uid(), quiet: p.quiet, ...spanOf(p.date, p.start, p.end), updated_at: Date.now() }));
+    this.manual(`Add ${title || task?.title || goal?.name || "block"}`, (s) => {
+      for (const m of made) {
+        const { date, quiet, ...when } = m;
+        if (spec.kind !== "study") { s.events.push({ ...when, title: title || (spec.kind === "event" ? "Event" : "Busy"), kind: spec.kind === "event" ? "event" : "blackout" }); continue; }
+        s.events = clearHiddenHolds(s.events, parseLocal(when.start), parseLocal(when.end));
+        s.blocks.push({ ...when, date, quiet, locked: true, status: "planned",
+          ...(task ? { kind: "task" as const, task_id: task.id, bucket: SCHOOL, title: title || `${task.course}: ${task.title}`, load: task.cognitive_load }
+            : { kind: "bucket" as const, bucket: goal?.key ?? SCHOOL, title: title || goal?.name || "Study", load: goal?.load ?? 3 }) });
+      }
+    });
+    return null;
   }
 
   /** Add the student's own block on one or more days: study (pinned) or time kept free (event/blackout). */
@@ -1203,11 +1426,24 @@ export class Engine {
 
   // ------------------------------------------------------------------ tasks & inbox
   addTasks(tasks: Task[]): void {
+    const now = this.clock();
+    const autoEstIds: string[] = [];
     this.store.update((st) => {
       const ids = new Set(st.tasks.map((t) => t.id));
-      for (const t of tasks) if (!ids.has(t.id)) st.tasks.push(t);
-      this.replanInto(st);
+      for (const raw of tasks) {
+        if (ids.has(raw.id)) continue;
+        const t = { ...raw };
+        if (!t.do_today && isDoTodayTask(t, now)) t.do_today = true;
+        if (!t.estimated_minutes && t.human_minutes == null && !isPianoItem(t)) {
+          applyEstimate(t, heuristicEstimate(t), st.rules.block_min, st.rules.min_block_min);
+          autoEstIds.push(t.id);
+        }
+        st.tasks.push(t);
+        ids.add(t.id);
+      }
+      this.replanInto(st, now);
     });
+    if (autoEstIds.length && this.llm.ready) void this.refineTasks(autoEstIds);
     void this.estimateMissing();
   }
 

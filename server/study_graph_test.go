@@ -76,7 +76,9 @@ func seedStudyGraphTestState(now time.Time) *State {
 			Subtitle:       "Free-body diagrams and angular momentum",
 			AssignedTaskID: "t-torque",
 			Problems: []Problem{
-				{Number: 1, Prompt: "Compute net rotational torque and momentum impulse."},
+				{
+					Number: 1, Prompt: "Compute net rotational torque and momentum impulse.",
+				},
 			},
 		},
 		{
@@ -314,4 +316,70 @@ func TestMCPBriefingAndPlanningIncludeStudyGraph(t *testing.T) {
 			t.Fatalf("%s expected non-empty study_graph.summary_lines, got %+v", toolName, sgRaw["summary_lines"])
 		}
 	}
+}
+
+func TestStudyGraphAddEdgeAdjUpdate(t *testing.T) {
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, la)
+	st := DefaultState()
+	st.Goals = []StudentGoal{
+		{ID: "g-test", Text: "Test goal", Kind: "goal", Added: now.Format(dateLayout)},
+	}
+	st.Tasks = []Task{
+		{ID: "t-test", Source: "canvas", Course: "Test Course", Title: "Test Task", Description: "", Category: "homework", TaskType: "HW", EstMinutes: 10, Status: "open", Priority: "high"},
+	}
+	st2 := seedStudyGraphTestState(now)
+	st2.Goals = append(st2.Goals, st.Goals...)
+	g := BuildStudyGraph(st2, now)
+	subjectID := "subject:" + sgSlug("AP Physics 1")
+	initialEdge := StudyGraphEdge{
+		Source:     "goal:g-test",
+		Target:     subjectID,
+		Relation:   "supports_goal",
+		Confidence: "EXTRACTED",
+		Score:      0.5,
+	}
+	g.addEdge(initialEdge)
+	srcIdx, okSrc := g.nodeIdx["goal:g-test"]
+	dstIdx, okDst := g.nodeIdx[subjectID]
+	if !okSrc || !okDst {
+		t.Fatalf("expected nodes goal:g-test and %s in graph", subjectID)
+	}
+	if len(g.adj[srcIdx]) == 0 {
+		t.Fatalf("expected at least one adj entry for srcIdx %d", srcIdx)
+	}
+	// Now upgrade the edge with higher score
+	upgradedEdge := StudyGraphEdge{
+		Source:     "goal:g-test",
+		Target:     subjectID,
+		Relation:   "supports_goal",
+		Confidence: "EXTRACTED",
+		Score:      0.95,
+	}
+	g.addEdge(upgradedEdge)
+	// After upgrade, adj entries should reflect the upgraded edge's Score
+	updated := false
+	for _, entry := range g.adj[srcIdx] {
+		if entry.other == dstIdx && entry.edge.Source == "goal:g-test" && entry.edge.Relation == "supports_goal" && entry.edge.Target == subjectID {
+			if entry.edge.Score != 0.95 {
+				t.Fatalf("after upgrade, adj entry should have Score=0.95, got %+v", entry.edge)
+			}
+			updated = true
+		}
+	}
+	if !updated {
+		t.Fatal("expected adj entry to be updated after edge upgrade")
+	}
+	updatedDst := false
+	for _, entry := range g.adj[dstIdx] {
+		if entry.other == srcIdx && entry.edge.Source == "goal:g-test" && entry.edge.Relation == "supports_goal" && entry.edge.Target == subjectID {
+			if entry.edge.Score != 0.95 {
+				t.Fatalf("after upgrade (dst), adj entry should have Score=0.95, got %+v", entry.edge)
+			}
+			updatedDst = true
+		}
+	}
+	if !updatedDst {
+		t.Fatal("expected adj entry at dstIdx to be updated after edge upgrade")
+	}
+	t.Logf("PASS: adj entries correctly updated after edge upgrade")
 }

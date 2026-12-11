@@ -77,6 +77,38 @@ export interface RelayTask {
   remaining_min: number;
 }
 
+export type ExtensionTimerAction = "start" | "pause" | "resume" | "stop";
+
+export interface CreateExtensionTaskPayload {
+  title: string;
+  course?: string;
+  description?: string;
+  do_today?: boolean;
+  estimated_minutes?: number;
+}
+
+export interface CreateExtensionTaskResponse {
+  task?: RelayTask;
+}
+
+export interface ExtensionTimerControlPayload {
+  action: ExtensionTimerAction;
+  task_id?: string;
+  bucket?: string;
+  block_id?: string;
+  minutes?: number;
+}
+
+export interface ExtensionTimerControlResponse {
+  timer?: RelayTimer;
+}
+
+export interface ActiveTabInfoResponse {
+  ok: true;
+  title: string;
+  url: string;
+}
+
 export interface BrowserFocusConfig {
   mode: FocusMode;
   blocklist: string[];
@@ -145,6 +177,9 @@ export interface PopupStateResponse {
 
 export type ExtMessage =
   | { type: "GET_STATE"; tabId?: number; includeToken?: boolean }
+  | { type: "GET_ACTIVE_TAB" }
+  | { type: "ADD_TASK"; payload: CreateExtensionTaskPayload }
+  | { type: "CONTROL_TIMER"; payload: ExtensionTimerControlPayload }
   | { type: "UPDATE_SETTINGS"; patch: Partial<ExtensionSettings> }
   | { type: "SET_MODE"; mode: FocusMode }
   | { type: "PAUSE_GUARD"; minutes: number }

@@ -54,18 +54,23 @@ type Config struct {
 	RelayPass      string
 	// LoopbackOnly refuses requests for any other host name (DNS rebinding) while no token is set.
 	LoopbackOnly bool
+	// ClassNotesFolder is the Drive folder id voice class notes are uploaded to.
+	ClassNotesFolder string
+	// GroqKey turns on Groq Whisper transcription for class notes.
+	GroqKey string
 }
 
 type Server struct {
-	store  *Store
-	cfg    Config
-	loc    *time.Location
-	clock  func() time.Time
-	client *http.Client
-	sse    *mcpSessions
-	static fs.FS
-	oauth  *oauthStore
-	login  loginLimiter
+	store       *Store
+	cfg         Config
+	loc         *time.Location
+	clock       func() time.Time
+	client      *http.Client
+	sse         *mcpSessions
+	static      fs.FS
+	oauth       *oauthStore
+	login       loginLimiter
+	parentLogin loginLimiter
 	// Swapped while requests run when the user saves settings.
 	integPtr  atomic.Pointer[Integrations]
 	canvasURL atomic.Value // string; overrides cfg.CanvasBase
@@ -101,6 +106,17 @@ func NewServer(store *Store, cfg Config, loc *time.Location, clock func() time.T
 		client: &http.Client{Timeout: 25 * time.Second, Transport: &http.Transport{
 			MaxIdleConns: 8, MaxIdleConnsPerHost: 4, ForceAttemptHTTP2: true,
 			IdleConnTimeout: 30 * time.Second, ResponseHeaderTimeout: 20 * time.Second,
+		}, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			// Redirects must stay on the original host: this client carries
+			// Canvas/Discord/LLM credentials, so a cross-host redirect could
+			// leak them (and is how an SSRF-via-redirect would bounce).
+			if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+				return fmt.Errorf("redirect to different host")
+			}
+			return nil
 		}},
 		sse:   &mcpSessions{m: map[string]*sseSession{}},
 		oauth: &oauthStore{codes: map[string]oauthCode{}},
@@ -197,6 +213,31 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /oauth/authorize", s.oauthAuthorizeHTTP)
 	mux.HandleFunc("POST /oauth/token", s.mcpCORS(s.oauthTokenHTTP))
 	mux.HandleFunc("POST /api/login", s.loginHTTP)
+	mux.HandleFunc("GET /parent", s.parentPageHTTP)
+	mux.HandleFunc("POST /api/parent/task", s.parentTaskHTTP)
+	mux.HandleFunc("GET /api/parent/link", s.auth(s.parentLinkStatusHTTP))
+	mux.HandleFunc("POST /api/parent/link", s.auth(s.parentLinkHTTP))
+	mux.HandleFunc("POST /api/parent/link/off", s.auth(s.parentLinkOffHTTP))
+	mux.HandleFunc("POST /api/class-notes", s.auth(s.classNotesHTTP))
+	mux.HandleFunc("GET /api/class-notes/status", s.auth(s.classNotesStatusHTTP))
+	mux.HandleFunc("POST /api/class-notes/transcribe", s.auth(s.classNotesTranscribeHTTP))
+	mux.HandleFunc("POST /api/class-notes/folder", s.auth(s.classNotesFolderHTTP))
+	mux.HandleFunc("GET /api/class-notes/history", s.auth(s.classNotesHistoryHTTP))
+	mux.HandleFunc("POST /api/class-notes/audio", s.auth(s.classNotesAudioHTTP))
+	mux.HandleFunc("GET /linked", s.linkedPageHTTP)
+	mux.HandleFunc("GET /api/linked/accounts", s.auth(s.linkedAccountsHTTP))
+	mux.HandleFunc("POST /api/linked/accounts", s.auth(s.linkedAccountCreateHTTP))
+	mux.HandleFunc("POST /api/linked/accounts/{id}/revoke", s.auth(s.linkedAccountRevokeHTTP))
+	mux.HandleFunc("DELETE /api/linked/accounts/{id}", s.auth(s.linkedAccountRevokeHTTP))
+	mux.HandleFunc("GET /api/linked/view", s.linkedViewHTTP)
+	mux.HandleFunc("POST /api/linked/task", s.linkedTaskHTTP)
+	mux.HandleFunc("POST /api/linked/event", s.linkedEventHTTP)
+	mux.HandleFunc("OPTIONS /api/extension/task", s.extCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	mux.HandleFunc("POST /api/extension/task", s.extCORS(s.auth(s.extensionTaskHTTP)))
+	mux.HandleFunc("OPTIONS /api/extension/timer", s.extCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	mux.HandleFunc("POST /api/extension/timer", s.extCORS(s.auth(s.extensionTimerHTTP)))
+	mux.HandleFunc("POST /api/parent/event", s.parentEventHTTP)
+	mux.HandleFunc("GET /api/parent/view", s.parentViewHTTP)
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /", s.serveStatic)
 	return withSecurityHeaders(mux)
@@ -283,10 +324,10 @@ func (s *Server) mcpCORS(next http.HandlerFunc) http.HandlerFunc {
 		o := r.Header.Get("Origin")
 		if o != "" && (s.isAllowedMCPOrigin(o) || func() bool { u, err := url.Parse(o); return err == nil && u.Host == r.Host }()) {
 			w.Header().Set("Access-Control-Allow-Origin", o)
-			w.Header().Set("Vary", "Origin")
 		} else if o == "" {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		}
+		w.Header().Set("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Relay-Token, Mcp-Session-Id, Mcp-Protocol-Version, Accept")
 		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
@@ -343,6 +384,12 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body.State.BrowserUsage = mergeBrowserUsage(body.State.BrowserUsage, cur.BrowserUsage)
+	// Linked-account token hashes never travel to the browser: keep the server's copy
+	// (and any revocation) unless the browser sent the full list back unchanged.
+	body.State.LinkedAccounts = mergeLinkedAccounts(body.State.LinkedAccounts, cur.LinkedAccounts)
+	if len(body.State.ClassNotes) == 0 && len(cur.ClassNotes) > 0 {
+		body.State.ClassNotes = cur.ClassNotes
+	}
 	body.State.Meta.UpdatedBy = "browser"
 	body.State.Meta.UpdatedAt = s.now().Format(localLayout)
 	nv, err := s.store.Put(body.BaseVersion, body.State)
@@ -677,12 +724,14 @@ func main() {
 			"Run `study-relay pair` to print a link that signs a device in. Set RELAY_TOKEN to choose your own.", tokenFile)
 	}
 	srv := NewServer(store, Config{
-		CanvasBase:     env("CANVAS_BASE_URL", canvasDefault),
-		Token:          token,
-		AllowedOrigins: origins,
-		RelayUser:      os.Getenv("RELAY_USER"),
-		RelayPass:      os.Getenv("RELAY_PASS"),
-		LoopbackOnly:   loopbackOnly(addr) && os.Getenv("RELAY_OPEN") != "1",
+		CanvasBase:       env("CANVAS_BASE_URL", canvasDefault),
+		Token:            token,
+		AllowedOrigins:   origins,
+		RelayUser:        os.Getenv("RELAY_USER"),
+		RelayPass:        os.Getenv("RELAY_PASS"),
+		LoopbackOnly:     loopbackOnly(addr) && os.Getenv("RELAY_OPEN") != "1",
+		ClassNotesFolder: os.Getenv("CLASS_NOTES_FOLDER"),
+		GroqKey:          os.Getenv("GROQ_API_KEY"),
 	}, loc, nil)
 	srv.integPtr.Store(IntegrationsFromEnv())
 	srv.worksheetsDir = filepath.Join(filepath.Dir(dbPath), "worksheets")
@@ -691,6 +740,14 @@ func main() {
 		if v, cur, gerr := store.Get(); gerr == nil && v == 0 && len(cur.Tasks) == 0 {
 			_, _ = srv.toolApplyPreset(presetID)
 		}
+	}
+	if _, _, merr := store.Update(func(st *State) error {
+		if applyWeeklyRotation2026(st, srv.now()) {
+			ReplanServer(st, srv.now(), srv.newID, srv.loc)
+		}
+		return nil
+	}); merr != nil {
+		log.Printf("weekly rotation migration: %v", merr)
 	}
 	if demoMode {
 		seedDemoState(srv)

@@ -39,8 +39,8 @@ const mk = (key: string, name: string, unit: Track["unit"], raw: Raw, defaultDon
 });
 
 export const TRACKS: Track[] = [
-  // Days 1–4 were finished before the app tracked them (the roadmap marks Day 5 "Up Next").
-  mk("USAAIO", "USAAIO Round 1 · 30 days", "Day", usaaio as Raw, [1, 2, 3, 4], "blue"),
+  // Rebuilt 2026-12-08: 10 weekly workbooks (2 ramp-up weeks, then the old 30-day content), from plain Python.
+  mk("USAAIO", "USAAIO Round 1 · 10 weeks", "Session", usaaio as Raw, [], "blue"),
   mk("PHYSICS", "Physics · Rotation unit", "Session", physics as Raw, [], "pink"),
   mk("AIME", "Think Academy · AIME HW (2×5/wk)", "Session", aime as Raw, [], "violet"),
 ];

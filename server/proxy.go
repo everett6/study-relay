@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -19,6 +20,28 @@ type proxyRequest struct {
 const maxProxyBody = 8 << 20
 
 var linkNext = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
+
+func hasTraversalSegment(raw string) bool {
+	cur := raw
+	for i := 0; i < 3; i++ {
+		low := strings.ToLower(cur)
+		if strings.Contains(low, "..") || strings.Contains(low, "%2e") {
+			return true
+		}
+		unesc, err := url.PathUnescape(cur)
+		if err != nil {
+			return true
+		}
+		if strings.Contains(unesc, "..") {
+			return true
+		}
+		if unesc == cur {
+			break
+		}
+		cur = unesc
+	}
+	return false
+}
 
 // canvasProxy forwards a browser request to Canvas so the browser avoids CORS.
 // The Authorization header is passed through per request and never stored or logged.
@@ -37,20 +60,24 @@ func (s *Server) canvasProxy(w http.ResponseWriter, r *http.Request) {
 	withAuth := true
 	switch {
 	case req.Path != "":
-		if !strings.HasPrefix(req.Path, "/api/v1/") || strings.Contains(req.Path, "..") {
+		if hasTraversalSegment(req.Path) {
 			httpError(w, http.StatusBadRequest, "path must start with /api/v1/")
 			return
 		}
 		target, err = base.Parse(req.Path)
+		if err != nil || hasTraversalSegment(target.EscapedPath()) || !strings.HasPrefix(path.Clean(target.Path), "/api/v1/") {
+			httpError(w, http.StatusBadRequest, "path must start with /api/v1/")
+			return
+		}
 	case req.URL != "":
 		target, err = url.Parse(req.URL)
-		if err == nil && !strings.HasPrefix(target.Path, "/api/v1/") {
+		if err == nil && (hasTraversalSegment(req.URL) || hasTraversalSegment(target.EscapedPath()) || !strings.HasPrefix(path.Clean(target.Path), "/api/v1/")) {
 			err = errBadTarget
 		}
 	case req.ICSURL != "":
 		target, err = url.Parse(req.ICSURL)
 		withAuth = false // feed URLs carry their own secret
-		if err == nil && !strings.HasSuffix(target.Path, ".ics") {
+		if err == nil && (hasTraversalSegment(req.ICSURL) || hasTraversalSegment(target.EscapedPath()) || !strings.HasSuffix(target.Path, ".ics")) {
 			err = errBadTarget
 		}
 	default:

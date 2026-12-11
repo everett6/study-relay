@@ -1,12 +1,16 @@
-// Interactive Study Knowledge Graph Explorer UI (pure DOM, zero innerHTML).
+// Interactive Study Knowledge Graph Explorer UI (pure DOM + SVG, zero innerHTML).
 
 import { h, ICON, svg } from "./dom";
 import {
   buildStudyGraph,
+  computeBottlenecks,
+  exportStudyGraphMarkdown,
+  findConceptPath,
   queryStudyGraph,
   type StudyBridge,
   type StudyEdge,
   type StudyGraph,
+  type StudyGraphPath,
   type StudyNode,
   type StudyNodeKind,
 } from "../core/studyGraph";
@@ -24,6 +28,9 @@ export interface StudyGraphSheetDeps {
   api: <T = unknown>(path: string, body?: unknown) => Promise<T>;
   onFocusTask?: (taskId: string, bucket?: string) => void;
   onOpenWorksheets?: () => void;
+  onPlanTask?: (taskId: string) => void | Promise<void>;
+  onMarkTaskDone?: (taskId: string) => void;
+  onOpenTask?: (taskId: string) => void;
 }
 
 interface ServerStudyGraphReport {
@@ -48,7 +55,12 @@ interface SubjectClusterSummary {
   sessions: number;
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+const CANVAS_W = 860;
+const CANVAS_H = 440;
+
 const QUICK_TOPICS = ["AIME", "USAAIO", "PHYSICS", "Slipping grades", "Slow problems"] as const;
+const ALL_KINDS: StudyNodeKind[] = ["subject", "concept", "weakness", "task", "worksheet", "session", "goal"];
 
 const BUCKET_COLORS: Record<string, string> = {
   AIME: "violet",
@@ -58,16 +70,25 @@ const BUCKET_COLORS: Record<string, string> = {
   PHYSICS: "pink",
   [SCHOOL]: "teal",
 };
+const KIND_FILL: Record<StudyNodeKind, string> = {
+  subject: "#10b981",
+  concept: "#7c3aed",
+  weakness: "#ef4444",
+  task: "#4f46e5",
+  worksheet: "#0d9488",
+  session: "#f59e0b",
+  goal: "#ec4899",
+};
 const PALETTE = ["violet", "blue", "green", "orange", "pink", "teal"] as const;
 
 const KIND_LABELS: Record<StudyNodeKind, string> = {
   subject: "Subject",
   concept: "Concept",
-  worksheet: "Worksheet",
-  task: "Task",
   weakness: "Weakness",
-  goal: "Goal",
+  task: "Task",
+  worksheet: "Worksheet",
   session: "Session",
+  goal: "Goal",
 };
 
 const RELATION_LABELS: Record<StudyEdge["relation"], string> = {
@@ -80,6 +101,17 @@ const RELATION_LABELS: Record<StudyEdge["relation"], string> = {
   supports_goal: "supports",
   linked_worksheet: "linked worksheet",
 };
+
+function svgEl<K extends keyof SVGElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string | number> = {},
+  ...children: SVGElement[]
+): SVGElementTagNameMap[K] {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  for (const ch of children) el.appendChild(ch);
+  return el;
+}
 
 function subjectColor(subject?: string): string {
   const s = (subject ?? "").trim();
@@ -168,6 +200,109 @@ function buildClusterSummaries(graph: StudyGraph): SubjectClusterSummary[] {
   );
 }
 
+/** Deterministic radial + kind-layered coordinate layout for up to ~32 visible nodes. */
+function layoutSubgraph(
+  nodes: StudyNode[],
+  edges: StudyEdge[],
+  anchorIds: Set<string>,
+  pinned: Map<string, { x: number; y: number }>,
+): Map<string, { x: number; y: number }> {
+  const pos = new Map<string, { x: number; y: number }>();
+  if (!nodes.length) return pos;
+  const cx = CANVAS_W / 2;
+  const cy = CANVAS_H / 2;
+
+  const sorted = [...nodes].sort((a, b) => {
+    const aa = Number(anchorIds.has(a.id));
+    const ab = Number(anchorIds.has(b.id));
+    if (aa !== ab) return ab - aa;
+    const rankKind: Record<StudyNodeKind, number> = {
+      subject: 0,
+      weakness: 1,
+      concept: 2,
+      task: 3,
+      worksheet: 4,
+      session: 5,
+      goal: 6,
+    };
+    return rankKind[a.kind] - rankKind[b.kind] || b.weight - a.weight;
+  });
+
+  const anchors = sorted.filter((n) => anchorIds.has(n.id)).slice(0, 6);
+  const ring1 = sorted.filter((n) => !anchors.includes(n) && (n.kind === "subject" || n.kind === "weakness" || n.kind === "concept"));
+  const ring2 = sorted.filter((n) => !anchors.includes(n) && !ring1.includes(n));
+
+  if (anchors.length === 1) {
+    pos.set(anchors[0].id, { x: cx, y: cy });
+  } else if (anchors.length > 1) {
+    anchors.forEach((n, i) => {
+      const a = (i / anchors.length) * Math.PI * 2 - Math.PI / 2;
+      pos.set(n.id, { x: cx + Math.cos(a) * 82, y: cy + Math.sin(a) * 58 });
+    });
+  }
+
+  ring1.forEach((n, i) => {
+    const a = (i / Math.max(1, ring1.length)) * Math.PI * 2 - Math.PI / 2;
+    const rx = anchors.length ? 225 : 175;
+    const ry = anchors.length ? 132 : 112;
+    pos.set(n.id, { x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry });
+  });
+
+  ring2.forEach((n, i) => {
+    const a = (i / Math.max(1, ring2.length)) * Math.PI * 2 - Math.PI / 3;
+    const rx = 345;
+    const ry = 178;
+    pos.set(n.id, { x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry });
+  });
+
+  // 4 quick spring-repulsion passes so connected nodes cluster cleanly without overlaps
+  for (let step = 0; step < 5; step++) {
+    for (const e of edges) {
+      const pa = pos.get(e.source);
+      const pb = pos.get(e.target);
+      if (!pa || !pb) continue;
+      const dx = pb.x - pa.x;
+      const dy = pb.y - pa.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const ideal = 125;
+      const f = ((dist - ideal) / dist) * 0.045;
+      if (!anchorIds.has(e.source)) {
+        pa.x += dx * f;
+        pa.y += dy * f;
+      }
+      if (!anchorIds.has(e.target)) {
+        pb.x -= dx * f;
+        pb.y -= dy * f;
+      }
+    }
+    for (let i = 0; i < sorted.length; i++) {
+      const pi = pos.get(sorted[i].id)!;
+      for (let j = i + 1; j < sorted.length; j++) {
+        const pj = pos.get(sorted[j].id)!;
+        const dx = pj.x - pi.x;
+        const dy = pj.y - pi.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        if (dist < 76) {
+          const push = (76 - dist) * 0.35;
+          const ux = dx / dist;
+          const uy = dy / dist;
+          pi.x -= ux * push;
+          pi.y -= uy * push;
+          pj.x += ux * push;
+          pj.y += uy * push;
+        }
+      }
+      pi.x = Math.max(54, Math.min(CANVAS_W - 54, pi.x));
+      pi.y = Math.max(38, Math.min(CANVAS_H - 38, pi.y));
+    }
+  }
+
+  for (const [id, p] of pinned) {
+    if (pos.has(id)) pos.set(id, { ...p });
+  }
+  return pos;
+}
+
 function renderKpiStrip(graph: StudyGraph): HTMLElement {
   const { stats } = graph;
   const totalEdges = Math.max(0, stats.edgeCount);
@@ -244,9 +379,7 @@ function renderBridgeCard(
   const color = subjectColor(bridge.subject);
   const trailNodes: (HTMLElement | string)[] = [];
   bridge.hops.forEach((hop, idx) => {
-    if (idx > 0) {
-      trailNodes.push(h("span", { class: "sg-trail-arrow", "aria-hidden": "true" }, "→"));
-    }
+    if (idx > 0) trailNodes.push(h("span", { class: "sg-trail-arrow", "aria-hidden": "true" }, "→"));
     const roleCls =
       idx === 0
         ? "weakness"
@@ -289,6 +422,20 @@ function renderBridgeCard(
       ),
     );
   }
+  if (bridge.taskId && deps.onPlanTask) {
+    const taskId = bridge.taskId;
+    actionBtns.push(
+      h(
+        "button",
+        {
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => void deps.onPlanTask?.(taskId),
+        },
+        "Plan It",
+      ),
+    );
+  }
   if (bridge.worksheetId && deps.onOpenWorksheets) {
     actionBtns.push(
       h(
@@ -328,32 +475,61 @@ function renderBridgeCard(
 
 /** Open the interactive Study Knowledge Graph Explorer sheet. */
 export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
-  const graph = buildStudyGraph(deps.state, deps.now());
-  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  let graph = buildStudyGraph(deps.state, deps.now());
+  let nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
   const clusters = buildClusterSummaries(graph);
+  const bottlenecks = computeBottlenecks(graph, 6);
+
+  // Interactive visual map state
+  let activeSubject = ""; // "" = all subjects
+  const activeKinds = new Set<StudyNodeKind>(ALL_KINDS);
+  let provFilter: "all" | "EXTRACTED" | "INFERRED" = "all";
+  let hopDepth: 1 | 2 = 2;
+  let selectedNodeId: string | null = graph.nodes[0]?.id ?? null;
+  let hoveredNodeId: string | null = null;
+  let pathFromId: string | null = null;
+  let pathToId: string | null = null;
+  let activePath: StudyGraphPath | null = null;
+  let zoom = 1;
+  let panX = 0;
+  let panY = 0;
+  const pinnedCoords = new Map<string, { x: number; y: number }>();
 
   const syncBadge = h("span", { class: "sg-sync-pill muted small", role: "status" }, "Local live graph · checking relay…");
-
   const searchInput = h("input", {
     type: "search",
     class: "sg-search-input",
     placeholder: "Query GraphRAG (e.g. modular arithmetic, momentum, AIME, slow splits…)",
     "aria-label": "Query Study Knowledge Graph",
   }) as HTMLInputElement;
+  const clearBtn = h("button", { type: "button", class: "btn ghost sm", hidden: true, onclick: () => setQuery("") }, "Clear") as HTMLButtonElement;
+  const queryMeta = h("span", { class: "sg-query-meta muted small" });
+  const resultsHost = h("div", { class: "sg-query-results stack tight" });
+  const canvasWrap = h("div", { class: "sg-canvas-wrap" });
+  const inspectorHost = h("aside", { class: "sg-inspector", "aria-label": "Selected node inspector" });
+  const pathBanner = h("div", { class: "sg-path-banner", hidden: true });
+  const zoomReadout = h("span", { class: "muted small" }, "100%");
 
-  const clearBtn = h(
+  let lastVisibleNodes: StudyNode[] = [];
+  let lastVisibleEdges: StudyEdge[] = [];
+
+  const exportBriefBtn = h(
     "button",
     {
       type: "button",
       class: "btn ghost sm",
-      hidden: true,
-      onclick: () => setQuery(""),
+      onclick: async () => {
+        const md = exportStudyGraphMarkdown(graph, lastVisibleNodes, lastVisibleEdges, activePath);
+        try {
+          await navigator.clipboard?.writeText(md);
+          deps.toast("Copied Study Knowledge Graph brief (Markdown) to clipboard.", "ok");
+        } catch {
+          deps.toast("Graph brief prepared (clipboard unavailable in this context).", "info");
+        }
+      },
     },
-    "Clear",
-  ) as HTMLButtonElement;
-
-  const queryMeta = h("span", { class: "sg-query-meta muted small" });
-  const resultsHost = h("div", { class: "sg-query-results stack tight" });
+    "Copy Brief (MD)",
+  );
 
   const chipButtons = QUICK_TOPICS.map((topic) =>
     h(
@@ -370,48 +546,598 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     ),
   );
 
-  const renderQueryResults = (q: string) => {
-    const trimmed = q.trim();
-    clearBtn.hidden = trimmed.length === 0;
-    for (const btn of chipButtons) {
-      const active = trimmed.toLowerCase() === (btn.textContent ?? "").trim().toLowerCase();
-      btn.classList.toggle("on", active);
-      btn.setAttribute("aria-pressed", String(active));
+  // Cluster switcher chips
+  const clusterFilterRow = h("div", { class: "chips sg-filter-chips", role: "group", "aria-label": "Filter by subject cluster" });
+  const kindFilterRow = h("div", { class: "chips sg-filter-chips", role: "group", "aria-label": "Filter node kinds" });
+  const provFilterRow = h("div", { class: "chips sg-filter-chips", role: "group", "aria-label": "Filter edge provenance" });
+  const depthSeg = h("div", { class: "seg", role: "group", "aria-label": "Neighborhood hops" });
+
+  let closeSheet: () => void = () => {};
+
+  const linkedTaskForNode = (n: StudyNode): { taskId: string; bucket: string } | null => {
+    if (n.kind === "task") {
+      const rawId = typeof n.meta?.taskId === "string" ? n.meta.taskId : n.id.replace(/^task:/, "");
+      if (deps.state.tasks.some((t) => t.id === rawId && t.status === "open")) {
+        return { taskId: rawId, bucket: resolveTaskBucket(deps.state, n.subject ?? "", rawId) };
+      }
+    }
+    for (const { other } of graph.adj.get(n.id) ?? []) {
+      if (other.kind === "task" && other.meta?.status === "open") {
+        const rawId = typeof other.meta?.taskId === "string" ? other.meta.taskId : other.id.replace(/^task:/, "");
+        return { taskId: rawId, bucket: resolveTaskBucket(deps.state, other.subject ?? n.subject ?? "", rawId) };
+      }
+    }
+    return null;
+  };
+
+  const applyViewBox = (svgRoot: SVGSVGElement) => {
+    const vw = CANVAS_W / zoom;
+    const vh = CANVAS_H / zoom;
+    const vx = (CANVAS_W - vw) / 2 - panX;
+    const vy = (CANVAS_H - vh) / 2 - panY;
+    svgRoot.setAttribute("viewBox", `${vx.toFixed(1)} ${vy.toFixed(1)} ${vw.toFixed(1)} ${vh.toFixed(1)}`);
+    zoomReadout.textContent = `${Math.round(zoom * 100)}%`;
+  };
+
+  const updateFiltersUI = () => {
+    clusterFilterRow.replaceChildren(
+      h("button", {
+        type: "button",
+        class: `chip ${activeSubject === "" ? "on" : "off"}`,
+        onclick: () => { activeSubject = ""; refreshAll(); },
+      }, "All Subjects"),
+      ...clusters.map((c) =>
+        h("button", {
+          type: "button",
+          class: `chip ${activeSubject === c.node.label ? "on" : "off"}`,
+          onclick: () => {
+            activeSubject = activeSubject === c.node.label ? "" : c.node.label;
+            if (activeSubject) selectedNodeId = c.node.id;
+            refreshAll();
+          },
+        }, `${c.node.label} (${c.openTasks + c.worksheets})`),
+      ),
+    );
+
+    kindFilterRow.replaceChildren(
+      h("button", {
+        type: "button",
+        class: `chip ${activeKinds.size === ALL_KINDS.length ? "on" : "off"}`,
+        onclick: () => {
+          for (const k of ALL_KINDS) activeKinds.add(k);
+          refreshAll();
+        },
+      }, "All Kinds"),
+      ...ALL_KINDS.map((k) =>
+        h("button", {
+          type: "button",
+          class: `chip ${activeKinds.has(k) ? "on" : "off"}`,
+          onclick: () => {
+            if (activeKinds.has(k) && activeKinds.size > 1) activeKinds.delete(k);
+            else activeKinds.add(k);
+            refreshAll();
+          },
+        }, KIND_LABELS[k]),
+      ),
+    );
+
+    provFilterRow.replaceChildren(
+      ...([
+        ["all", "All Edges"],
+        ["EXTRACTED", "Extracted"],
+        ["INFERRED", "Inferred"],
+      ] as const).map(([val, lbl]) =>
+        h("button", {
+          type: "button",
+          class: `chip ${provFilter === val ? "on" : "off"}`,
+          onclick: () => { provFilter = val; refreshAll(); },
+        }, lbl),
+      ),
+    );
+
+    depthSeg.replaceChildren(
+      ...([1, 2] as const).map((d) =>
+        h("button", {
+          type: "button",
+          class: hopDepth === d ? "on" : "",
+          "aria-pressed": String(hopDepth === d),
+          onclick: () => { hopDepth = d; refreshAll(); },
+        }, `${d}-Hop`),
+      ),
+    );
+  };
+
+  const renderPathBanner = () => {
+    if (!pathFromId) {
+      pathBanner.hidden = true;
+      pathBanner.replaceChildren();
+      return;
+    }
+    pathBanner.hidden = false;
+    const fromNode = nodeMap.get(pathFromId);
+    if (!pathToId) {
+      pathBanner.replaceChildren(
+        h("span", { class: "small" }, `Path start: `, h("strong", null, fromNode?.label ?? pathFromId), " — click any second node on the map to trace the shortest study chain."),
+        h("button", {
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => { pathFromId = null; pathToId = null; activePath = null; renderPathBanner(); refreshAll(); },
+        }, "Cancel"),
+      );
+      return;
+    }
+    const hops = activePath?.nodes.length
+      ? activePath.nodes.map((n, i) => [
+          i > 0 ? h("span", { class: "sg-trail-arrow" }, "→") : null,
+          h("button", {
+            type: "button",
+            class: "sg-mini-tag",
+            onclick: () => { selectedNodeId = n.id; renderInspector(); },
+          }, n.label),
+        ])
+      : [h("span", { class: "muted small" }, "No connected path found in the current graph.")];
+    pathBanner.replaceChildren(
+      h("div", { class: "sg-path-hops" }, h("b", { class: "small" }, "Shortest Path: "), ...hops.flat()),
+      h("button", {
+        type: "button",
+        class: "btn ghost sm",
+        onclick: () => { pathFromId = null; pathToId = null; activePath = null; renderPathBanner(); refreshAll(); },
+      }, "Clear Path"),
+    );
+  };
+
+  const renderInspector = () => {
+    const n = selectedNodeId ? nodeMap.get(selectedNodeId) : undefined;
+    if (!n) {
+      inspectorHost.replaceChildren(
+        h("p", { class: "muted small" }, "Click any node on the interactive map to inspect connections, trace paths, or launch focus/scheduling."),
+      );
+      return;
+    }
+    const neighbors = (graph.adj.get(n.id) ?? []).filter(({ edge }) => provFilter === "all" || edge.confidence === provFilter);
+    const linked = linkedTaskForNode(n);
+    const isTaskOpen = n.kind === "task" && n.meta?.status === "open";
+    const taskRawId = typeof n.meta?.taskId === "string" ? n.meta.taskId : n.id.replace(/^task:/, "");
+
+    const actions: HTMLElement[] = [
+      h("button", {
+        type: "button",
+        class: "btn ghost sm",
+        onclick: () => setQuery(n.label),
+      }, "Filter to Node"),
+      h("button", {
+        type: "button",
+        class: `btn sm ${pathFromId === n.id ? "primary" : "ghost"}`,
+        onclick: () => {
+          pathFromId = n.id;
+          pathToId = null;
+          activePath = null;
+          renderPathBanner();
+          deps.toast(`Path start: ${n.label}. Click another node to trace.`, "info");
+        },
+      }, pathFromId === n.id ? "Pick Target…" : "Trace Path From Here"),
+    ];
+
+    if (linked && deps.onFocusTask) {
+      actions.unshift(
+        h("button", {
+          type: "button",
+          class: "btn primary sm",
+          onclick: () => {
+            closeSheet();
+            deps.onFocusTask?.(linked.taskId, linked.bucket);
+          },
+        }, svg(ICON.play), "Focus"),
+      );
+    }
+    if (isTaskOpen && deps.onPlanTask) {
+      actions.push(
+        h("button", {
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => void deps.onPlanTask?.(taskRawId),
+        }, "Schedule"),
+      );
+    }
+    if (isTaskOpen && deps.onMarkTaskDone) {
+      actions.push(
+        h("button", {
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => {
+            deps.onMarkTaskDone?.(taskRawId);
+            graph = buildStudyGraph(deps.state, deps.now());
+            nodeMap = new Map(graph.nodes.map((x) => [x.id, x]));
+            refreshAll();
+          },
+        }, svg(ICON.check), "Mark Done"),
+      );
+    }
+    if (isTaskOpen && deps.onOpenTask) {
+      actions.push(
+        h("button", {
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => {
+            closeSheet();
+            deps.onOpenTask?.(taskRawId);
+          },
+        }, "Open Task"),
+      );
+    }
+    if (n.kind === "worksheet" && deps.onOpenWorksheets) {
+      actions.push(
+        h("button", {
+          type: "button",
+          class: "btn ghost sm",
+          onclick: () => {
+            closeSheet();
+            deps.onOpenWorksheets?.();
+          },
+        }, "Open Worksheet"),
+      );
     }
 
-    const res = queryStudyGraph(graph, trimmed, 450);
-    queryMeta.textContent = `${res.tokensUsed} / 450 tokens · ${res.matchedNodes.length} matched node${res.matchedNodes.length === 1 ? "" : "s"} · ${res.edges.length} edge${res.edges.length === 1 ? "" : "s"}`;
-
-    resultsHost.replaceChildren();
-
-    if (graph.nodes.length === 0) {
-      resultsHost.append(
-        h(
-          "p",
-          { class: "muted small" },
-          "Your knowledge graph has no tasks, worksheets, grades, or goals yet. Add work or sync Canvas to populate it.",
+    inspectorHost.replaceChildren(
+      h("div", { class: "sg-insp-head" },
+        h("div", { class: "row wrap", style: "gap:6px;align-items:center" },
+          h("span", { class: `sg-kind-badge kind-${n.kind}` }, KIND_LABELS[n.kind]),
+          n.subject ? h("span", { class: `pill sg-subj-pill ${subjectColor(n.subject)}` }, n.subject) : null,
+          h("small", { class: "muted" }, `Weight ${n.weight.toFixed(1)}`),
         ),
+        h("h4", { class: "sg-insp-title" }, n.label),
+        n.detail ? h("p", { class: "muted small" }, n.detail) : null,
+      ),
+      h("div", { class: "row wrap", style: "gap:6px" }, ...actions),
+      neighbors.length
+        ? h("div", { class: "sg-insp-links" },
+            h("small", { class: "muted" }, `Connected neighbors (${neighbors.length}):`),
+            h("div", { class: "sg-cluster-concepts" },
+              ...neighbors.slice(0, 12).map(({ edge, other }) =>
+                h("button", {
+                  type: "button",
+                  class: "sg-mini-tag",
+                  title: `${RELATION_LABELS[edge.relation] ?? edge.relation} (${edge.confidence} ${Math.round(edge.score * 100)}%)`,
+                  onclick: () => {
+                    if (pathFromId && pathFromId !== other.id && !pathToId) {
+                      pathToId = other.id;
+                      activePath = findConceptPath(graph, pathFromId, pathToId);
+                      renderPathBanner();
+                    }
+                    selectedNodeId = other.id;
+                    refreshAll();
+                  },
+                }, `${other.label} · ${RELATION_LABELS[edge.relation] ?? edge.relation}`),
+              ),
+            ),
+          )
+        : h("p", { class: "muted small" }, "No edges matching current provenance filter."),
+    );
+  };
+
+  const renderSvgCanvas = (subNodes: StudyNode[], subEdges: StudyEdge[], anchorIds: Set<string>) => {
+    if (!subNodes.length) {
+      canvasWrap.replaceChildren(
+        h("div", { class: "sg-empty-inline muted small" }, "No nodes match the current query & filters. Reset filters or clear the query."),
       );
       return;
     }
 
-    // 1. Matched nodes
+    const pos = layoutSubgraph(subNodes, subEdges, anchorIds, pinnedCoords);
+    const pathEdgeKeys = new Set<string>(
+      (activePath?.edges ?? []).map((e) => `${e.source}|${e.relation}|${e.target}`),
+    );
+    const pathNodeIds = new Set<string>((activePath?.nodes ?? []).map((n) => n.id));
+    const focusId = hoveredNodeId ?? selectedNodeId;
+    const focusNeighbors = new Set<string>();
+    if (focusId) {
+      focusNeighbors.add(focusId);
+      for (const e of subEdges) {
+        if (e.source === focusId) focusNeighbors.add(e.target);
+        if (e.target === focusId) focusNeighbors.add(e.source);
+      }
+    }
+
+    const svgRoot = svgEl("svg", {
+      class: "sg-svg-canvas",
+      role: "img",
+      "aria-label": "Interactive Study Knowledge Graph map",
+    });
+    const defs = svgEl("defs", {},
+      svgEl("marker", { id: "sg-arrow", viewBox: "0 0 10 10", refX: "9", refY: "5", markerWidth: "5", markerHeight: "5", orient: "auto-start-reverse" },
+        svgEl("path", { d: "M 0 1 L 10 5 L 0 9 z", fill: "currentColor" }),
+      ),
+    );
+    svgRoot.appendChild(defs);
+
+    const edgeLayer = svgEl("g", { class: "sg-svg-edges" });
+    const nodeLayer = svgEl("g", { class: "sg-svg-nodes" });
+    const edgeDom = new Map<StudyEdge, SVGLineElement>();
+
+    for (const e of subEdges) {
+      const pa = pos.get(e.source);
+      const pb = pos.get(e.target);
+      if (!pa || !pb) continue;
+      const eKey = `${e.source}|${e.relation}|${e.target}`;
+      const onPath = pathEdgeKeys.has(eKey);
+      const connectedToFocus = !focusId || e.source === focusId || e.target === focusId;
+      const stroke = onPath ? "#f59e0b" : e.relation === "weakness_in" ? "#ef4444" : e.confidence === "EXTRACTED" ? "#6366f1" : "#94a3b8";
+      const line = svgEl("line", {
+        x1: pa.x.toFixed(1),
+        y1: pa.y.toFixed(1),
+        x2: pb.x.toFixed(1),
+        y2: pb.y.toFixed(1),
+        stroke,
+        "stroke-width": onPath ? 3.2 : e.source === focusId || e.target === focusId ? 2.2 : 1.3,
+        "stroke-opacity": onPath ? 1 : connectedToFocus ? 0.72 : 0.16,
+        ...(e.confidence === "INFERRED" ? { "stroke-dasharray": "5 4" } : {}),
+      });
+      if (e.relation === "prereq_of" || e.relation === "weakness_in") {
+        line.setAttribute("marker-end", "url(#sg-arrow)");
+      }
+      edgeDom.set(e, line);
+      edgeLayer.appendChild(line);
+    }
+
+    for (const n of subNodes) {
+      const p = pos.get(n.id)!;
+      const r = Math.max(9, Math.min(20, 9 + n.weight * 0.9));
+      const isSel = selectedNodeId === n.id;
+      const onPath = pathNodeIds.has(n.id);
+      const dimmed = focusId ? !focusNeighbors.has(n.id) : false;
+      const fill = KIND_FILL[n.kind] ?? "#6366f1";
+      const g = svgEl("g", {
+        class: `sg-svg-node${isSel ? " is-selected" : ""}${onPath ? " on-path" : ""}${dimmed ? " is-dim" : ""}`,
+        transform: `translate(${p.x.toFixed(1)}, ${p.y.toFixed(1)})`,
+        style: "cursor:grab",
+      });
+      const ring = isSel || onPath
+        ? svgEl("circle", {
+            r: String(r + 5),
+            fill: "none",
+            stroke: onPath ? "#f59e0b" : "#4f46e5",
+            "stroke-width": "2.4",
+            "stroke-opacity": "0.9",
+          })
+        : null;
+      const circle = svgEl("circle", {
+        r: String(r),
+        fill,
+        stroke: "#ffffff",
+        "stroke-width": "2",
+      });
+      const short = n.label.length > 22 ? `${n.label.slice(0, 21)}…` : n.label;
+      const label = svgEl("text", {
+        x: "0",
+        y: String(r + 14),
+        "text-anchor": "middle",
+        class: "sg-svg-label",
+      });
+      label.textContent = short;
+      const titleEl = svgEl("title");
+      titleEl.textContent = `${KIND_LABELS[n.kind]}: ${n.label}${n.detail ? ` — ${n.detail}` : ""}`;
+      g.appendChild(titleEl);
+      if (ring) g.appendChild(ring);
+      g.appendChild(circle);
+      g.appendChild(label);
+
+      // Drag node to pin coordinates cleanly, or click to inspect / trace path
+      g.addEventListener("pointerdown", (ev: PointerEvent) => {
+        ev.stopPropagation();
+        const startClientX = ev.clientX;
+        const startClientY = ev.clientY;
+        const startPos = { ...p };
+        const rect = svgRoot.getBoundingClientRect();
+        const scaleX = (CANVAS_W / zoom) / Math.max(1, rect.width);
+        const scaleY = (CANVAS_H / zoom) / Math.max(1, rect.height);
+        let moved = false;
+
+        const onMove = (mv: PointerEvent) => {
+          const dx = (mv.clientX - startClientX) * scaleX;
+          const dy = (mv.clientY - startClientY) * scaleY;
+          if (Math.hypot(mv.clientX - startClientX, mv.clientY - startClientY) > 4) moved = true;
+          const nx = Math.max(30, Math.min(CANVAS_W - 30, startPos.x + dx));
+          const ny = Math.max(24, Math.min(CANVAS_H - 24, startPos.y + dy));
+          p.x = nx;
+          p.y = ny;
+          pinnedCoords.set(n.id, { x: nx, y: ny });
+          g.setAttribute("transform", `translate(${nx.toFixed(1)}, ${ny.toFixed(1)})`);
+          for (const e of subEdges) {
+            const line = edgeDom.get(e);
+            if (!line) continue;
+            if (e.source === n.id) {
+              line.setAttribute("x1", nx.toFixed(1));
+              line.setAttribute("y1", ny.toFixed(1));
+            } else if (e.target === n.id) {
+              line.setAttribute("x2", nx.toFixed(1));
+              line.setAttribute("y2", ny.toFixed(1));
+            }
+          }
+        };
+        const onUp = () => {
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          if (!moved) {
+            if (pathFromId && pathFromId !== n.id && !pathToId) {
+              pathToId = n.id;
+              activePath = findConceptPath(graph, pathFromId, pathToId);
+              renderPathBanner();
+            }
+            selectedNodeId = n.id;
+            refreshAll();
+          }
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+      });
+
+      g.addEventListener("pointerenter", () => {
+        if (hoveredNodeId !== n.id) {
+          hoveredNodeId = n.id;
+          for (const nodeEl of nodeLayer.children) nodeEl.classList.add("is-dim");
+          g.classList.remove("is-dim");
+          for (const [edge, line] of edgeDom) {
+            const hit = edge.source === n.id || edge.target === n.id;
+            line.setAttribute("stroke-opacity", hit ? "0.95" : "0.12");
+            if (hit) {
+              const otherId = edge.source === n.id ? edge.target : edge.source;
+              for (const child of nodeLayer.children) {
+                if (child.getAttribute("data-id") === otherId) child.classList.remove("is-dim");
+              }
+            }
+          }
+        }
+      });
+      g.addEventListener("pointerleave", () => {
+        hoveredNodeId = null;
+        for (const child of nodeLayer.children) {
+          const cid = child.getAttribute("data-id") ?? "";
+          child.classList.toggle("is-dim", !!selectedNodeId && cid !== selectedNodeId && !subEdges.some((e) => (e.source === selectedNodeId && e.target === cid) || (e.target === selectedNodeId && e.source === cid)));
+        }
+        for (const [edge, line] of edgeDom) {
+          const eKey = `${edge.source}|${edge.relation}|${edge.target}`;
+          const onPath = pathEdgeKeys.has(eKey);
+          const connected = !selectedNodeId || edge.source === selectedNodeId || edge.target === selectedNodeId;
+          line.setAttribute("stroke-opacity", onPath ? "1" : connected ? "0.72" : "0.16");
+        }
+      });
+      g.setAttribute("data-id", n.id);
+      nodeLayer.appendChild(g);
+    }
+
+    svgRoot.appendChild(edgeLayer);
+    svgRoot.appendChild(nodeLayer);
+    applyViewBox(svgRoot);
+
+    // Background drag-to-pan and wheel-to-zoom
+    svgRoot.addEventListener("pointerdown", (ev: PointerEvent) => {
+      if (ev.target !== svgRoot) return;
+      const sx = ev.clientX;
+      const sy = ev.clientY;
+      const spx = panX;
+      const spy = panY;
+      const rect = svgRoot.getBoundingClientRect();
+      const scaleX = (CANVAS_W / zoom) / Math.max(1, rect.width);
+      const scaleY = (CANVAS_H / zoom) / Math.max(1, rect.height);
+      const onMove = (mv: PointerEvent) => {
+        panX = spx + (mv.clientX - sx) * scaleX;
+        panY = spy + (mv.clientY - sy) * scaleY;
+        applyViewBox(svgRoot);
+      };
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    });
+    svgRoot.addEventListener("wheel", (ev: WheelEvent) => {
+      ev.preventDefault();
+      zoom = Math.max(0.55, Math.min(2.4, zoom * (ev.deltaY < 0 ? 1.12 : 0.9)));
+      applyViewBox(svgRoot);
+    }, { passive: false });
+
+    const legend = h("div", { class: "sg-legend small muted" },
+      ...ALL_KINDS.map((k) =>
+        h("span", { class: "sg-legend-item" },
+          h("i", { class: "sg-legend-dot", style: `background:${KIND_FILL[k]}` }),
+          KIND_LABELS[k],
+        ),
+      ),
+      h("span", { class: "sg-legend-hint" }, "Drag nodes to arrange · Drag background to pan · Scroll to zoom"),
+    );
+
+    canvasWrap.replaceChildren(svgRoot, legend);
+  };
+
+  const renderQueryResults = (q: string) => {
+    const effectiveQuery = activeSubject && !q.trim() ? activeSubject : q.trim();
+    clearBtn.hidden = q.trim().length === 0 && activeSubject === "";
+    for (const btn of chipButtons) {
+      const active = q.trim().toLowerCase() === (btn.textContent ?? "").trim().toLowerCase();
+      btn.classList.toggle("on", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+
+    const res = queryStudyGraph(graph, effectiveQuery, 450);
+
+    // Build filtered subgraph for interactive SVG + lists
+    const keepNode = (n: StudyNode) =>
+      activeKinds.has(n.kind) &&
+      (!activeSubject || n.subject === activeSubject || n.label === activeSubject || (selectedNodeId === n.id));
+
+    let visibleNodes = res.matchedNodes.filter(keepNode);
+    if (!visibleNodes.length && activeSubject) {
+      const subjNode = graph.nodes.find((n) => n.kind === "subject" && n.label === activeSubject);
+      if (subjNode) visibleNodes = [subjNode, ...(graph.adj.get(subjNode.id) ?? []).map((x) => x.other).filter(keepNode)];
+    }
+    const visibleSet = new Set(visibleNodes.map((n) => n.id));
+
+    // Optionally trim 2-hop when user picked 1-hop depth from selectedNodeId or top seeds
+    let filteredEdges = res.edges.filter((e) => {
+      if (provFilter !== "all" && e.confidence !== provFilter) return false;
+      if (!visibleSet.has(e.source) || !visibleSet.has(e.target)) return false;
+      if (hopDepth === 1 && selectedNodeId && visibleSet.has(selectedNodeId)) {
+        return e.source === selectedNodeId || e.target === selectedNodeId;
+      }
+      return true;
+    });
+
+    if (activePath?.nodes.length) {
+      for (const pn of activePath.nodes) {
+        if (!visibleSet.has(pn.id)) {
+          visibleNodes.push(pn);
+          visibleSet.add(pn.id);
+        }
+      }
+      for (const pe of activePath.edges) {
+        if (!filteredEdges.includes(pe)) filteredEdges.push(pe);
+      }
+    }
+
+    const canvasNodes = visibleNodes.slice(0, 28);
+    const canvasIds = new Set(canvasNodes.map((n) => n.id));
+    const canvasEdges = filteredEdges.filter((e) => canvasIds.has(e.source) && canvasIds.has(e.target));
+    const anchorIds = new Set<string>(
+      (selectedNodeId && canvasIds.has(selectedNodeId) ? [selectedNodeId] : canvasNodes.slice(0, 2).map((n) => n.id)),
+    );
+
+    lastVisibleNodes = visibleNodes;
+    lastVisibleEdges = filteredEdges;
+
+    queryMeta.textContent = `${res.tokensUsed} / 450 tokens · ${visibleNodes.length} node${visibleNodes.length === 1 ? "" : "s"} · ${filteredEdges.length} edge${filteredEdges.length === 1 ? "" : "s"}`;
+
+    renderSvgCanvas(canvasNodes, canvasEdges, anchorIds);
+    renderInspector();
+
+    resultsHost.replaceChildren();
+    if (graph.nodes.length === 0) {
+      resultsHost.append(
+        h("p", { class: "muted small" }, "Your knowledge graph has no tasks, worksheets, grades, or goals yet. Add work or sync Canvas to populate it."),
+      );
+      return;
+    }
+
     const nodesBlock = h(
       "div",
       { class: "sg-subblock" },
-      h("h4", null, trimmed ? `Matched nodes (${res.matchedNodes.length})` : `Top salient nodes (${res.matchedNodes.length})`),
-      res.matchedNodes.length
+      h("h4", null, effectiveQuery ? `Matched nodes (${visibleNodes.length})` : `Top salient nodes (${visibleNodes.length})`),
+      visibleNodes.length
         ? h(
             "div",
             { class: "sg-node-grid" },
-            res.matchedNodes.slice(0, 12).map((n) =>
+            visibleNodes.slice(0, 14).map((n) =>
               h(
                 "button",
                 {
                   type: "button",
-                  class: `sg-node-chip kind-${n.kind}`,
+                  class: `sg-node-chip kind-${n.kind}${selectedNodeId === n.id ? " is-selected" : ""}`,
                   title: n.detail ? `${n.label} — ${n.detail}` : n.label,
-                  onclick: () => setQuery(n.label),
+                  onclick: () => {
+                    selectedNodeId = n.id;
+                    renderInspector();
+                    setQuery(n.label);
+                  },
                 },
                 h("span", { class: `sg-kind-badge kind-${n.kind}` }, KIND_LABELS[n.kind]),
                 h("span", { class: "sg-node-label" }, n.label),
@@ -419,24 +1145,21 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
               ),
             ),
           )
-        : h("p", { class: "muted small" }, "No nodes matched that query directly."),
+        : h("p", { class: "muted small" }, "No nodes matched that query & filter."),
     );
 
-    // 2. 2-hop neighborhood edges with EXTRACTED/INFERRED + confidence score
-    const sortedEdges = [...res.edges].sort(
-      (a, b) =>
-        (a.confidence === b.confidence ? 0 : a.confidence === "EXTRACTED" ? -1 : 1) ||
-        b.score - a.score,
+    const sortedEdges = [...filteredEdges].sort(
+      (a, b) => (a.confidence === b.confidence ? 0 : a.confidence === "EXTRACTED" ? -1 : 1) || b.score - a.score,
     );
     const edgesBlock = h(
       "div",
       { class: "sg-subblock" },
-      h("h4", null, `2-hop neighborhood edges (${res.edges.length})`),
+      h("h4", null, `${hopDepth}-hop neighborhood edges (${filteredEdges.length})`),
       sortedEdges.length
         ? h(
             "ul",
             { class: "sg-edge-list" },
-            sortedEdges.slice(0, 16).map((e) => {
+            sortedEdges.slice(0, 14).map((e) => {
               const src = nodeMap.get(e.source)?.label ?? e.source;
               const dst = nodeMap.get(e.target)?.label ?? e.target;
               const pct = Math.round(e.score * 100);
@@ -455,39 +1178,80 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
               );
             }),
           )
-        : h("p", { class: "muted small" }, "No connected edges in the 2-hop neighborhood."),
+        : h("p", { class: "muted small" }, "No connected edges match your current depth & provenance filters."),
     );
 
-    // 3. Summarized GraphRAG context lines
     const linesBlock = h(
       "div",
       { class: "sg-subblock" },
       h("h4", null, `GraphRAG context summary (${res.lines.length} line${res.lines.length === 1 ? "" : "s"})`),
-      res.lines.length
-        ? h("ul", { class: "sg-lines-list" }, res.lines.map(renderContextLine))
-        : h("p", { class: "muted small" }, "No summary lines generated for this query."),
+      res.lines.length ? h("ul", { class: "sg-lines-list" }, res.lines.map(renderContextLine)) : h("p", { class: "muted small" }, "No summary lines generated for this query."),
     );
 
     resultsHost.append(nodesBlock, edgesBlock, linesBlock);
   };
 
+  const refreshAll = () => {
+    updateFiltersUI();
+    renderPathBanner();
+    renderQueryResults(searchInput.value);
+  };
+
   const setQuery = (next: string, scrollIntoView = false) => {
     searchInput.value = next;
-    renderQueryResults(next);
+    if (next === "" && activeSubject) activeSubject = "";
+    refreshAll();
     if (scrollIntoView) {
       searchInput.scrollIntoView({ behavior: "smooth", block: "nearest" });
       searchInput.focus();
     }
   };
 
-  searchInput.addEventListener("input", () => {
-    renderQueryResults(searchInput.value);
-  });
+  searchInput.addEventListener("input", () => refreshAll());
+  refreshAll();
 
-  // Initial broad GraphRAG render
-  renderQueryResults("");
-
-  let closeSheet: () => void = () => {};
+  const bottlenecksSection = bottlenecks.length
+    ? h(
+        "section",
+        { class: "sg-card" },
+        h(
+          "div",
+          { class: "sg-section-head" },
+          h("div", null, h("h3", null, "Study Bottlenecks & High-Impact Concepts"), h("p", { class: "muted small" }, "Skills combining the most weakness alerts and pending open assignments.")),
+          h("span", { class: "pill" }, `${bottlenecks.length} bottleneck${bottlenecks.length === 1 ? "" : "s"}`),
+        ),
+        h(
+          "div",
+          { class: "sg-bottlenecks" },
+          bottlenecks.map((bk) => {
+            const act = bk.actionTask ? linkedTaskForNode(bk.actionTask) : null;
+            return h(
+              "div",
+              { class: "sg-bottleneck-card" },
+              h("div", { class: "sg-bottleneck-top" },
+                h("strong", null, bk.node.label),
+                h("span", { class: "sg-score-badge" }, `Impact ${bk.score.toFixed(1)}`),
+              ),
+              h("small", { class: "muted" }, `${bk.weaknessCount} weakness${bk.weaknessCount === 1 ? "" : "es"} · ${bk.openTaskCount} open task${bk.openTaskCount === 1 ? "" : "s"}`),
+              h("div", { class: "row wrap", style: "gap:6px;margin-top:4px" },
+                h("button", {
+                  type: "button",
+                  class: "btn ghost sm",
+                  onclick: () => { selectedNodeId = bk.node.id; setQuery(bk.node.label, true); },
+                }, "Inspect"),
+                act && deps.onFocusTask
+                  ? h("button", {
+                      type: "button",
+                      class: "btn primary sm",
+                      onclick: () => { closeSheet(); deps.onFocusTask?.(act.taskId, act.bucket); },
+                    }, svg(ICON.play), "Practice Top Task")
+                  : null,
+              ),
+            );
+          }),
+        ),
+      )
+    : null;
 
   const bridgesSection = h(
     "section",
@@ -495,32 +1259,16 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     h(
       "div",
       { class: "sg-section-head" },
-      h(
-        "div",
-        null,
-        h("h3", null, "Weakness → Concept → Practice Bridges"),
-        h("p", { class: "muted small" }, "Multi-hop chains connecting grade dips, missing work, problem gaps & slow splits to open practice."),
-      ),
+      h("div", null, h("h3", null, "Weakness → Concept → Practice Bridges"), h("p", { class: "muted small" }, "Multi-hop chains connecting grade dips, missing work, problem gaps & slow splits to open practice.")),
       h("span", { class: "pill" }, `${graph.bridges.length} bridge${graph.bridges.length === 1 ? "" : "s"}`),
     ),
     graph.bridges.length
       ? h(
           "div",
           { class: "sg-bridges" },
-          graph.bridges.slice(0, 12).map((b) =>
-            renderBridgeCard(
-              b,
-              deps,
-              () => closeSheet(),
-              (q) => setQuery(q, true),
-            ),
-          ),
+          graph.bridges.slice(0, 12).map((b) => renderBridgeCard(b, deps, () => closeSheet(), (q) => setQuery(q, true))),
         )
-      : h(
-          "div",
-          { class: "sg-empty-inline muted small" },
-          "No weakness-to-practice bridges detected yet — slipping grades, missing flags, low-accuracy problem logs, or ≥12m review splits will surface linked worksheets and tasks here.",
-        ),
+      : h("div", { class: "sg-empty-inline muted small" }, "No weakness-to-practice bridges detected yet — slipping grades, missing flags, low-accuracy problem logs, or ≥12m review splits will surface linked worksheets and tasks here."),
   );
 
   const clustersSection = h(
@@ -529,12 +1277,7 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     h(
       "div",
       { class: "sg-section-head" },
-      h(
-        "div",
-        null,
-        h("h3", null, "Subject Clusters Overview"),
-        h("p", { class: "muted small" }, "Buckets and courses indexed with open tasks, worksheets, concepts, and weakness signals."),
-      ),
+      h("div", null, h("h3", null, "Subject Clusters Overview"), h("p", { class: "muted small" }, "Buckets and courses indexed with open tasks, worksheets, concepts, and weakness signals.")),
       h("span", { class: "pill" }, `${clusters.length} cluster${clusters.length === 1 ? "" : "s"}`),
     ),
     clusters.length
@@ -549,15 +1292,11 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
                 "div",
                 { class: "sg-cluster-head" },
                 h("span", { class: `pill sg-subj-pill ${c.color}` }, c.node.label),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "link sg-cluster-explore",
-                    onclick: () => setQuery(c.node.label, true),
-                  },
-                  "Explore",
-                ),
+                h("button", {
+                  type: "button",
+                  class: "link sg-cluster-explore",
+                  onclick: () => { activeSubject = c.node.label; selectedNodeId = c.node.id; setQuery(c.node.label, true); },
+                }, "Focus Cluster"),
               ),
               h(
                 "div",
@@ -565,70 +1304,62 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
                 h("span", null, h("strong", null, String(c.openTasks)), " open task", c.openTasks === 1 ? "" : "s"),
                 h("span", null, h("strong", null, String(c.worksheets)), " worksheet", c.worksheets === 1 ? "" : "s"),
                 h("span", null, h("strong", null, String(c.concepts.length)), " concept", c.concepts.length === 1 ? "" : "s"),
-                h(
-                  "span",
-                  { class: c.weaknesses.length ? "sg-warn-text" : "" },
-                  h("strong", null, String(c.weaknesses.length)),
-                  " weakness",
-                  c.weaknesses.length === 1 ? "" : "es",
-                ),
+                h("span", { class: c.weaknesses.length ? "sg-warn-text" : "" }, h("strong", null, String(c.weaknesses.length)), " weakness", c.weaknesses.length === 1 ? "" : "es"),
               ),
               c.concepts.length
                 ? h(
                     "div",
                     { class: "sg-cluster-concepts" },
                     c.concepts.slice(0, 4).map((cn) =>
-                      h(
-                        "button",
-                        {
-                          type: "button",
-                          class: "sg-mini-tag",
-                          onclick: () => setQuery(cn.label, true),
-                        },
-                        cn.label,
-                      ),
+                      h("button", { type: "button", class: "sg-mini-tag", onclick: () => { selectedNodeId = cn.id; setQuery(cn.label, true); } }, cn.label),
                     ),
                   )
                 : h("p", { class: "muted small" }, "No specific concepts tagged yet."),
-              c.weaknesses.length
-                ? h("p", { class: "sg-cluster-weak small" }, `Watch: ${c.weaknesses[0].label}`)
-                : null,
+              c.weaknesses.length ? h("p", { class: "sg-cluster-weak small" }, `Watch: ${c.weaknesses[0].label}`) : null,
             ),
           ),
         )
       : h("p", { class: "muted small" }, "No subject clusters indexed yet."),
   );
 
+  const mapControls = h(
+    "div",
+    { class: "sg-canvas-toolbar" },
+    h("div", { class: "row wrap", style: "gap:6px;align-items:center" },
+      depthSeg,
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => { zoom = Math.min(2.4, zoom * 1.2); refreshAll(); } }, "+ Zoom"),
+      h("button", { type: "button", class: "btn ghost sm", onclick: () => { zoom = Math.max(0.55, zoom / 1.2); refreshAll(); } }, "− Zoom"),
+      zoomReadout,
+      h("button", {
+        type: "button",
+        class: "btn ghost sm",
+        onclick: () => { zoom = 1; panX = 0; panY = 0; pinnedCoords.clear(); refreshAll(); },
+      }, "Reset Layout"),
+    ),
+    exportBriefBtn,
+  );
+
   const querySection = h(
     "section",
     { class: "sg-card sg-query-card" },
-    h(
-      "div",
-      { class: "sg-section-head" },
-      h("h3", null, "Interactive GraphRAG Query"),
-      queryMeta,
-    ),
-    h(
-      "div",
-      { class: "sg-search-row" },
-      searchInput,
-      clearBtn,
-    ),
+    h("div", { class: "sg-section-head" }, h("h3", null, "Interactive Knowledge Graph Map & GraphRAG Explorer"), queryMeta),
+    h("div", { class: "sg-search-row" }, searchInput, clearBtn),
     h("div", { class: "chips sg-topic-chips" }, chipButtons),
+    clusterFilterRow,
+    h("div", { class: "row wrap", style: "gap:8px;justify-content:space-between" }, kindFilterRow, provFilterRow),
+    mapControls,
+    pathBanner,
+    h("div", { class: "sg-map-layout" }, canvasWrap, inspectorHost),
     resultsHost,
   );
 
   const body = h(
     "div",
     { class: "sg-sheet stack" },
-    h(
-      "div",
-      { class: "sg-topbar" },
-      h("p", { class: "muted small" }, "Live Graphify-style multi-hop index across tasks, Drive worksheets, grades, problem logs & subtimer splits."),
-      syncBadge,
-    ),
+    h("div", { class: "sg-topbar" }, h("p", { class: "muted small" }, "Interactive multi-hop Study Map: drag nodes, pan/zoom, trace prereq paths, isolate bottlenecks & launch practice."), syncBadge),
     renderKpiStrip(graph),
     querySection,
+    bottlenecksSection,
     bridgesSection,
     clustersSection,
   );
@@ -639,7 +1370,6 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     focusSelector: ".sg-search-input",
   });
 
-  // Optionally refresh server stats silently via GET /api/study-graph
   void deps
     .api<ServerStudyGraphReport>("/api/study-graph")
     .then((rep) => {

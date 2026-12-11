@@ -56,7 +56,7 @@ export const isPlanningRequest = (text: string): boolean => {
 export interface Section {
   name: string;
   text: string;
-  /** higher is kept longer; Infinity is never touched */
+  /** higher is kept longer; Infinity is kept longest but still droppable/truncatable under budget pressure */
   keep: number;
   /** a smaller version, tried before leaving the section out */
   short?: () => string;
@@ -67,7 +67,10 @@ export interface Fitted { text: string; tokens: number; budget: number; sections
 export function fitContext(sections: Section[], budget: number): Fitted {
   const parts = sections.filter((s) => s.text).map((s) => ({ ...s, state: "full" as SectionUse["state"] }));
   const total = () => parts.reduce((n, p) => n + (p.state === "left out" ? 0 : estimateTokens(p.text)), 0);
-  const weakest = parts.filter((p) => p.keep !== Infinity).sort((a, b) => a.keep - b.keep);
+  // Weakest first. Infinity-keep sections are still shortened/dropped last (never first), so
+  // fitContext can honour the budget instead of silently returning over-budget text; callers
+  // that need a section to survive pressure should give it a high finite keep (see llmClient).
+  const weakest = [...parts].sort((a, b) => a.keep - b.keep);
   for (const p of weakest) {
     if (total() <= budget) break;
     if (p.short) { p.text = p.short(); p.state = "shortened"; }
@@ -75,6 +78,19 @@ export function fitContext(sections: Section[], budget: number): Fitted {
   for (const p of weakest) {
     if (total() <= budget) break;
     p.state = "left out";
+  }
+  // Still over budget (e.g. one huge section): truncate the largest remaining section to fit.
+  while (total() > budget) {
+    const live = parts.filter((p) => p.state !== "left out" && p.text);
+    if (!live.length) break;
+    live.sort((a, b) => estimateTokens(b.text) - estimateTokens(a.text));
+    const big = live[0];
+    const over = total() - budget;
+    const keepChars = Math.max(0, big.text.length - Math.ceil(over * 3.5));
+    if (keepChars <= 0) { big.state = "left out"; big.text = ""; continue; }
+    big.text = big.text.slice(0, keepChars);
+    big.state = "shortened";
+    if (estimateTokens(big.text) >= total()) break; // safety: no progress
   }
   return {
     text: parts.filter((p) => p.state !== "left out" && p.text).map((p) => p.text).join("\n"),

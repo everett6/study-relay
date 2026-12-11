@@ -2,8 +2,8 @@
 // Pure helpers; the engine applies them and re-plans everything else around the result.
 
 import type { Block, CalEvent, State, Task } from "../core/types";
-import { customTitle, fixedSpans, isHiddenHold, isPianoItem } from "../core/schedule";
-import { fmtDate, fmtLocal, minutesBetween, parseLocal, startOfDay } from "../core/time";
+import { customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem } from "../core/schedule";
+import { atMin, fmtDate, fmtLocal, isoDow, minutesBetween, parseLocal, startOfDay } from "../core/time";
 import { resolveBucket, resolveTarget } from "../ai/heuristics";
 
 export interface RangeCheck {
@@ -52,7 +52,7 @@ export const hmAdd = (time: string, min: number): string | null => {
 /** What kind of block some words mean: an open assignment, a goal, or a name of the student's own. */
 export function describeWork(st: State, what: string): Pick<Block, "kind" | "bucket" | "title" | "load"> & { task_id?: string } {
   const text = what.trim();
-  const { key, task } = resolveTarget(text, st.buckets, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
+  const { key, task } = resolveTarget(text, st.buckets, st.tasks.filter((t) => !t.deleted_at && t.status === "open" && !isPianoItem(t)));
   if (task && namesTask(text, task)) return taskBlock(task);
   const b = key ? st.buckets.find((x) => x.key === key) : undefined;
   if (b) {
@@ -82,7 +82,7 @@ const words = (s: string) => (s.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter(
 
 /** Blocks back to back on the same subject (only breaks between) starting at `first`. */
 export function runFrom(st: State, first: Block): Block[] {
-  const same = (b: Block) => b.status === "planned" && b.date === first.date && b.start > first.start
+  const same = (b: Block) => !b.deleted_at && b.status === "planned" && b.date === first.date && b.start > first.start
     && (first.task_id ? b.task_id === first.task_id : !b.task_id && b.bucket === first.bucket && b.title === first.title);
   const run = [first];
   for (const b of st.blocks.filter(same).sort((x, y) => x.start.localeCompare(y.start))) {
@@ -122,7 +122,7 @@ export function findOnCalendar(st: State, target: string, date: string | null, a
   const own = blocks.filter((b) => customTitle(b, st.buckets) !== null && named(b.title));
   const evs = events.filter((e) => named(e.title));
   if (own.length || evs.length) { const hit = pick(own, evs); if (hit.length) return hit; }
-  const { key, task } = resolveTarget(q, st.buckets, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
+  const { key, task } = resolveTarget(q, st.buckets, st.tasks.filter((t) => !t.deleted_at && t.status === "open" && !isPianoItem(t)));
   if (key || task) return pick(blocks.filter((b) => (task ? b.task_id === task.id : b.kind === "bucket" && b.bucket === key)), []);
   return pick(blocks.filter((b) => named(b.title)), []);
 }
@@ -186,3 +186,159 @@ const gapBefore = (list: Block[], b: Block): number => {
 
 export const spanOf = (date: string, start: string, end: string) =>
   ({ date, start: fmtLocal(parseLocal(`${date}T${start}`)), end: fmtLocal(parseLocal(`${date}T${end}`)) });
+
+const GOAL_WINDOW_RANGES: Record<string, readonly [number, number]> = {
+  morning: [0, 12 * 60],
+  afternoon: [12 * 60, 17 * 60],
+  evening: [17 * 60, 24 * 60],
+};
+
+const hhmm = (d: Date): string =>
+  `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+
+export type AutoSlotResult =
+  | { start: string; end: string; quiet: boolean; note: string }
+  | { error: string };
+
+/**
+ * Find the best automatic slot on `date` for `durationMin` without requiring custom start/end times.
+ * Prefers completely free gaps first (honoring goal windows & quiet study hours), then gaps that
+ * only displace flexible un-locked planned blocks (which replan shifts automatically), and finally
+ * soft buffer windows (snack/dinner/prep) while always protecting school, real events, and sleep.
+ */
+export function findAutoSlot(
+  st: State,
+  date: string,
+  durationMin: number,
+  opts: { goal?: string; taskId?: string; kind?: "study" | "busy" | "event"; now?: Date } = {},
+): AutoSlotResult {
+  if (!realDate(date)) return { error: "Pick a date." };
+  const dur = Math.round(durationMin);
+  if (!Number.isFinite(dur) || dur < 5) return { error: "Duration must be at least 5 minutes." };
+  const day = parseLocal(`${date}T00:00`);
+  const now = opts.now ?? new Date();
+  const events = st.events.filter((x) => !x.deleted_at);
+  const rules = { ...st.rules, rest_days: [] };
+  const brkMs = Math.max(0, st.rules.break_min) * 60000;
+  const minBlock = st.rules.min_block_min;
+  const probeRules = dur < minBlock ? { ...rules, min_block_min: dur } : rules;
+
+  const taskLoad = opts.taskId ? st.tasks.find((t) => t.id === opts.taskId)?.cognitive_load : undefined;
+  const bucketLoad = opts.goal ? st.buckets.find((b) => b.key === opts.goal)?.load : undefined;
+  const preferQuiet = (taskLoad ?? bucketLoad ?? 3) >= 4 && opts.kind !== "busy" && opts.kind !== "event";
+  const winNames = opts.goal ? st.rules.goal_windows?.[opts.goal] : undefined;
+  const winBounds = winNames?.map((w) => GOAL_WINDOW_RANGES[w]).filter((x): x is readonly [number, number] => !!x) ?? [];
+  // goal_days: a goal restricted to certain weekdays gets no slot at all on other days
+  // (returning null/error, never a silent out-of-window fallback).
+  if (opts.goal) {
+    const allowedDays = st.rules.goal_days?.[opts.goal];
+    if (allowedDays?.length) {
+      const dow = Number(date.slice(8, 10)) >= 1 ? isoDow(day) : 0;
+      if (!allowedDays.includes(dow)) {
+        return { error: `${opts.goal} is only planned on ${allowedDays.join(", ")} (ISO weekdays); ${date} is not one of those days.` };
+      }
+    }
+  }
+
+  const activeDay = st.blocks.filter((b) => !b.deleted_at && b.date === date && b.status !== "missed");
+  const hardBlocks = activeDay.filter((b) => b.locked || b.status === "done");
+  const toBusy = (list: Block[], pad: number): [Date, Date][] =>
+    list.map((b) => {
+      const s = parseLocal(b.start), e = parseLocal(b.end);
+      return [new Date(s.getTime() - pad), new Date(e.getTime() + pad)] as [Date, Date];
+    });
+
+  const pickIn = (
+    ivs: ReturnType<typeof freeIntervals>,
+    requireQuiet: boolean,
+    bounds: readonly (readonly [number, number])[],
+  ): { s: Date; e: Date; quiet: boolean } | null => {
+    for (const iv of ivs) {
+      const subRanges: [Date, Date][] = bounds.length
+        ? bounds.map(([a, b]) => [
+            new Date(Math.max(iv.s.getTime(), atMin(day, a).getTime())),
+            new Date(Math.min(iv.e.getTime(), atMin(day, b).getTime())),
+          ] as [Date, Date]).filter(([a, b]) => b > a)
+        : [[iv.s, iv.e]];
+
+      for (const [rs, re] of subRanges) {
+        const candidates: [Date, Date][] = requireQuiet
+          ? iv.quiet.map(([qs, qe]) => [
+              new Date(Math.max(rs.getTime(), qs.getTime())),
+              new Date(Math.min(re.getTime(), qe.getTime())),
+            ] as [Date, Date]).filter(([a, b]) => b > a)
+          : [[rs, re]];
+
+        for (const [cs, ce] of candidates) {
+          if (minutesBetween(cs, ce) >= dur) {
+            const s = cs;
+            const e = new Date(s.getTime() + dur * 60000);
+            const mid = s.getTime() + (e.getTime() - s.getTime()) / 2;
+            const quiet = iv.quiet.some(([qs, qe]) => qs.getTime() <= mid && mid < qe.getTime());
+            return { s, e, quiet };
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  const freeStrictPad = freeIntervals(probeRules, day, events, toBusy(activeDay, brkMs), now);
+  const freeStrictNoPad = freeIntervals(probeRules, day, events, toBusy(activeDay, 0), now);
+  const freeFlexPad = freeIntervals(probeRules, day, events, toBusy(hardBlocks, brkMs), now);
+  const freeSoft = freeIntervals(probeRules, day, events, toBusy(hardBlocks, 0), now, { includeSoftBuffers: true });
+
+  const tryAllModes = (
+    ivs: ReturnType<typeof freeIntervals>,
+    note: string,
+  ): AutoSlotResult | null => {
+    // When a goal window is set, ONLY in-window slots qualify — never silently fall
+    // back to a slot outside goal_windows (that was the bug: morning AIME blocks).
+    const attempt = winBounds.length
+      ? ((preferQuiet ? pickIn(ivs, true, winBounds) : null) ?? pickIn(ivs, false, winBounds))
+      : ((preferQuiet ? pickIn(ivs, true, []) : null) ?? pickIn(ivs, false, []));
+    if (!attempt) return null;
+    return { start: hhmm(attempt.s), end: hhmm(attempt.e), quiet: attempt.quiet, note };
+  };
+
+  const hit =
+    tryAllModes(freeStrictPad, "best free slot") ??
+    tryAllModes(freeStrictNoPad, "fits cleanly between blocks") ??
+    tryAllModes(freeFlexPad, "uses flexible planned time (other blocks auto-shift)") ??
+    tryAllModes(freeSoft, "uses soft buffer time (snack/dinner/prep)");
+
+  if (hit) return hit;
+
+  let maxAvail = 0;
+  for (const iv of freeSoft) maxAvail = Math.max(maxAvail, minutesBetween(iv.s, iv.e));
+  if (winBounds.length) {
+    return { error: `No ${dur}m slot fits inside the ${winNames!.join("/")} window on ${date} before sleep cutoff.` };
+  }
+  return {
+    error: maxAvail >= 5
+      ? `No ${dur}m slot fits on ${date} before sleep cutoff (longest gap is ${maxAvail}m).`
+      : `No free time left on ${date} before sleep cutoff.`,
+  };
+}
+
+export interface FreeWindow {
+  start: string;
+  end: string;
+  minutes: number;
+}
+
+/** Return open study windows on `date` for quick time-picker suggestions. */
+export function freeWindows(st: State, date: string, now: Date = new Date()): FreeWindow[] {
+  if (!realDate(date)) return [];
+  const day = parseLocal(`${date}T00:00`);
+  const events = st.events.filter((x) => !x.deleted_at);
+  const rules = { ...st.rules, rest_days: [] };
+  const active = st.blocks.filter((b) => !b.deleted_at && b.date === date && b.status !== "missed");
+  const hard = active.filter((b) => b.locked || b.status === "done");
+  const toBusy = (list: Block[]): [Date, Date][] => list.map((b) => [parseLocal(b.start), parseLocal(b.end)]);
+  let ivs = freeIntervals(rules, day, events, toBusy(active), now);
+  if (!ivs.length) ivs = freeIntervals(rules, day, events, toBusy(hard), now);
+  return ivs
+    .map((iv) => ({ start: hhmm(iv.s), end: hhmm(iv.e), minutes: minutesBetween(iv.s, iv.e) }))
+    .filter((w) => w.minutes >= 15);
+}

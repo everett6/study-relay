@@ -3,8 +3,13 @@ import type {
   BrowserFocusConfig,
   BrowserInsights,
   BrowserName,
+  CreateExtensionTaskPayload,
+  CreateExtensionTaskResponse,
   DomainUsageStat,
   ExtensionSettings,
+  ExtensionTimerAction,
+  ExtensionTimerControlPayload,
+  ExtensionTimerControlResponse,
   RelayStatusSnapshot,
 } from "./types";
 
@@ -210,4 +215,182 @@ export function toBrowserFocusConfig(
     block_youtube_all: settings.blockYouTubeAll,
     ...(updatedAt ? { updated_at: updatedAt } : {}),
   };
+}
+
+/**
+ * Sanitize a page URL captured for a quick task note. Only http(s) URLs are
+ * kept, credentials and fragment are dropped, and query values that look
+ * like secrets (token/key/secret/password/auth/code/session) are redacted so
+ * a shared task never leaks signed-in URLs.
+ */
+export function sanitizeSourceUrl(rawUrl: string | null | undefined): string {
+  if (!rawUrl || typeof rawUrl !== "string") return "";
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  if (!parsed.hostname || parsed.username || parsed.password) return "";
+  parsed.hash = "";
+  const secretKey = /(token|key|secret|password|passwd|auth|code|session|sig|signature)/i;
+  for (const key of Array.from(parsed.searchParams.keys())) {
+    if (secretKey.test(key)) parsed.searchParams.set(key, "redacted");
+  }
+  return parsed.toString();
+}
+
+function cleanTaskTitle(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+function cleanTaskCourse(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
+function cleanTaskDescription(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().slice(0, 1000);
+}
+
+/** Validate/normalize a quick-capture payload; returns null when unusable. */
+export function normalizeExtensionTaskPayload(
+  payload: CreateExtensionTaskPayload
+): CreateExtensionTaskPayload | null {
+  if (!payload || typeof payload !== "object") return null;
+  const title = cleanTaskTitle(payload.title);
+  if (!title) return null;
+  const out: CreateExtensionTaskPayload = { title };
+  const course = cleanTaskCourse(payload.course);
+  if (course) out.course = course;
+  const description = cleanTaskDescription(payload.description);
+  if (description) out.description = description;
+  if (payload.do_today === true) out.do_today = true;
+  const mins = Number(payload.estimated_minutes);
+  if (Number.isFinite(mins) && mins > 0) {
+    out.estimated_minutes = Math.min(24 * 60, Math.max(1, Math.round(mins)));
+  }
+  return out;
+}
+
+const TIMER_ACTIONS = new Set<ExtensionTimerAction>(["start", "pause", "resume", "stop"]);
+
+/** Validate/normalize a timer control payload; returns null when unusable. */
+export function normalizeExtensionTimerPayload(
+  payload: ExtensionTimerControlPayload
+): ExtensionTimerControlPayload | null {
+  if (!payload || typeof payload !== "object") return null;
+  const action = payload.action;
+  if (typeof action !== "string" || !TIMER_ACTIONS.has(action as ExtensionTimerAction)) {
+    return null;
+  }
+  const out: ExtensionTimerControlPayload = { action: action as ExtensionTimerAction };
+  const cleanId = (v: unknown): string =>
+    typeof v === "string" ? v.trim().slice(0, 128) : "";
+  const taskId = cleanId(payload.task_id);
+  if (taskId) out.task_id = taskId;
+  const bucket = cleanId(payload.bucket);
+  if (bucket) out.bucket = bucket;
+  const blockId = cleanId(payload.block_id);
+  if (blockId) out.block_id = blockId;
+  const mins = Number(payload.minutes);
+  if (Number.isFinite(mins) && mins > 0) {
+    out.minutes = Math.min(24 * 60, Math.max(1, Math.round(mins)));
+  }
+  if (out.action === "start" && !out.task_id && !out.bucket && !out.block_id) {
+    return null;
+  }
+  return out;
+}
+
+async function postExtensionJson<T>(
+  baseUrl: string,
+  relayToken: string,
+  path: string,
+  payload: unknown,
+  fetchImpl: FetchLike
+): Promise<RelayResult<T>> {
+  try {
+    const res = await fetchImpl(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: buildHeaders(relayToken, true),
+      body: JSON.stringify(payload),
+      signal: timeoutSignal(10_000),
+    });
+    if (!res.ok) {
+      const msg = await parseErrorMessage(res);
+      return { ok: false, error: msg, status: res.status };
+    }
+    const data = (await res.json()) as T;
+    return { ok: true, data, status: res.status };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Network error reaching Study Relay",
+    };
+  }
+}
+
+/**
+ * Create a task from the extension popup via POST /api/extension/task.
+ * The payload is validated/normalized before anything is sent.
+ */
+export async function createExtensionTask(
+  relayUrl: string,
+  relayToken: string,
+  payload: CreateExtensionTaskPayload,
+  fetchImpl: FetchLike = globalThis.fetch
+): Promise<RelayResult<CreateExtensionTaskResponse>> {
+  const baseUrl = sanitizeRelayUrl(relayUrl);
+  if (!baseUrl) {
+    return { ok: false, error: "Invalid Relay URL (use https:// or local/Tailscale http://)" };
+  }
+  if (typeof fetchImpl !== "function") {
+    return { ok: false, error: "Fetch API unavailable" };
+  }
+  const clean = normalizeExtensionTaskPayload(payload);
+  if (!clean) {
+    return { ok: false, error: "Please enter a task title" };
+  }
+  return postExtensionJson<CreateExtensionTaskResponse>(
+    baseUrl,
+    relayToken,
+    "/api/extension/task",
+    clean,
+    fetchImpl
+  );
+}
+
+/**
+ * Start/pause/resume/stop the relay focus timer via POST /api/extension/timer.
+ * "stop" is sent as action "stop"; servers that only know "complete" treat
+ * unknown actions as an error surfaced to the popup, never silently ignored.
+ */
+export async function controlExtensionTimer(
+  relayUrl: string,
+  relayToken: string,
+  payload: ExtensionTimerControlPayload,
+  fetchImpl: FetchLike = globalThis.fetch
+): Promise<RelayResult<ExtensionTimerControlResponse>> {
+  const baseUrl = sanitizeRelayUrl(relayUrl);
+  if (!baseUrl) {
+    return { ok: false, error: "Invalid Relay URL (use https:// or local/Tailscale http://)" };
+  }
+  if (typeof fetchImpl !== "function") {
+    return { ok: false, error: "Fetch API unavailable" };
+  }
+  const clean = normalizeExtensionTimerPayload(payload);
+  if (!clean) {
+    return { ok: false, error: "Invalid timer action" };
+  }
+  return postExtensionJson<ExtensionTimerControlResponse>(
+    baseUrl,
+    relayToken,
+    "/api/extension/timer",
+    clean,
+    fetchImpl
+  );
 }

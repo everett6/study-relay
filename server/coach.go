@@ -36,6 +36,56 @@ func openRouterFallbacks(baseURL, model, extra string) []string {
 	return out
 }
 
+// isFreeModelID reports whether id names a free-tier model: a ":free" suffix
+// (e.g. "vendor/model:free"), the "openrouter/free" router, or a "free" path segment.
+func isFreeModelID(id string) bool {
+	m := strings.ToLower(strings.TrimSpace(id))
+	if m == "" {
+		return false
+	}
+	if m == "openrouter/free" || strings.HasSuffix(m, ":free") {
+		return true
+	}
+	for _, seg := range strings.Split(m, "/") {
+		if seg == "free" || strings.HasSuffix(seg, ":free") {
+			return true
+		}
+	}
+	return false
+}
+
+// isAllowedCloudModel reports whether model may be used against a cloud LLM
+// endpoint: free models, the configured small paid models, the configured
+// default model, or any model listed in LOCAL_LLM_FALLBACKS (server config,
+// never a per-request pick).
+func isAllowedCloudModel(model, defaultModel, fallbacks string) bool {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	if isFreeModelID(model) || smallPaidModel(model) || model == strings.TrimSpace(defaultModel) {
+		return true
+	}
+	for _, m := range strings.Split(fallbacks, ",") {
+		if strings.TrimSpace(m) == model {
+			return true
+		}
+	}
+	return false
+}
+
+// filterAllowedCloudPool drops pool entries that may not be billed to a cloud
+// endpoint, preserving order. The selected model is kept by the caller.
+func filterAllowedCloudPool(pool []string, defaultModel, fallbacks string) []string {
+	out := make([]string, 0, len(pool))
+	for _, m := range pool {
+		if isAllowedCloudModel(m, defaultModel, fallbacks) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 func isFastModelID(id string) bool {
 	m := strings.ToLower(id)
 	for _, kw := range []string{"openrouter/free", "flash", "mini", "nano", "lite", "instant", "haiku", "lightning", "small", "-8b", "-3b", "-1.7b"} {
@@ -325,8 +375,44 @@ func trimMessagesToCtx(msgs []map[string]any, ctxCap int) []map[string]any {
 			total += len(s)
 		}
 	}
-	if total <= maxChars || len(msgs) <= 2 {
+	if total <= maxChars {
 		return msgs
+	}
+	if len(msgs) <= 2 {
+		trunc := func(s string, budget int) string {
+			if budget <= 0 {
+				return ""
+			}
+			if len(s) <= budget {
+				return s
+			}
+			const suffix = "...[truncated]"
+			if budget <= len(suffix) {
+				return s[:budget]
+			}
+			return s[:budget-len(suffix)] + suffix
+		}
+		cloneMsg := func(m map[string]any, content string) map[string]any {
+			cp := make(map[string]any, len(m))
+			for k, v := range m {
+				cp[k] = v
+			}
+			cp["content"] = content
+			return cp
+		}
+		result := make([]map[string]any, len(msgs))
+		if len(msgs) == 1 {
+			s, _ := msgs[0]["content"].(string)
+			result[0] = cloneMsg(msgs[0], trunc(s, maxChars))
+			return result
+		}
+		s0, _ := msgs[0]["content"].(string)
+		s1, _ := msgs[1]["content"].(string)
+		b0 := min(len(s0), max(maxChars/2, maxChars-len(s1)))
+		b1 := max(0, maxChars-b0)
+		result[0] = cloneMsg(msgs[0], trunc(s0, b0))
+		result[1] = cloneMsg(msgs[1], trunc(s1, b1))
+		return result
 	}
 	out := make([]map[string]any, 0, len(msgs))
 	// Always keep leading system message if present, and walk backwards from newest messages.
@@ -663,6 +749,15 @@ var sharedLLMClient = &http.Client{
 		IdleConnTimeout:   30 * time.Second,
 		DisableKeepAlives: false,
 	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("too many redirects")
+		}
+		if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+			return fmt.Errorf("redirect to different host")
+		}
+		return nil
+	},
 }
 
 func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
@@ -683,6 +778,19 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 	t := s.llmTarget(r.Context())
 	baseURL, model, ctxLen, apiKey := t.baseURL, t.model, t.ctxLen, t.apiKey
 	defaultModel := model
+	// --- Free-model gate (cloud endpoints only) ---
+	// A per-request model pick must not bill a paid cloud model: only :free
+	// models, the configured small paid models, the configured default, or
+	// server-configured fallbacks may be used. Local endpoints (Ollama etc.)
+	// are not billed, so their model names are unrestricted.
+	fallbacksEnv := os.Getenv("LOCAL_LLM_FALLBACKS")
+	cloudEndpoint := isCloudLLM(baseURL) || t.fallback
+	if cloudEndpoint && strings.TrimSpace(in.Model) != "" && in.Model != "native" {
+		if reqModel := strings.TrimSpace(in.Model); !isAllowedCloudModel(reqModel, defaultModel, fallbacksEnv) {
+			httpError(w, http.StatusBadRequest, "model "+reqModel+" is not allowed: only free (:free) models, the configured default, or configured fallbacks may be used")
+			return
+		}
+	}
 	routeMode := strings.ToLower(strings.TrimSpace(os.Getenv("LOCAL_LLM_AUTO_ROUTE")))
 	pool := []string{model}
 	if strings.TrimSpace(in.Model) != "" && in.Model != "native" && !t.fallback {
@@ -704,6 +812,23 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 			model = pool[0]
 		}
 	}
+	// Cloud gate for the resolved pool: drop any non-free, non-configured
+	// models so fallback never bills an unapproved model. If filtering would
+	// empty the pool, fall back to the configured default.
+	if cloudEndpoint && len(pool) > 0 {
+		filtered := filterAllowedCloudPool(pool, defaultModel, fallbacksEnv)
+		// The explicitly requested (already validated) model stays first.
+		if strings.TrimSpace(in.Model) != "" && in.Model != "native" && !t.fallback {
+			if reqModel := strings.TrimSpace(in.Model); isAllowedCloudModel(reqModel, defaultModel, fallbacksEnv) && !slices.Contains(filtered, reqModel) {
+				filtered = append([]string{reqModel}, filtered...)
+			}
+		}
+		if len(filtered) == 0 {
+			filtered = []string{defaultModel}
+		}
+		pool = filtered
+		model = pool[0]
+	}
 	schema := json.RawMessage(strings.TrimSpace(in.JSONSchema))
 	if !json.Valid(schema) {
 		schema = nil
@@ -723,7 +848,24 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 	if in.Temperature != nil {
 		temp = *in.Temperature
 	}
+	if temp < 0 {
+		temp = 0
+	}
+	if temp > 2 {
+		temp = 2
+	}
 	maxTok := in.MaxTokens
+	if maxTok <= 0 {
+		maxTok = 800
+	}
+	// Clamp output budget: never above 8192, and never above the context
+	// window (leave room for the prompt when the window is known).
+	if maxTok > 8192 {
+		maxTok = 8192
+	}
+	if effCtx > 0 && maxTok > effCtx {
+		maxTok = effCtx
+	}
 	if maxTok <= 0 {
 		maxTok = 800
 	}
@@ -742,7 +884,11 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(in.ResponseFormat) > 0 {
 		payload["response_format"] = in.ResponseFormat
 		if strings.Contains(baseURL, "openrouter.ai") && maxTok < 2400 {
-			payload["max_tokens"] = 2400
+			bumped := 2400
+			if effCtx > 0 && bumped > effCtx {
+				bumped = effCtx
+			}
+			payload["max_tokens"] = bumped
 		}
 	}
 	if schema != nil && !isCloudLLM(baseURL) && !t.fallback {
@@ -845,6 +991,10 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 	if resp.StatusCode >= 400 && len(pool) > 1 && !(paymentRefused(resp.StatusCode, body) && defaultModel != model) {
 		prevStatus := resp.StatusCode
 		for _, alt := range pool[1:] {
+			// Never fall back to a model the cloud gate would reject.
+			if cloudEndpoint && !isAllowedCloudModel(alt, defaultModel, fallbacksEnv) {
+				continue
+			}
 			log.Printf("llm: %s returned %d, falling back to %s", model, prevStatus, alt)
 			payload["model"] = alt
 			delete(payload, "models")

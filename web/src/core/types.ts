@@ -23,6 +23,8 @@ export interface Rules {
   quiet_weekday: string[];
   quiet_weekend: string[];
   quiet_by_day?: Record<string, string[]>;
+  /** ISO weekday ("1"=Mon..7=Sun) standing theme label / split hint (e.g. "AIME & half HW"). */
+  day_focus?: Record<string, string>;
   /** weekly goal -> the only weekdays it may be planned on (1=Mon..7=Sun); missing = any day */
   goal_days?: Record<string, number[]>;
   /** weekly goal -> allowed time-of-day windows (morning < 12:00, afternoon 12-17, evening >= 17) */
@@ -39,6 +41,8 @@ export interface Rules {
   weekly_focus?: string;
   /** short routines done every day (or on set weekdays): one block of `minutes` on each of those days */
   habits?: Habit[];
+  class_notes_folder?: string;
+  class_notes_save_audio?: boolean;
 }
 
 export interface Habit {
@@ -97,6 +101,8 @@ export interface Task {
   first_step_done?: boolean;
   /** ordered steps the work was broken into (by the model, or a template offline) */
   steps?: { title: string; minutes: number; load: number; done?: boolean }[];
+  /** true when the student marked or phrased this task as needing to be finished today */
+  do_today?: boolean;
   /** high = pull work forward, low = yield to everything else; absent = normal */
   priority?: "high" | "normal" | "low";
   /** a spaced review: days it waits; the planner keeps it off earlier days */
@@ -107,6 +113,8 @@ export interface Task {
   download_url?: string;
   /** link to the worksheet file in Google Drive */
   drive_url?: string;
+  /** name of a linked contributor who assigned this task */
+  assigned_by?: string;
   updated_at?: number;
   deleted_at?: number;
 }
@@ -231,7 +239,7 @@ export interface CfCSnapshot {
 
 export interface InboxItem {
   id: string;
-  source: "discord" | "email" | "screenshot" | "canvas" | "thought";
+  source: "discord" | "email" | "screenshot" | "canvas" | "thought" | "linked";
   external_id: string;
   from: string;
   subject: string;
@@ -415,7 +423,7 @@ export interface State {
   ai_memory?: AIMemoryMessage[];
   /** what the assistant has learned about this student: profile facts, lessons from corrections, their slang */
   ai_notes?: AINote[];
-  /** USAAIO 30-day roadmap progress (see core/usaaio.ts) */
+  /** USAAIO 10-week plan progress: done session numbers (see core/tracks.ts) */
   usaaio?: { done: number[]; updated_at?: number };
   /** Progress for the other built-in session tracks (PHYSICS, AIME), see core/tracks.ts */
   tracks?: Record<string, { done: number[]; updated_at?: number }>;
@@ -425,6 +433,8 @@ export interface State {
   drive_folders?: DriveFolderItem[];
   /** Focus extension rules and domain-only usage stats synced from browser extensions */
   browser_usage?: BrowserUsage;
+  /** Recent class notes transcripts synced via the relay */
+  class_notes?: { id: string; class_name: string; file_name: string; url?: string; summary?: string; created_at: string; chars: number; seconds?: number }[];
 }
 
 export const SCHOOL = "SCHOOL";

@@ -115,6 +115,16 @@ export function relayHeaders(extra?: Record<string, string>): Record<string, str
   return headers;
 }
 
+/** Headers for FormData uploads: token only, NO Content-Type (browser must set multipart boundary). */
+export function relayFormHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  if (typeof localStorage !== "undefined") {
+    const token = localStorage.getItem("relay_token");
+    if (token) headers["X-Relay-Token"] = token;
+  }
+  return headers;
+}
+
 /** Extract a Drive folder ID from a URL or bare ID string. */
 export function extractDriveFolderId(urlOrId: string): string | null {
   if (!urlOrId) return null;
@@ -151,15 +161,18 @@ export function buildTrackDriveSeed(tracks: Track[]): { tracks: Record<string, {
   return { tracks: seed };
 }
 
-/** Throw a descriptive Error on non-OK HTTP responses. */
+/** Throw a descriptive Error on non-OK HTTP responses. Reads body text once (no double-read). */
 async function throwOnError(res: Response): Promise<void> {
   if (!res.ok) {
     let detail = "";
     try {
-      const data = await res.json();
-      detail = data.error || data.message || JSON.stringify(data);
+      const text = typeof res.clone === "function" ? await res.clone().text() : typeof res.text === "function" ? await res.text() : "";
+      try { const data = JSON.parse(text); detail = data.error || data.message || text; } catch { detail = text; }
     } catch {
-      detail = await res.text();
+      try { detail = await res.text(); } catch { detail = ""; }
+    }
+    if (!detail && typeof res.json === "function") {
+      try { const data = await res.json(); detail = data?.error || data?.message || ""; } catch { /* keep empty */ }
     }
     throw new Error(`${res.status} ${res.statusText}: ${detail}`);
   }
@@ -230,7 +243,7 @@ export async function uploadWorksheetFile(
 
   const res = await fetch("/api/worksheets/upload", {
     method: "POST",
-    headers: relayHeaders({}), // No Content-Type: let browser set boundary
+    headers: relayFormHeaders(), // No Content-Type: let browser set boundary
     body: form,
   });
   await throwOnError(res);

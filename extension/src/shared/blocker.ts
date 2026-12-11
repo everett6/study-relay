@@ -23,6 +23,11 @@ export interface BlockDecision {
   reason: string;
 }
 
+export const MAX_DYNAMIC_DNR_RULES = 5000;
+/** Warn above this many custom-blocklist entries: built-in + custom rules
+ *  approach the 5000 dynamic-rule cap and later entries are truncated. */
+export const DNR_CUSTOM_LIST_WARN_THRESHOLD = 4500;
+
 export interface BadgeState {
   text: string;
   color: string;
@@ -224,6 +229,9 @@ export function buildDnrRules(
   }
   allowSubdomains.sort();
 
+  const maxRedirects = Math.max(0, MAX_DYNAMIC_DNR_RULES - allowSubdomains.length);
+  redirectDomains.length = Math.min(redirectDomains.length, maxRedirects);
+
   const rules: DnrRule[] = [];
   let nextId = 1;
 
@@ -327,6 +335,14 @@ export async function syncDnrRules(
     return;
   }
 
+  const customList = normalizeDomainList(settings.customBlocklist);
+  if (customList.length > DNR_CUSTOM_LIST_WARN_THRESHOLD) {
+    console.warn(
+      `[study-flow] custom blocklist has ${customList.length} entries (>${DNR_CUSTOM_LIST_WARN_THRESHOLD}); ` +
+        `DNR rules are capped at ${MAX_DYNAMIC_DNR_RULES} and excess domains may not be enforced by declarativeNetRequest.`
+    );
+  }
+
   const nextRules = buildDnrRules(settings, relay, bypasses, nowMs, blockedPagePath);
   try {
     const existing = await api.declarativeNetRequest.getDynamicRules();
@@ -337,8 +353,9 @@ export async function syncDnrRules(
       removeRuleIds: existing.map((r) => r.id),
       addRules: nextRules,
     });
-  } catch {
+  } catch (err) {
     // tabs.onUpdated fallback still enforces blocking on browsers with stricter DNR rules.
+    console.warn("[study-flow] syncDnrRules failed; falling back to tabs.onUpdated enforcement:", err);
   }
 }
 

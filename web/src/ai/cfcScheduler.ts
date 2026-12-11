@@ -89,7 +89,10 @@ export function layout(H: number, B: number): Layout {
 
 const DAY_MS = 86400000;
 export function timespans(ts: number[]): number[] {
-  return ts.map((t, i) => (i === 0 ? 1 : Math.min(7, Math.max(0.01, Math.abs(t - ts[i - 1]) / DAY_MS))));
+  return ts.map((t, i) => {
+    if (!Number.isFinite(t) || !Number.isFinite(ts[i - 1])) return 1;
+    return i === 0 ? 1 : Math.min(7, Math.max(0.01, Math.abs(t - ts[i - 1]) / DAY_MS));
+  });
 }
 
 export class CfCScheduler {
@@ -210,6 +213,8 @@ export class CfCScheduler {
 
   /** Record an observed (features, ratio) event and train on it immediately. */
   observe(at: Date, x: number[], ratio: number, key?: string): number {
+    if (!Number.isFinite(at.getTime())) at = new Date(Date.now());
+    if (!Number.isFinite(ratio) || ratio <= 0) return this.lastLoss ?? 0;
     this.history.push({ t: at.getTime(), x, y: Math.log(Math.min(4, Math.max(0.25, ratio))), key });
     if (this.history.length > 64) this.history = this.history.slice(-64);
     this._prefix = null;
@@ -219,20 +224,32 @@ export class CfCScheduler {
 
   /** Pace ratio for a query given history; caches prefix hidden state for O(1) predictions. */
   predict(at: Date, x: number[]): number {
-    const tail = this.history.slice(-15);
-    const invTau = Array.from({ length: this.H }, (_, j) => Math.exp(-this.params[this.L.logTau + j]));
-    if (!this._prefix || this._prefix.n !== tail.length || this._prefix.step !== this.step) {
-      let h = Array.from({ length: this.H }, () => 0);
-      const dts = timespans(tail.map((s) => s.t));
-      for (let i = 0; i < tail.length; i++) {
-        h = this.stepCell(NUM, this.params, tail[i].x, dts[i], h, invTau).nh;
+    try {
+      const tail = this.history.slice(-15);
+      const invTau = Array.from({ length: this.H }, (_, j) => Math.exp(-this.params[this.L.logTau + j]));
+      if (!this._prefix || this._prefix.n !== tail.length || this._prefix.step !== this.step) {
+        let h = Array.from({ length: this.H }, () => 0);
+        const dts = timespans(tail.map((s) => s.t));
+        for (let i = 0; i < tail.length; i++) {
+          h = this.stepCell(NUM, this.params, tail[i].x, dts[i], h, invTau).nh;
+        }
+        this._prefix = { h, lastT: tail.length ? tail[tail.length - 1].t : 0, n: tail.length, step: this.step };
       }
-      this._prefix = { h, lastT: tail.length ? tail[tail.length - 1].t : 0, n: tail.length, step: this.step };
+      const atMs = at?.getTime?.();
+      const dt = tail.length && Number.isFinite(atMs) && Number.isFinite(this._prefix.lastT)
+        ? Math.min(7, Math.max(0.01, Math.abs(atMs - this._prefix.lastT) / DAY_MS)) : 1;
+      const safeX = Array.from({ length: N_IN }, (_, i) => {
+        const v = x?.[i];
+        return typeof v === "number" && Number.isFinite(v) ? v : 0;
+      });
+      const raw = Math.exp(this.stepCell(NUM, this.params, safeX, dt, this._prefix.h, invTau).y);
+      if (!Number.isFinite(raw)) return 1;
+      const trust = Math.min(1, this.history.length / 10);
+      const out = Math.min(RATIO_MAX, Math.max(RATIO_MIN, 1 + (raw - 1) * trust));
+      return Number.isFinite(out) ? out : 1;
+    } catch {
+      return 1; // never propagate NaN / throw into the planner: fall back to pace 1
     }
-    const dt = tail.length ? Math.min(7, Math.max(0.01, Math.abs(at.getTime() - this._prefix.lastT) / DAY_MS)) : 1;
-    const raw = Math.exp(this.stepCell(NUM, this.params, x, dt, this._prefix.h, invTau).y);
-    const trust = Math.min(1, this.history.length / 10);
-    return Math.min(RATIO_MAX, Math.max(RATIO_MIN, 1 + (raw - 1) * trust));
   }
 
   /** EWMA of observed ratios for a course/bucket key (feeds the course_pace_ratio feature). */
@@ -243,7 +260,7 @@ export class CfCScheduler {
     let e = 1;
     for (const s of this.history) if (s.y !== undefined && (!key || s.key === key)) e = 0.7 * e + 0.3 * Math.exp(s.y);
     this._paceCache.set(ck, e);
-    return e;
+    return Number.isFinite(e) ? e : 1;
   }
 
   tau(): number[] {
@@ -256,15 +273,31 @@ export class CfCScheduler {
   }
 
   static fromJSON(s: CfCSnapshot | null | undefined): CfCScheduler {
-    const net = new CfCScheduler({ hidden: s?.hidden, backbone: s?.backbone });
-    if (s && s.params?.length === net.params.length) {
-      net.params = [...s.params];
-      net.m = s.m?.length === net.params.length ? [...s.m] : net.m;
-      net.v = s.v?.length === net.params.length ? [...s.v] : net.v;
-      net.step = s.step ?? 0;
-      net.updates = s.updates ?? 0;
-      net.lastLoss = s.last_loss ?? null;
-      net.history = s.history ?? [];
+    const finite = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+    const hidden = s?.hidden != null && Number.isFinite(s.hidden) ? Math.max(1, Math.min(64, Math.floor(s.hidden))) : undefined;
+    const backbone = s?.backbone != null && Number.isFinite(s.backbone) ? Math.max(1, Math.min(64, Math.floor(s.backbone))) : undefined;
+    const net = new CfCScheduler({ hidden, backbone });
+    if (!s) return net;
+    const n = net.params.length;
+    const cleanVec = (arr: unknown, fallback: number[]): number[] =>
+      Array.isArray(arr) && arr.length === n ? arr.map(finite) : [...fallback];
+    if (Array.isArray(s.params) && s.params.length === n) {
+      net.params = s.params.map(finite);
+      net.m = cleanVec(s.m, net.m);
+      net.v = cleanVec(s.v, net.v);
+      net.step = s.step != null && Number.isFinite(s.step) && s.step >= 0 ? Math.floor(s.step) : 0;
+      net.updates = s.updates != null && Number.isFinite(s.updates) && s.updates >= 0 ? Math.floor(s.updates) : 0;
+      net.lastLoss = s.last_loss != null && Number.isFinite(s.last_loss) ? s.last_loss : null;
+      // History is only usable when every step is well-formed; drop it wholesale on any mismatch
+      // rather than feeding NaN features into training/prediction.
+      if (Array.isArray(s.history)) {
+        const ok = s.history.every((h) => !!h && Number.isFinite(h.t)
+          && Array.isArray(h.x) && h.x.length === N_IN && h.x.every((v) => typeof v === "number" && Number.isFinite(v))
+          && (h.y === undefined || (typeof h.y === "number" && Number.isFinite(h.y))));
+        net.history = ok
+          ? s.history.slice(-64).map((h) => ({ t: h.t, x: [...h.x], ...(h.y !== undefined ? { y: h.y } : {}), ...(typeof h.key === "string" ? { key: h.key } : {}) }))
+          : [];
+      }
     }
     return net;
   }

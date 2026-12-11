@@ -6,9 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -16,17 +20,30 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package-lock.json
+            extension/package-lock.json
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version: "1.26"
           cache-dependency-path: server/go.sum
+
+      # Extension first: its dist/ is embedded by the web/server build below.
+      - name: Extension install, audit, typecheck, test & build
+        working-directory: extension
+        run: |
+          npm ci
+          npm audit --audit-level=high
+          npm run typecheck
+          npm test
+          npm run build
 
       - name: Build & test web
         working-directory: web
         run: |
-          npm ci --no-audit --no-fund
+          npm ci
+          npm audit --audit-level=high
           npm run build
           npm test
 

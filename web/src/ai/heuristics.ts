@@ -56,8 +56,14 @@ export function heuristicEstimate(t: Pick<Task, "category" | "course" | "title" 
   const text = `${t.title} ${t.description ?? ""} ${(t.comments ?? []).join(" ")}`.toLowerCase();
   const quant = QUANT.some((q) => course.includes(q));
   let minutes = BASE_MIN[cat] ?? 40;
-  const m = text.match(/(?:problems?|#|exercises?)\s*(\d+)\s*[-–]\s*(\d+)/) ?? text.match(/\b\d+\.(\d+)\s*[-–]\s*\d+\.(\d+)\b/);
-  if (m && cat === "homework") {
+  const plainMatch = text.match(/(?:problems?|#|exercises?)\s*(\d+)\s*[-–]\s*(\d+)/);
+  const decMatch = text.match(/\b(\d+)\.(\d+)\s*[-–]\s*\1\.(\d+)\b/);
+  const m = plainMatch
+    ? [plainMatch[0], plainMatch[1], plainMatch[2]]
+    : decMatch && Number(decMatch[3]) >= Number(decMatch[2])
+    ? [decMatch[0], decMatch[2], decMatch[3]]
+    : null;
+  if (m && Number(m[2]) >= Number(m[1]) && cat === "homework") {
     let n = Math.max(1, Number(m[2]) - Number(m[1]) + 1);
     if (/\b(odd|even)\b/.test(text)) n = Math.ceil(n / 2);
     minutes = n * (quant ? 3 : 2);
@@ -312,9 +318,13 @@ export function parseTime(text: string, evening = false): string | null {
   let h = Number(m[1]);
   const mi = Number(m[2] ?? 0), mer = (m[3] ?? "").toLowerCase();
   if (h > 23 || mi > 59) return null;
+  // 0 on a 12-hour clock is 12 AM: bare/"0:30 am" -> 00:30 (never noon 12:30); "0:30 pm" -> 12:30.
   if (mer.startsWith("p") && h < 12) h += 12;
   else if (mer.startsWith("a") && h === 12) h = 0;
-  else if (!mer && h < 12 && (h <= 7 || evening)) h += 12; // "before 5" on a school day = 5 PM
+  // Bare 1-7 (and any bare hour in an evening context) means PM for school-age scheduling:
+  // "before 5" / "at 6 tonight" are evening times. Morning contexts must say am (or pass
+  // evening=false with an hour > 7, which stays AM). This is the documented ambiguity rule.
+  else if (!mer && h >= 1 && h < 12 && (h <= 7 || evening)) h += 12; // "before 5" on a school day = 5 PM; h=0 stays 00 (12 AM)
   return `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}`;
 }
 
@@ -1092,10 +1102,13 @@ export function intendedTools(text: string): Set<ToolName> {
   const on = (tool: ToolName, re: RegExp) => { if (re.test(t)) out.add(tool); };
   const timeish = /\b\d{1,2}(:\d{2})?\s*(am|pm)?\b|\bnoon\b|tonight|tomorrow|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekend/;
   on("add_event", /practice|banquet|concert|meeting|game|appointment|dentist|doctor|debate|rehearsal|club|party|event|dinner with|tournament|competition|recital|class at|session at|going to|have (a |an )?\w+ (at|from|on)/);
+  // a named thing with an explicit clock range on a day is an event even without an event keyword ("robotics saturday 4-6")
+  if (/\b\d{1,2}(:\d{2})?\s*(am|pm)?\s*(?:-|–|to|until|till)\s*\d{1,2}(:\d{2})?\s*(am|pm)?\b/.test(t) && /\b(monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow|tonight)\b/.test(t)) out.add("add_event");
   if (!timeish.test(t)) out.delete("add_event");
   on("preclear_task", /\b(before|by)\b.*\d|done before|finish(ed)? .*before|get .* done/);
   on("cancel_study", /no more stud|stop studying|cancel|night off|day off|skip (studying|tonight)|done studying|clear (my )?(evening|night)/);
   on("set_bucket_target", /hours? (a|per) week|\bgoal\b|target|bump|\bh\/w(ee)?k|weekly/);
+  on("set_bucket_target", /\b(more|less|increase|decrease|raise|lower|add|extra)\b.{0,30}\b(time|hours?)\b/);
   const tm = t.replace(/(don'?t|do not|never)\s+(move|touch|push)/g, "");
   if (/\bmove\b|\bpush\b|reschedule|shift|switch .* to|swap|later|earlier|instead|postpone|bump .* to (mon|tue|wed|thu|fri|sat|sun)/.test(tm)) out.add("move_block");
   const clock = /\b\d{1,2}(:\d{2})?\s*(am|pm)\b|\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(-|–|to|until|till)\s*\d{1,2}\b|\b(at|from)\s+\d{1,2}\b|\bnoon\b/;
@@ -1125,6 +1138,11 @@ export function intendedTools(text: string): Set<ToolName> {
   on("check_in", /feel|tired|burnt|burned out|exhausted|stress|great|awesome|motivated|sad|ugh|rough|meh|overwhelmed|anxious|happy|energ/);
   on("plan_work", /\b(add|put|plan|schedule|fit|squeeze|study|block|session|blocks|sessions|override|force|combine|unify)\b/);
   on("set_goal_days", /\b(only|every|weekend|weekends|weekday|weekdays|mon|tue|wed|thu|fri|sat|sun)\b.{0,40}\b(only|days?|aime|usaaio|research|act|physics)\b/);
+  // "AIME is a fridays thing for me": a goal tied to a named weekday. A bare time-of-day word
+  // ("dont start the morning with aime") is NOT offered set_goal_days on its own: that message is
+  // a memory/preference request (remember/save_goal), and offering the window tool there would let
+  // a model claim it saved the preference while only setting a window (or vice versa).
+  if (/\b(aime|usaaio|research|act|physics)\b/.test(t) && /\b(mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|weekends?|weekdays?)\b/.test(t)) out.add("set_goal_days");
   on("days_off", /\b(day off|days off|off on|no school|break|holiday|vacation)\b/);
   on("block_time", /\b(block|busy|unavailable|lunch|dinner|break|practice|meeting)\b/);
   on("focus_day", /\b(focus|prioriti[sz]e|mostly|all day)\b/);

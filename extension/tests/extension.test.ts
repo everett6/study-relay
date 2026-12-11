@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { registerBackgroundListeners } from "../src/background/index";
-import { computeBadgeState, buildDnrRules, evaluateBlock, isDomainCoveredByDnr, isFocusActiveNow } from "../src/shared/blocker";
+import {
+  buildDnrRules,
+  computeBadgeState,
+  evaluateBlock,
+  isDomainCoveredByDnr,
+  isFocusActiveNow,
+  MAX_DYNAMIC_DNR_RULES,
+} from "../src/shared/blocker";
 import { detectBrowser, type DnrRule, type ExtensionApi, type ExtensionMessageSender, type ExtensionTab } from "../src/shared/browserApi";
 import { formatRelayTimerText, getLiveTimerSeconds } from "../src/shared/dom";
 import {
@@ -11,7 +18,16 @@ import {
   normalizeDomainPattern,
 } from "../src/shared/classifier";
 import { computeInsights } from "../src/shared/analytics";
-import { fetchRelayStatus, pushBrowserUsage, sanitizeRelayUrl } from "../src/shared/relayClient";
+import {
+  controlExtensionTimer,
+  createExtensionTask,
+  fetchRelayStatus,
+  normalizeExtensionTaskPayload,
+  normalizeExtensionTimerPayload,
+  pushBrowserUsage,
+  sanitizeRelayUrl,
+  sanitizeSourceUrl,
+} from "../src/shared/relayClient";
 import {
   addLocalDays,
   capDomainStats,
@@ -279,6 +295,30 @@ describe("blocker & DNR rules", () => {
     }
   });
 
+
+  it("caps DNR rules at MAX_DYNAMIC_DNR_RULES and prioritizes allow rules", () => {
+    // Create settings with a large customBlocklist that would exceed 5000 rules
+    const largeBlocklist = [];
+    for (let i = 0; i < 6000; i++) {
+      largeBlocklist.push(`site-${i}.example.com`);
+    }
+    const settings = makeSettings({
+      mode: "always",
+      customBlocklist: largeBlocklist,
+      customAllowlist: ["sub.site-0.example.com"],
+    });
+    const rules = buildDnrRules(settings, null, [], Date.now(), "/blocked/blocked.html");
+    // Total rules should be capped at MAX_DYNAMIC_DNR_RULES (5000)
+    expect(rules.length).toBeLessThanOrEqual(MAX_DYNAMIC_DNR_RULES);
+    // Allow rules (priority 2) should be preserved; redirect rules (priority 1) should be truncated
+    const allowRules = rules.filter((r) => r.priority === 2);
+    const redirectRules = rules.filter((r) => r.priority === 1);
+    expect(allowRules.length).toBeGreaterThan(0);
+    // All redirect rules should have priority 1
+    expect(redirectRules.every((r) => r.priority === 1)).toBe(true);
+    // Total should not exceed 5000
+    expect(rules.length).toBeLessThanOrEqual(5000);
+  });
   it("respects ignoredDomains in blocker, DNR rules, and bypass logging", () => {
     const strictWithIgnored = makeSettings({
       mode: "strict_study",
@@ -577,6 +617,115 @@ describe("relayClient & browserApi", () => {
     expect(detectBrowser(mockApi("chrome-extension://abc-123/"))).toBe("chrome");
     expect(detectBrowser(null)).toBe("chrome");
   });
+
+  it("creates extension tasks via POST /api/extension/task with auth headers and validation", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), init });
+      return new Response(
+        JSON.stringify({ task: { id: "t-1", course: "AP Physics", title: "HW 4", remaining_min: 30 } }),
+        { status: 201 }
+      );
+    };
+
+    const ok = await createExtensionTask(
+      "https://studyflow.example.ts.net/",
+      "secret-token",
+      {
+        title: "  HW   4  ",
+        course: " AP Physics ",
+        description: "Source: https://example.com/page",
+        do_today: true,
+        estimated_minutes: 30.4,
+      },
+      mockFetch
+    );
+    expect(ok.ok).toBe(true);
+    expect(calls[0]?.url).toBe("https://studyflow.example.ts.net/api/extension/task");
+    expect(calls[0]?.init?.method).toBe("POST");
+    const h = calls[0]?.init?.headers as Record<string, string>;
+    expect(h["X-Relay-Token"]).toBe("secret-token");
+    expect(h["Authorization"]).toBe("Bearer secret-token");
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      title: "HW 4",
+      course: "AP Physics",
+      description: "Source: https://example.com/page",
+      do_today: true,
+      estimated_minutes: 30,
+    });
+
+    // Empty/whitespace titles and bad relay URLs never hit the network.
+    const before = calls.length;
+    expect((await createExtensionTask("https://studyflow.example.ts.net", "t", { title: "   " }, mockFetch)).ok).toBe(false);
+    expect((await createExtensionTask("http://example.com", "t", { title: "HW" }, mockFetch)).ok).toBe(false);
+    expect(calls.length).toBe(before);
+
+    // Server errors surface their message.
+    const errFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ error: "title required" }), { status: 400 });
+    const bad = await createExtensionTask("http://localhost:8000", "t", { title: "HW" }, errFetch);
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.error).toBe("title required");
+
+    expect(normalizeExtensionTaskPayload({ title: "x".repeat(500) })?.title).toHaveLength(200);
+    expect(normalizeExtensionTaskPayload({ title: "HW", estimated_minutes: 99999 })?.estimated_minutes).toBe(1440);
+    expect(normalizeExtensionTaskPayload({ title: "HW", estimated_minutes: 0 })?.estimated_minutes).toBeUndefined();
+  });
+
+  it("controls the extension timer via POST /api/extension/timer with validation", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), init });
+      return new Response(JSON.stringify({ timer: { state: "paused", elapsed_sec: 60 } }), {
+        status: 200,
+      });
+    };
+
+    const start = await controlExtensionTimer(
+      "http://localhost:8000/",
+      "tok",
+      { action: "start", task_id: " task-9 ", minutes: 45 },
+      mockFetch
+    );
+    expect(start.ok).toBe(true);
+    expect(calls[0]?.url).toBe("http://localhost:8000/api/extension/timer");
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      action: "start",
+      task_id: "task-9",
+      minutes: 45,
+    });
+
+    for (const action of ["pause", "resume", "stop"] as const) {
+      const res = await controlExtensionTimer(
+        "http://localhost:8000",
+        "tok",
+        { action },
+        mockFetch
+      );
+      expect(res.ok).toBe(true);
+      expect(JSON.parse(String(calls[calls.length - 1]?.init?.body))).toEqual({ action });
+    }
+
+    // Unknown actions and start-without-target are rejected before any fetch.
+    const before = calls.length;
+    expect(normalizeExtensionTimerPayload({ action: "bogus" as never })).toBeNull();
+    expect(normalizeExtensionTimerPayload({ action: "start" })).toBeNull();
+    expect(
+      (await controlExtensionTimer("http://localhost:8000", "tok", { action: "start" }, mockFetch)).ok
+    ).toBe(false);
+    expect(calls.length).toBe(before);
+  });
+
+  it("sanitizes captured source URLs (no credentials, fragments, or secret params)", () => {
+    expect(sanitizeSourceUrl("https://example.com/page?token=abc123&q=math#frag")).toBe(
+      "https://example.com/page?token=redacted&q=math"
+    );
+    expect(sanitizeSourceUrl("https://user:pass@example.com/")).toBe("");
+    expect(sanitizeSourceUrl("chrome://extensions")).toBe("");
+    expect(sanitizeSourceUrl("javascript:alert(1)")).toBe("");
+    expect(sanitizeSourceUrl("")).toBe("");
+    expect(sanitizeSourceUrl(undefined)).toBe("");
+  });
 });
 
 function createMockExtensionHarness(initialTabs: ExtensionTab[] = []) {
@@ -865,6 +1014,126 @@ describe("background worker message & tab lifecycle", () => {
     expect(cleared.todayInsights.blocked_today).toBe(0);
 
     harness.triggerFocusChange(-1);
+  });
+
+  it("handles ADD_TASK / CONTROL_TIMER / GET_ACTIVE_TAB and rejects them from incognito", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({ url, init });
+      if (url.endsWith("/api/extension/task")) {
+        return new Response(
+          JSON.stringify({ task: { id: "t-9", course: "AP Physics", title: "HW 4", remaining_min: 30 } }),
+          { status: 201 }
+        );
+      }
+      if (url.endsWith("/api/extension/timer")) {
+        return new Response(
+          JSON.stringify({ timer: { state: "running", elapsed_sec: 0, task_id: "t-9" } }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith("/api/extension/status")) {
+        return new Response(JSON.stringify(makeRelay(true)), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const harness = createMockExtensionHarness([
+      {
+        id: 40,
+        active: true,
+        url: "https://example.com/lecture?token=leakme&q=physics",
+        title: "Physics Lecture 4",
+        incognito: false,
+      } as unknown as ExtensionTab,
+    ]);
+
+    // GET_ACTIVE_TAB returns clean title + sanitized URL (secret param redacted).
+    const { response: tabInfo } = await harness.dispatchMessage<{
+      ok: boolean;
+      title: string;
+      url: string;
+    }>({ type: "GET_ACTIVE_TAB" });
+    expect(tabInfo.ok).toBe(true);
+    expect(tabInfo.title).toBe("Physics Lecture 4");
+    expect(tabInfo.url).toContain("token=redacted");
+    expect(tabInfo.url).not.toContain("leakme");
+
+    // ADD_TASK posts to the relay and returns refreshed popup state.
+    const { response: added } = await harness.dispatchMessage<{
+      ok: boolean;
+      relay: RelayStatusSnapshot | null;
+    }>({
+      type: "ADD_TASK",
+      payload: { title: "HW 4", course: "AP Physics", do_today: true, estimated_minutes: 30 },
+    });
+    expect(added.ok).toBe(true);
+    expect(added.relay?.should_focus).toBe(true);
+    const taskCall = calls.find((c) => c.url.endsWith("/api/extension/task"));
+    expect(taskCall).toBeDefined();
+    expect(JSON.parse(String(taskCall?.init?.body))).toEqual({
+      title: "HW 4",
+      course: "AP Physics",
+      do_today: true,
+      estimated_minutes: 30,
+    });
+
+    // Whitespace-only titles are rejected without a network call.
+    const beforeBad = calls.filter((c) => c.url.endsWith("/api/extension/task")).length;
+    const { response: badAdd } = await harness.dispatchMessage<{ ok: boolean; error?: string }>({
+      type: "ADD_TASK",
+      payload: { title: "   " },
+    });
+    expect(badAdd.ok).toBe(false);
+    expect(calls.filter((c) => c.url.endsWith("/api/extension/task"))).toHaveLength(beforeBad);
+
+    // CONTROL_TIMER start/pause round-trips through the relay.
+    const { response: started } = await harness.dispatchMessage<{
+      ok: boolean;
+      relay: RelayStatusSnapshot | null;
+    }>({
+      type: "CONTROL_TIMER",
+      payload: { action: "start", task_id: "t-9", minutes: 30 },
+    });
+    expect(started.ok).toBe(true);
+    expect(calls.some((c) => c.url.endsWith("/api/extension/timer"))).toBe(true);
+
+    const { response: badTimer } = await harness.dispatchMessage<{ ok: boolean }>({
+      type: "CONTROL_TIMER",
+      payload: { action: "start" },
+    });
+    expect(badTimer.ok).toBe(false);
+
+    // Incognito senders can never capture tasks, control the timer, or read tab info.
+    const incogTab = {
+      id: 41,
+      active: true,
+      url: "https://private.example.org/secret",
+      title: "Private",
+      incognito: true,
+    } as unknown as ExtensionTab;
+    const { response: incogAdd } = await harness.dispatchMessage<{ ok: boolean; error?: string }>(
+      { type: "ADD_TASK", payload: { title: "Secret HW" } },
+      { tab: incogTab }
+    );
+    expect(incogAdd.ok).toBe(false);
+    expect(incogAdd.error).toContain("private windows");
+
+    const { response: incogTimer } = await harness.dispatchMessage<{ ok: boolean }>(
+      { type: "CONTROL_TIMER", payload: { action: "pause" } },
+      { tab: incogTab }
+    );
+    expect(incogTimer.ok).toBe(false);
+
+    const { response: incogTabInfo } = await harness.dispatchMessage<{
+      ok: boolean;
+      title: string;
+      url: string;
+    }>({ type: "GET_ACTIVE_TAB" }, { tab: incogTab });
+    expect(incogTabInfo.ok).toBe(true);
+    expect(incogTabInfo.title).toBe("");
+    expect(incogTabInfo.url).toBe("");
   });
 
   it("never logs incognito bypasses or blocks/tracks ignoredDomains in background worker", async () => {

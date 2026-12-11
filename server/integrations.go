@@ -98,6 +98,91 @@ type SMTPConfig struct {
 	From     string
 }
 
+// ------------------------------------------------------------------ URL validation for configured endpoints
+
+// allowLoopbackDevURLs permits loopback hosts (local Canvas/Discord test
+// doubles) when RELAY_ALLOW_LOOPBACK_URLS=1; production saves reject them.
+func allowLoopbackDevURLs() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("RELAY_ALLOW_LOOPBACK_URLS")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+// isMetadataHost reports whether host targets a cloud metadata endpoint.
+func isMetadataHost(host string) bool {
+	h := strings.ToLower(strings.Trim(host, "[]"))
+	if h == "metadata.google.internal" || h == "metadata" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		// 169.254.169.254 (AWS/GCP/Azure IMDS) and the IPv6 link-local twin.
+		return ip.Equal(net.ParseIP("169.254.169.254")) || ip.Equal(net.ParseIP("fd00:ec2::254"))
+	}
+	return false
+}
+
+// validateExternalURL validates a user-configured endpoint URL (Canvas base,
+// Discord webhook): http/https scheme, host present, no embedded credentials,
+// no cloud-metadata host. Loopback/private hosts are rejected unless
+// allowLoopbackDevURLs() (dev opt-in). Empty is allowed (means "unset").
+func validateExternalURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("URL must use http or https")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("URL must include a host")
+	}
+	if u.User != nil {
+		return fmt.Errorf("URL must not contain credentials")
+	}
+	if isMetadataHost(u.Hostname()) {
+		return fmt.Errorf("URL host is a cloud metadata endpoint")
+	}
+	if !allowLoopbackDevURLs() {
+		if loopbackHost(u.Host) {
+			return fmt.Errorf("URL host must not be loopback (set RELAY_ALLOW_LOOPBACK_URLS=1 for local development)")
+		}
+		if ip := net.ParseIP(u.Hostname()); ip != nil && (ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+			return fmt.Errorf("URL host must not be a private or link-local address")
+		}
+	}
+	return nil
+}
+
+// checkPostableURL is the runtime guard before posting/fetching a configured
+// URL: same scheme/host/credential/metadata rules, but loopback/private hosts
+// are tolerated so local test doubles (httptest on 127.0.0.1) keep working.
+func checkPostableURL(raw string) error {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fmt.Errorf("URL is not set")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("invalid URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("URL must use http or https")
+	}
+	if u.Host == "" || u.Hostname() == "" {
+		return fmt.Errorf("URL must include a host")
+	}
+	if u.User != nil {
+		return fmt.Errorf("URL must not contain credentials")
+	}
+	if isMetadataHost(u.Hostname()) {
+		return fmt.Errorf("URL host is a cloud metadata endpoint")
+	}
+	return nil
+}
+
 func splitList(v string) []string {
 	out := []string{}
 	for _, p := range strings.Split(v, ",") {
@@ -249,6 +334,9 @@ var (
 func (s *Server) canvasGet(ctx context.Context, path string, out any) error {
 	if s.integ().CanvasToken == "" {
 		return fmt.Errorf("no server-side Canvas token: set CANVAS_API_TOKEN in the relay's .env")
+	}
+	if err := checkPostableURL(s.canvasBase()); err != nil {
+		return fmt.Errorf("CANVAS_BASE_URL: %w", err)
 	}
 	fullURL := strings.TrimRight(s.canvasBase(), "/") + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
@@ -613,6 +701,9 @@ func (s *Server) pollDiscord(ctx context.Context) ([]InboxItem, error) {
 func (s *Server) postDiscord(ctx context.Context, content string) error {
 	if s.integ().Discord.WebhookURL == "" {
 		return fmt.Errorf("DISCORD_WEBHOOK_URL is not set")
+	}
+	if err := checkPostableURL(s.integ().Discord.WebhookURL); err != nil {
+		return fmt.Errorf("DISCORD_WEBHOOK_URL: %w", err)
 	}
 	if len(content) > 1900 {
 		content = content[:1900] + "…"

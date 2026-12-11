@@ -5,19 +5,21 @@ import { contextSections } from "../src/ai/llmClient";
 
 const T = TRACKS[0];
 
-describe("USAAIO 30-day roadmap", () => {
-  it("has days 1..30 in order, each with math and a lab", () => {
-    expect(T.days.map((d) => d.day)).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
+describe("USAAIO 10-week plan", () => {
+  it("has sessions 1..56 in order (2 ramp-up weeks of 4, then 8 weeks of 6), each with math and a lab", () => {
+    expect(T.days.map((d) => d.day)).toEqual(Array.from({ length: 56 }, (_, i) => i + 1));
     for (const d of T.days) { expect(d.math.length).toBeGreaterThan(20); expect(d.lab.length).toBeGreaterThan(20); }
+    const starts = [1, 5, 9, 15, 21, 27, 33, 39, 45, 51];
+    expect(T.phases.map((p) => p.days)).toEqual(starts.map((s, i) => [s, (starts[i + 1] ?? 57) - 1]));
   });
-  it("starts at Day 5 (days 1-4 already done) and advances", () => {
+  it("starts at Session 1 and advances", () => {
     const s = defaultState();
-    expect(currentDay(s, T)?.day).toBe(5);
-    setDone(s, T, 5, true, 1);
-    expect(currentDay(s, T)?.day).toBe(6);
-    expect(doneDays(s, T)).toEqual([1, 2, 3, 4, 5]);
-    setDone(s, T, 2, false, 2);
+    expect(currentDay(s, T)?.day).toBe(1);
+    setDone(s, T, 1, true, 1);
     expect(currentDay(s, T)?.day).toBe(2);
+    expect(doneDays(s, T)).toEqual([1]);
+    setDone(s, T, 1, false, 2);
+    expect(currentDay(s, T)?.day).toBe(1);
   });
   it("links workbooks when they exist, else the Drive folder", () => {
     const t = { ...T, folder: "fold", files: { problems2026: "paper" } };
@@ -28,8 +30,8 @@ describe("USAAIO 30-day roadmap", () => {
   });
   it("tells the AI today's session", () => {
     const s = defaultState();
-    expect(trackLine(s, T)).toContain("Day 5");
+    expect(trackLine(s, T)).toContain("Session 1");
     const sec = contextSections(s, "what usaaio today", new Date(2026, 10, 27, 20, 0), false).find((x) => x.name === "USAAIO");
-    expect(sec?.text).toContain("Probability");
+    expect(sec?.text).toContain("Vectors as lists");
   });
 });

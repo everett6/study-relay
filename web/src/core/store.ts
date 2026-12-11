@@ -7,14 +7,26 @@ import { defaultState, type BrowserUsage, type BrowserUsageDay, type State, type
 
 const DB = "study-relay", STORE = "kv";
 
+let dbPromise: Promise<IDBDatabase | null> | null = null;
+
 function idb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
-  return new Promise((res) => {
-    const req = indexedDB.open(DB, 1);
-    req.onupgradeneeded = () => req.result.createObjectStore(STORE);
-    req.onsuccess = () => res(req.result);
-    req.onerror = () => res(null);
-  });
+  if (!dbPromise) {
+    dbPromise = new Promise((res) => {
+      const req = indexedDB.open(DB, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE);
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        // Another connection is upgrading the schema: close ours so the upgrade is not blocked.
+        db.onversionchange = () => { db.close(); dbPromise = null; };
+        res(db);
+      };
+      req.onerror = () => { dbPromise = null; res(null); };
+    });
+  }
+  return dbPromise;
 }
 
 export async function kvGet<T>(key: string): Promise<T | undefined> {
@@ -30,11 +42,13 @@ export async function kvGet<T>(key: string): Promise<T | undefined> {
 export async function kvSet(key: string, value: unknown): Promise<void> {
   const db = await idb();
   if (!db) return;
-  await new Promise<void>((res) => {
-    const tx = db.transaction(STORE, "readwrite");
+  await new Promise<void>((res, rej) => {
+    let tx: IDBTransaction;
+    try { tx = db.transaction(STORE, "readwrite"); } catch (e) { rej(e); return; }
     tx.objectStore(STORE).put(value, key);
     tx.oncomplete = () => res();
-    tx.onerror = () => res();
+    tx.onerror = () => rej(tx.error ?? new Error("IndexedDB write failed"));
+    tx.onabort = () => rej(tx.error ?? new Error("IndexedDB write aborted"));
   });
 }
 
@@ -132,6 +146,8 @@ function browserDayScore(d: BrowserUsageDay | undefined): number {
   for (const stat of Object.values(d.by_domain ?? {})) {
     total += (stat?.seconds ?? 0) + (stat?.visits ?? 0) + (stat?.blocked ?? 0);
   }
+  for (const stat of Object.values(d.hourly_study_sec ?? {})) total += stat;
+  for (const stat of Object.values(d.hourly_dist_sec ?? {})) total += stat;
   return total;
 }
 
@@ -148,7 +164,30 @@ function mergeBrowserUsage(live?: BrowserUsage, incoming?: BrowserUsage): Browse
     const ind = incoming.days?.[k];
     if (!ind) days[k] = structuredClone(ld!);
     else if (!ld) days[k] = structuredClone(ind);
-    else days[k] = browserDayScore(ld) >= browserDayScore(ind) ? structuredClone(ld) : structuredClone(ind);
+    else {
+      const lScore = browserDayScore(ld);
+      const iScore = browserDayScore(ind);
+      const baseDay = structuredClone(lScore >= iScore ? ld! : ind!);
+      const allHourKeys = new Set([
+        ...Object.keys(ld?.hourly_study_sec ?? {}),
+        ...Object.keys(ld?.hourly_dist_sec ?? {}),
+        ...Object.keys(ind?.hourly_study_sec ?? {}),
+        ...Object.keys(ind?.hourly_dist_sec ?? {}),
+      ]);
+      if (allHourKeys.size > 0) {
+        const mergedHourlyStudy: Record<string, number> = {};
+        const mergedHourlyDist: Record<string, number> = {};
+        for (const hourKey of allHourKeys) {
+          const hs = Math.max(ld?.hourly_study_sec?.[hourKey] ?? 0, ind?.hourly_study_sec?.[hourKey] ?? 0);
+          const hd = Math.max(ld?.hourly_dist_sec?.[hourKey] ?? 0, ind?.hourly_dist_sec?.[hourKey] ?? 0);
+          if (hs > 0) mergedHourlyStudy[hourKey] = hs;
+          if (hd > 0) mergedHourlyDist[hourKey] = hd;
+        }
+        if (Object.keys(mergedHourlyStudy).length > 0) baseDay.hourly_study_sec = mergedHourlyStudy;
+        if (Object.keys(mergedHourlyDist).length > 0) baseDay.hourly_dist_sec = mergedHourlyDist;
+      }
+      days[k] = baseDay;
+    }
   }
   return { config, days };
 }
@@ -170,6 +209,8 @@ export class Store {
   private listeners = new Set<(s: State) => void>();
   private flushing: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private onVisibility = () => { if (typeof document !== "undefined" && !document.hidden) void this.pull(); };
+  private persistError = "";
 
   constructor(private transport: Transport | null, private persist = true) {}
 
@@ -182,14 +223,18 @@ export class Store {
 
   async load(): Promise<void> {
     if (this.persist) {
-      const saved = await kvGet<{ version: number; state: State; unsent?: boolean }>("doc");
+      const saved = await kvGet<{ version: number; state: State; unsent?: boolean; pendingCount?: number }>("doc");
       if (saved) { this.state = normalize(saved.state); this.version = saved.version; this.revision++; }
       const kept = await kvGet<State | null>("unsent");
       if (kept) this.offline = normalize(kept);
       if (saved?.unsent) {
         this.unsent = true;
-        this.pending.push(() => {}); // makes flush send the whole document
-        if (this.state.meta.put_id) this.tried.set(this.state.meta.put_id, 0);
+        // The whole document is already in `state`; the placeholder mutation only makes flush send it.
+        // Record how many pending edits that document already holds so a later rebase onto a copy
+        // carrying our put_id does not replay them (lost-response retry must not duplicate pushes).
+        const held = Math.max(1, saved.pendingCount ?? 1);
+        for (let i = 0; i < held; i++) this.pending.push(() => {});
+        if (this.state.meta.put_id) this.tried.set(this.state.meta.put_id, held);
       }
     }
     this.emit();
@@ -230,33 +275,58 @@ export class Store {
     void this.flush();
   }
 
+  private persistKv(key: string, value: unknown): void {
+    if (!this.persist) return;
+    void kvSet(key, value).catch((e) => {
+      // Surface persistence failures instead of swallowing them: the local copy may be stale.
+      const msg = `Local save failed: ${String(e)}`;
+      if (this.persistError !== msg) {
+        this.persistError = msg;
+        this.lastError = msg;
+        if (this.status === "synced") this.status = "error";
+        this.emit();
+      }
+    });
+  }
+
   private save() {
-    if (this.persist) void kvSet("doc", { version: this.version, state: this.state, unsent: this.pending.length > 0 });
+    this.persistKv("doc", { version: this.version, state: this.state, unsent: this.pending.length > 0, pendingCount: this.pending.length });
   }
 
   /** The student chose what to do with the edits made offline. */
   settleOffline(use: boolean): void {
     const kept = this.offline;
     this.offline = null;
-    if (this.persist) void kvSet("unsent", null);
+    if (this.persist) this.persistKv("unsent", null);
     if (use && kept) this.replace(kept);
   }
 
   /** Move to a newer relay copy and put the edits it doesn't have back on top. */
   private rebase(r: { version: number; state: State }): void {
-    const held = this.tried.get(r.state.meta?.put_id ?? "");
-    this.tried.clear();
-    if (held !== undefined) this.pending = this.pending.slice(held);
+    const putId = r.state.meta?.put_id ?? "";
+    const held = putId ? this.tried.get(putId) : undefined;
+    if (held !== undefined) {
+      // This copy already contains the first `held` pending edits (our own save whose
+      // response was lost, or a 409 echoing it): never replay them, or non-idempotent
+      // pushes (events.push, logged_minutes += ...) would land twice.
+      this.tried.delete(putId);
+      this.pending = this.pending.slice(Math.min(held, this.pending.length));
+    }
     if (held === undefined || r.version !== this.version + 1) { // else: our own save, nothing newer on top of it
       if (this.unsent) {
         this.offline = structuredClone(this.state);
-        if (this.persist) void kvSet("unsent", this.offline);
+        this.persistKv("unsent", this.offline);
         this.unsent = false;
       }
       const next = normalize(r.state);
       for (const fn of this.pending) fn(next);
       this.state = next;
       this.revision++;
+      if (held !== undefined) this.unsent = false;
+    } else {
+      // Our own save landed at exactly version+1: keep local state as-is (it already
+      // includes the replayed edits) and just adopt the version.
+      this.unsent = false;
     }
     this.version = r.version;
     this.save();
@@ -295,6 +365,7 @@ export class Store {
     if (!this.transport || !this.pending.length) return Promise.resolve();
     if (this.flushing) return this.flushing.then(() => this.flush());
     this.flushing = (async () => {
+      let lastErr: unknown = null;
       for (let attempt = 0; attempt < 4 && this.pending.length; attempt++) {
         const sent = this.pending.length;
         const id = Math.random().toString(36).slice(2, 12);
@@ -307,18 +378,24 @@ export class Store {
           if (r.ok) {
             this.version = r.version;
             this.pending = this.pending.slice(sent);
-            this.tried.clear();
+            this.tried.delete(id);
             this.unsent = false;
             this.status = "synced";
             this.save();
           } else this.rebase(r); // someone else (MCP, another tab) wrote first
           if (!this.pending.length) this.status = "synced";
         } catch (e) {
+          lastErr = e;
           if (e instanceof RelayError) this.tried.delete(id); // refused, so it is not stored
           this.status = e instanceof RelayError ? "error" : "offline";
           this.lastError = String(e);
           break;
         }
+      }
+      // Retry cap hit (e.g. repeated 409s): never leave the status stuck on "syncing".
+      if (this.status === "syncing") {
+        this.status = this.pending.length ? "error" : "synced";
+        if (this.pending.length && !this.lastError) this.lastError = lastErr ? String(lastErr) : "Sync did not finish; changes are saved locally and will retry.";
       }
       this.emit();
     })().finally(() => { this.flushing = null; });
@@ -330,10 +407,15 @@ export class Store {
     this.stopPolling();
     this.timer = setInterval(() => void this.pull(), ms);
     if (typeof document !== "undefined")
-      document.addEventListener("visibilitychange", () => { if (!document.hidden) void this.pull(); });
+      document.addEventListener("visibilitychange", this.onVisibility);
   }
 
-  stopPolling(): void { if (this.timer) clearInterval(this.timer); this.timer = null; }
+  stopPolling(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    if (typeof document !== "undefined")
+      document.removeEventListener("visibilitychange", this.onVisibility);
+  }
 }
 
 /** Small API helper for the relay's non-sync endpoints. */

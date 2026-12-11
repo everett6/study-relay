@@ -936,6 +936,9 @@ type taskArgs struct {
 	DueAt         string   `json:"due_at"`
 	EstMinutes    *float64 `json:"estimated_minutes"`
 	CognitiveLoad *float64 `json:"cognitive_load"`
+	Description   string   `json:"-"` // set only by the parent link
+	AssignedBy    string   `json:"-"` // linked contributor name, when one added the task
+	DoToday       bool     `json:"do_today,omitempty"`
 }
 
 var baseMinutes = map[string]int{"homework": 40, "quiz": 40, "test": 120, "lab": 75, "project": 150}
@@ -1056,10 +1059,10 @@ func (s *Server) toolTask(a taskArgs) (map[string]any, error) {
 		if pri == "normal" {
 			pri = ""
 		}
-		nt := Task{ID: s.newID(), Source: "mcp", Course: a.Course, Title: a.Title, Category: cat,
+		nt := Task{ID: s.newID(), Source: "mcp", Course: a.Course, Title: a.Title, Description: a.Description, Category: cat,
 			TaskType: typeOf[cat], WorkMode: a.WorkMode, Priority: pri, DueAt: a.DueAt, CognitiveLoad: load, LLMMinutes: mins, EstMinutes: mins,
 			HumanMinutes: human, Confidence: 0.4, Blocks: blocksFor(eff, st.Rules.BlockMin, st.Rules.MinBlockMin),
-			EstSource: src, Status: "open"}
+			EstSource: src, Status: "open", AssignedBy: a.AssignedBy, DoToday: a.DoToday}
 		st.Tasks = append(st.Tasks, nt)
 		ReplanServer(st, now, s.newID, s.loc)
 		result = map[string]any{"action": "added", "task": nt,

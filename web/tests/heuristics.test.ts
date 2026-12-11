@@ -87,5 +87,11 @@ describe("rule parser (LLM fallback)", () => {
     expect(e.minutes).toBeGreaterThanOrEqual(40);
     expect(e.minutes).toBeLessThanOrEqual(65);
     expect(e.source).toBe("heuristic");
+
+    const sameChap = heuristicEstimate({ category: "homework", course: "Algebra 2", title: "Practice 2.1-2.10", points: 10 });
+    expect(sameChap.minutes).toBe(30);
+
+    const unrelatedDec = heuristicEstimate({ category: "homework", course: "Algebra 2", title: "Rubric reflection 3.10-4.2", points: 10 });
+    expect(unrelatedDec.minutes).toBe(35);
   });
 });

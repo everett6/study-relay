@@ -422,3 +422,97 @@ body {
   width: 100%;
   justify-content: center;
 }
+
+/* Interactive top tasks + timer controls */
+.top-task-side {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.focus-btn {
+  flex: none;
+  white-space: nowrap;
+}
+
+.timer-controls {
+  display: flex;
+  gap: 6px;
+}
+
+.timer-controls .btn {
+  flex: 1;
+  justify-content: center;
+}
+
+/* Quick capture composer */
+.quick-task-card {
+  display: grid;
+  gap: 9px;
+  padding: 12px;
+}
+
+.quick-task-toggle {
+  flex: none;
+}
+
+.quick-task-body {
+  display: grid;
+  gap: 8px;
+}
+
+.quick-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.quick-task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-task-row .quick-input {
+  flex: 1;
+}
+
+.quick-minutes {
+  flex: 0 0 64px !important;
+  width: 64px;
+}
+
+.quick-today {
+  flex: none;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.quick-task-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.quick-task-spacer {
+  flex: 1;
+}
+
+/* Shortcuts strip */
+.shortcuts-card {
+  display: grid;
+  gap: 9px;
+  padding: 12px;
+}
+
+.shortcuts-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.shortcut-btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  white-space: nowrap;
+}

@@ -16,19 +16,24 @@ export function speechSupported(): boolean {
 export class Voice {
   private rec: Rec | null = null;
   listening = false;
+  private listenPromise: Promise<string> | null = null;
 
   /** Listen for one utterance. onPartial gets live text; resolves with the final text ("" if nothing). */
   listen(onPartial: (t: string) => void): Promise<string> {
+    if (this.listenPromise) return this.listenPromise;
     const w = window as unknown as Record<string, new () => Rec>;
     const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
     if (!Ctor) return Promise.reject(new Error("Speech recognition isn't available in this browser (try Chrome or Edge)."));
     this.stopSpeaking();
-    return new Promise((resolve, reject) => {
+    const p = new Promise<string>((resolve, reject) => {
       const rec = new Ctor();
       rec.lang = navigator.language || "en-US";
       rec.continuous = false;
       rec.interimResults = true;
       let finalText = "", interim = "";
+      let settled = false;
+      const settle = (v: string) => { if (settled) return; settled = true; this.listenPromise = null; this.listening = false; resolve(v); };
+      const fail = (e: Error) => { if (settled) return; settled = true; this.listenPromise = null; this.listening = false; reject(e); };
       rec.onresult = (e) => {
         interim = "";
         for (let i = e.resultIndex; i < e.results.length; i++) {
@@ -38,30 +43,38 @@ export class Voice {
         onPartial((finalText + " " + interim).trim());
       };
       rec.onerror = (e) => {
-        this.listening = false;
-        if (e.error === "no-speech" || e.error === "aborted") resolve("");
-        else reject(new Error(e.error === "not-allowed" ? "Microphone permission was denied." : `Voice error: ${e.error}`));
+        if (e.error === "no-speech" || e.error === "aborted") settle("");
+        else fail(new Error(e.error === "not-allowed" ? "Microphone permission was denied." : `Voice error: ${e.error}`));
       };
-      rec.onend = () => { this.listening = false; resolve((finalText || interim).trim()); };
+      rec.onend = () => { settle((finalText || interim).trim()); };
       this.rec = rec;
       this.listening = true;
-      rec.start();
+      try { rec.start(); } catch (err) { fail(err instanceof Error ? err : new Error(String(err))); }
     });
+    this.listenPromise = p;
+    p.catch(() => { if (this.listenPromise === p) this.listenPromise = null; });
+    return p;
   }
 
   stop(): void { this.rec?.stop(); }
-  abort(): void { this.rec?.abort(); this.listening = false; }
+  abort(): void { try { this.rec?.abort(); } catch { /* noop */ } this.listening = false; this.listenPromise = null; }
 
   speak(text: string): Promise<void> {
     if (!("speechSynthesis" in window) || !text) return Promise.resolve();
     return new Promise((resolve) => {
-      const u = new SpeechSynthesisUtterance(text.replace(/[*_#`]|[\u{1F300}-\u{1FAFF}]/gu, ""));
-      const voices = speechSynthesis.getVoices();
-      u.voice = voices.find((v) => /en-US/.test(v.lang) && /Natural|Google|Samantha|Aria|Jenny/.test(v.name)) ?? voices.find((v) => v.lang.startsWith("en")) ?? null;
-      u.rate = 1.05;
-      u.onend = () => resolve();
-      u.onerror = () => resolve();
-      speechSynthesis.speak(u);
+      let settled = false;
+      const cleaned = text.replace(/[*_#`]|[\u{1F300}-\u{1FAFF}]/gu, "");
+      const done = () => { if (settled) return; settled = true; clearTimeout(timer); resolve(); };
+      const timer = setTimeout(done, Math.min(30000, 3000 + cleaned.length * 120));
+      try {
+        const u = new SpeechSynthesisUtterance(cleaned);
+        const voices = speechSynthesis.getVoices();
+        u.voice = voices.find((v) => /en-US/.test(v.lang) && /Natural|Google|Samantha|Aria|Jenny/.test(v.name)) ?? voices.find((v) => v.lang.startsWith("en")) ?? null;
+        u.rate = 1.05;
+        u.onend = () => done();
+        u.onerror = () => done();
+        speechSynthesis.speak(u);
+      } catch { done(); }
     });
   }
 

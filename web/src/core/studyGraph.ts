@@ -1096,3 +1096,130 @@ export function queryStudyGraph(graph: StudyGraph, query: string, maxTokens = 30
   const tokensUsed = lines.length ? estTokens(lines.join("\n")) : 0;
   return { matchedNodes, edges: [...collectedEdges.values()], lines, tokensUsed };
 }
+
+export interface StudyGraphPath {
+  nodes: StudyNode[];
+  edges: StudyEdge[];
+}
+
+export interface StudyBottleneck {
+  node: StudyNode;
+  score: number;
+  weaknessCount: number;
+  openTaskCount: number;
+  actionTask?: StudyNode;
+}
+
+/**
+ * Find the shortest multi-hop study path between `fromId` and `toId` across the knowledge graph,
+ * preferring higher-confidence edges when lengths tie.
+ */
+export function findConceptPath(graph: StudyGraph, fromId: string, toId: string): StudyGraphPath | null {
+  if (!fromId || !toId) return null;
+  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  if (!nodeMap.has(fromId) || !nodeMap.has(toId)) return null;
+  if (fromId === toId) return { nodes: [nodeMap.get(fromId)!], edges: [] };
+
+  const parent = new Map<string, { prev: string; edge: StudyEdge }>();
+  const visited = new Set<string>([fromId]);
+  const queue: string[] = [fromId];
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    const neighbors = [...(graph.adj.get(cur) ?? [])].sort((a, b) => b.edge.score - a.edge.score);
+    for (const { edge, other } of neighbors) {
+      if (visited.has(other.id)) continue;
+      visited.add(other.id);
+      parent.set(other.id, { prev: cur, edge });
+      if (other.id === toId) {
+        const nodes: StudyNode[] = [nodeMap.get(toId)!];
+        const edges: StudyEdge[] = [];
+        let walk = toId;
+        while (walk !== fromId) {
+          const step = parent.get(walk)!;
+          edges.unshift(step.edge);
+          nodes.unshift(nodeMap.get(step.prev)!);
+          walk = step.prev;
+        }
+        return { nodes, edges };
+      }
+      queue.push(other.id);
+    }
+  }
+  return null;
+}
+
+/** Rank concept/subject nodes that connect the most active weaknesses and open practice tasks. */
+export function computeBottlenecks(graph: StudyGraph, limit = 6): StudyBottleneck[] {
+  const out: StudyBottleneck[] = [];
+  for (const n of graph.nodes) {
+    if (n.kind !== "concept" && n.kind !== "subject") continue;
+    let weaknesses = 0;
+    let openTasks = 0;
+    let bestTask: StudyNode | undefined;
+    for (const { edge, other } of graph.adj.get(n.id) ?? []) {
+      if (other.kind === "weakness") {
+        weaknesses++;
+        for (const hop2 of graph.adj.get(other.id) ?? []) {
+          if (hop2.other.kind === "task" && hop2.other.meta?.status === "open") {
+            openTasks++;
+            if (!bestTask || hop2.other.weight > bestTask.weight) bestTask = hop2.other;
+          }
+        }
+      } else if (other.kind === "task" && other.meta?.status === "open") {
+        openTasks++;
+        if (!bestTask || (other.weight + edge.score) > bestTask.weight) bestTask = other;
+      }
+    }
+    if (weaknesses === 0 && openTasks === 0) continue;
+    const score = weaknesses * 3 + openTasks * 1.4 + n.weight * 0.2;
+    if (weaknesses > 0 || openTasks >= 2) {
+      out.push({ node: n, score, weaknessCount: weaknesses, openTaskCount: openTasks, actionTask: bestTask });
+    }
+  }
+  return out.sort((a, b) => b.score - a.score || a.node.label.localeCompare(b.node.label)).slice(0, limit);
+}
+
+/** Export the active subgraph view, bottlenecks, and optional shortest path as clean Markdown. */
+export function exportStudyGraphMarkdown(
+  graph: StudyGraph,
+  focusNodes: StudyNode[],
+  edges: StudyEdge[],
+  path?: StudyGraphPath | null,
+): string {
+  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  const lines: string[] = [
+    `# Study Knowledge Graph Summary`,
+    ``,
+    `- Nodes: ${graph.stats.nodeCount} · Edges: ${graph.stats.edgeCount} (${graph.stats.extractedEdges} extracted, ${graph.stats.inferredEdges} inferred) · Weaknesses: ${graph.stats.weaknessCount}`,
+    ``,
+  ];
+  if (path && path.nodes.length > 1) {
+    lines.push(`## Traced Path (${path.nodes[0].label} -> ${path.nodes[path.nodes.length - 1].label})`);
+    lines.push(path.nodes.map((n) => `**${n.label}** (${n.kind})`).join(" -> "));
+    lines.push(``);
+  }
+  if (focusNodes.length) {
+    lines.push(`## Visible Nodes (${focusNodes.length})`);
+    for (const n of focusNodes.slice(0, 20)) {
+      lines.push(`- [${n.kind.toUpperCase()}] ${n.label}${n.subject ? ` (${n.subject})` : ""}${n.detail ? ` — ${n.detail}` : ""}`);
+    }
+    lines.push(``);
+  }
+  if (edges.length) {
+    lines.push(`## Connections (${edges.length})`);
+    for (const e of edges.slice(0, 20)) {
+      const a = nodeMap.get(e.source)?.label ?? e.source;
+      const b = nodeMap.get(e.target)?.label ?? e.target;
+      lines.push(`- [${e.confidence}] ${a} --${e.relation}--> ${b} (${Math.round(e.score * 100)}%)`);
+    }
+    lines.push(``);
+  }
+  if (graph.bridges.length) {
+    lines.push(`## Top Weakness-to-Practice Bridges`);
+    for (const br of graph.bridges.slice(0, 6)) {
+      lines.push(`- [ROI ${br.score.toFixed(1)}] ${br.summary}`);
+    }
+  }
+  return lines.join("\n").trim();
+}

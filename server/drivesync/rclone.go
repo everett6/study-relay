@@ -202,10 +202,14 @@ func (c *Config) DownloadFileRclone(ctx context.Context, folderID, filename stri
 	return data, nil
 }
 
-// UploadFileRclone uploads a file using rclone (Tier 1).
+// UploadFileRclone uploads a file using rclone (Tier 1). An empty folderID uploads to the
+// remote's root (the configured Drive root folder, if any), so callers without a folder
+// configured still work; a non-empty folderID must be a valid Drive folder id.
 func (c *Config) UploadFileRclone(ctx context.Context, folderID, filename string, data []byte) (*RemoteFile, error) {
-	if err := ValidateFolderID(folderID); err != nil {
-		return nil, err
+	if folderID != "" {
+		if err := ValidateFolderID(folderID); err != nil {
+			return nil, err
+		}
 	}
 	if err := validateFilename(filename); err != nil {
 		return nil, err
@@ -227,14 +231,13 @@ func (c *Config) UploadFileRclone(ctx context.Context, folderID, filename string
 		return nil, err
 	}
 
-	// Upload using rclone copyto
-	args := []string{
-		"copyto",
-		"--drive-root-folder-id", folderID,
-		"--config", conf,
-		tmpPath,
-		fmt.Sprintf("%s:%s", remote, filename),
+	// Upload using rclone copyto. With no folder id the file lands in the remote root;
+	// with one, --drive-root-folder-id scopes the copy into that folder.
+	args := []string{"copyto"}
+	if folderID != "" {
+		args = append(args, "--drive-root-folder-id", folderID)
 	}
+	args = append(args, "--config", conf, tmpPath, fmt.Sprintf("%s:%s", remote, filename))
 
 	cmd := exec.CommandContext(ctx, bin, args...)
 	if err := cmd.Run(); err != nil {
@@ -245,14 +248,11 @@ func (c *Config) UploadFileRclone(ctx context.Context, folderID, filename string
 	}
 
 	// Get the uploaded file info using lsjson with --hash
-	args = []string{
-		"lsjson",
-		"--files-only",
-		"--hash",
-		"--drive-root-folder-id", folderID,
-		"--config", conf,
-		fmt.Sprintf("%s:%s", remote, filename),
+	args = []string{"lsjson", "--files-only", "--hash"}
+	if folderID != "" {
+		args = append(args, "--drive-root-folder-id", folderID)
 	}
+	args = append(args, "--config", conf, fmt.Sprintf("%s:%s", remote, filename))
 
 	cmd = exec.CommandContext(ctx, bin, args...)
 	output, err := cmd.Output()
@@ -283,14 +283,11 @@ func (c *Config) UploadFileRclone(ctx context.Context, folderID, filename string
 	}
 
 	// Fallback: try listing parent folder
-	args = []string{
-		"lsjson",
-		"--files-only",
-		"--hash",
-		"--drive-root-folder-id", folderID,
-		"--config", conf,
-		remote + ":",
+	args = []string{"lsjson", "--files-only", "--hash"}
+	if folderID != "" {
+		args = append(args, "--drive-root-folder-id", folderID)
 	}
+	args = append(args, "--config", conf, remote+":")
 	cmd = exec.CommandContext(ctx, bin, args...)
 	output, err = cmd.Output()
 	if err != nil {
