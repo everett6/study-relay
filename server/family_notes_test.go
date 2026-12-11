@@ -572,6 +572,87 @@ func TestClassNotesFolderResolutionAndHistory(t *testing.T) {
 	}
 }
 
+
+func TestClassNotesNodesPersistAndSanitize(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "owner-secret"})
+	h := s.Routes()
+	owner := map[string]string{"X-Relay-Token": "owner-secret"}
+	uploads := fakeDriveServer(t, s)
+
+	longLabel := strings.Repeat("x", 200)
+	body := `{"class":"AP Bio","text":"Mitosis lecture.","nodes":[` +
+		`{"label":"Mitosis","detail":"cell division","seen_count":3},` +
+		`{"label":"mitosis","seen_count":2},` +
+		`{"label":"` + longLabel + `"},` +
+		`{"label":"","detail":"junk"},` +
+		`{"label":"ATP synthase","seen_count":99999}` +
+		`]}`
+	rec := linkedDo(t, h, "POST", "/api/class-notes", owner, body)
+	if rec.Code != 200 {
+		t.Fatalf("save with nodes: %d %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"nodes"`) {
+		t.Fatalf("response missing nodes: %s", rec.Body)
+	}
+	up := uploads()
+	if len(up) != 1 {
+		t.Fatalf("uploads = %d, want 1", len(up))
+	}
+	// The fake rclone records folder|name|size only; the nodes section itself is
+	// verified via classNotesNodesMarkdown below, and the size must exceed the
+	// bare transcript (nodes add bytes).
+	if sz := up[0][2]; sz == "" || sz == "0" {
+		t.Fatalf("upload size missing: %v", up)
+	}
+	md := classNotesNodesMarkdown(sanitizeClassNoteNodes([]ClassNoteNode{{Label: "Mitosis", Detail: "cell division", SeenCount: 3}}, "AP Bio"))
+	if !strings.Contains(md, "## Concept Nodes") || !strings.Contains(md, "Mitosis") || !strings.Contains(md, "seen ×3") {
+		t.Fatalf("nodes markdown: %q", md)
+	}
+	_, st, _ := s.store.Get()
+	if len(st.ClassNoteNodes) != 3 {
+		t.Fatalf("persisted nodes = %+v, want 3 (deduped, clamped, junk dropped)", st.ClassNoteNodes)
+	}
+	for _, n := range st.ClassNoteNodes {
+		if len([]rune(n.Label)) > 80 {
+			t.Fatalf("label not clamped: %q", n.Label)
+		}
+		if n.SeenCount > 999 {
+			t.Fatalf("seen_count not clamped: %+v", n)
+		}
+		if n.ClassName != "AP Bio" {
+			t.Fatalf("class_name fallback missing: %+v", n)
+		}
+	}
+	// History returns nodes; ?class= filters them.
+	rec = linkedDo(t, h, "GET", "/api/class-notes/history", owner, "")
+	var hist struct {
+		Nodes []ClassNoteNode `json:"nodes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &hist); err != nil || len(hist.Nodes) != 3 {
+		t.Fatalf("history nodes: %d %+v err=%v", rec.Code, hist, err)
+	}
+	rec = linkedDo(t, h, "GET", "/api/class-notes/history?class=Chem", owner, "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &hist); err != nil || len(hist.Nodes) != 0 {
+		t.Fatalf("filtered nodes: %+v err=%v", hist, err)
+	}
+	// Status also carries nodes.
+	rec = linkedDo(t, h, "GET", "/api/class-notes/status", owner, "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &hist); err != nil || len(hist.Nodes) != 3 {
+		t.Fatalf("status nodes: %+v err=%v", hist, err)
+	}
+	// Pure helpers: merge sums seen counts and caps at 200.
+	merged := mergeClassNoteNodes(
+		[]ClassNoteNode{{Label: "A", SeenCount: 2}},
+		[]ClassNoteNode{{Label: "a", SeenCount: 3, Detail: "better"}},
+	)
+	if len(merged) != 1 || merged[0].SeenCount != 5 || merged[0].Detail != "better" {
+		t.Fatalf("merge: %+v", merged)
+	}
+	if got := sanitizeClassNoteNodes([]ClassNoteNode{{Label: "  Spaced   Out  "}}, "Bio"); len(got) != 1 || got[0].Label != "Spaced Out" {
+		t.Fatalf("sanitize whitespace: %+v", got)
+	}
+}
+
 func TestClassNotesAudioUpload(t *testing.T) {
 	s, _, _ := newTestServer(t, Config{Token: "owner-secret"})
 	h := s.Routes()

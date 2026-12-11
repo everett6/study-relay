@@ -309,16 +309,176 @@ fetch(ev?"/api/parent/event":"/api/parent/task",{method:"POST",headers:H,body:JS
 load();setInterval(load,120000);
 </script></body></html>`
 
+// sanitizeClassNoteNodes defensively clamps/dedupes untrusted node payloads:
+// label <=80 runes, detail <=240, max 60 per request, seen_count clamped 1..999.
+func sanitizeClassNoteNodes(in []ClassNoteNode, fallbackClass string) []ClassNoteNode {
+	if len(in) > 60 {
+		in = in[:60]
+	}
+	clamp := func(s string, max int) string {
+		s = strings.Join(strings.Fields(s), " ")
+		if r := []rune(s); len(r) > max {
+			s = string(r[:max])
+		}
+		return strings.TrimSpace(s)
+	}
+	seen := map[string]bool{}
+	out := make([]ClassNoteNode, 0, len(in))
+	for _, n := range in {
+		label := clamp(n.Label, 80)
+		if label == "" {
+			continue
+		}
+		key := strings.ToLower(label)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		kind := clamp(n.Kind, 20)
+		switch kind {
+		case "concept", "term", "procedure", "example":
+		default:
+			kind = "concept"
+		}
+		source := clamp(n.Source, 20)
+		switch source {
+		case "graph", "transcript", "distill", "manual", "server":
+		default:
+			source = "transcript"
+		}
+		sc := n.SeenCount
+		if sc < 1 {
+			sc = 1
+		}
+		if sc > 999 {
+			sc = 999
+		}
+		out = append(out, ClassNoteNode{
+			ID:         clamp(n.ID, 80),
+			ClassName:  clamp(n.ClassName, 60),
+			Label:      label,
+			Detail:     clamp(n.Detail, 240),
+			Kind:       kind,
+			Subject:    clamp(n.Subject, 60),
+			Source:     source,
+			SeenCount:  sc,
+			LastSeenAt: clamp(n.LastSeenAt, 40),
+			UpdatedAt:  n.UpdatedAt,
+		})
+		if out[len(out)-1].ClassName == "" {
+			out[len(out)-1].ClassName = fallbackClass
+		}
+		if out[len(out)-1].ID == "" {
+			slug := strings.ToLower(label)
+			slug = strings.Map(func(r rune) rune {
+				if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+					return r
+				}
+				return '-'
+			}, slug)
+			for strings.Contains(slug, "--") {
+				slug = strings.ReplaceAll(slug, "--", "-")
+			}
+			slug = strings.Trim(slug, "-")
+			if len([]rune(slug)) > 48 {
+				slug = string([]rune(slug)[:48])
+			}
+			if slug == "" {
+				slug = "node"
+			}
+			out[len(out)-1].ID = slug
+		}
+	}
+	return out
+}
+
+// mergeClassNoteNodes merges incoming (sanitised) nodes into existing ones:
+// case-insensitive dedupe, seen counts summed, richer detail wins, cap 200.
+func mergeClassNoteNodes(existing, incoming []ClassNoteNode) []ClassNoteNode {
+	byKey := map[string]*ClassNoteNode{}
+	order := []string{}
+	add := func(n ClassNoteNode, sumSeen bool) {
+		key := strings.ToLower(strings.Join(strings.Fields(n.Label), " "))
+		if prev, ok := byKey[key]; ok {
+			if sumSeen {
+				prev.SeenCount += n.SeenCount
+				if prev.SeenCount > 999 {
+					prev.SeenCount = 999
+				}
+			} else if n.SeenCount > prev.SeenCount {
+				prev.SeenCount = n.SeenCount
+			}
+			if len([]rune(n.Detail)) > len([]rune(prev.Detail)) {
+				prev.Detail = n.Detail
+			}
+			if n.LastSeenAt != "" {
+				prev.LastSeenAt = n.LastSeenAt
+			}
+			if prev.Subject == "" {
+				prev.Subject = n.Subject
+			}
+			return
+		}
+		cp := n
+		byKey[key] = &cp
+		order = append(order, key)
+	}
+	for _, n := range existing {
+		add(n, false)
+	}
+	for _, n := range incoming {
+		add(n, true)
+	}
+	out := make([]ClassNoteNode, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byKey[k])
+	}
+	// Highest seen first so the 200-cap drops the least-used nodes.
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j].SeenCount > out[i].SeenCount {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	if len(out) > 200 {
+		out = out[:200]
+	}
+	return out
+}
+
+// classNotesNodesMarkdown renders the Concept Nodes section for the Drive file.
+func classNotesNodesMarkdown(nodes []ClassNoteNode) string {
+	if len(nodes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Concept Nodes\n\n")
+	for _, n := range nodes {
+		b.WriteString("- **" + n.Label + "**")
+		if n.Detail != "" {
+			b.WriteString(" — " + n.Detail)
+		}
+		if n.SeenCount > 1 {
+			b.WriteString(fmt.Sprintf(" (seen ×%d)", n.SeenCount))
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
 // classNotesHTTP uploads one voice-transcribed class note as a Markdown file to Drive.
 func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Class     string  `json:"class"`
-		Text      string  `json:"text"`
-		Summary   string  `json:"summary"`
-		Seconds   float64 `json:"seconds"`
-		FolderID  string  `json:"folder_id"`
-		Folder    string  `json:"folder"`
-		AudioName string  `json:"audio_name"`
+		Class     string          `json:"class"`
+		Text      string          `json:"text"`
+		Summary   string          `json:"summary"`
+		Seconds   float64         `json:"seconds"`
+		FolderID  string          `json:"folder_id"`
+		Folder    string          `json:"folder"`
+		AudioName string          `json:"audio_name"`
+		Nodes     []ClassNoteNode `json:"nodes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&in); err != nil {
 		httpError(w, http.StatusBadRequest, "invalid json")
@@ -353,12 +513,14 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 	if class == "" {
 		class = "Class"
 	}
+	nodes := sanitizeClassNoteNodes(in.Nodes, class)
 	now := s.now()
 	name := fmt.Sprintf("%s %s.md", now.Format("2006-01-02 1504"), class)
-	body := fmt.Sprintf("# %s, %s\n\n%s\n", class, now.Format("Mon Jan 2 2006, 3:04 PM"), in.Text)
+	nodesMd := classNotesNodesMarkdown(nodes)
+	body := fmt.Sprintf("# %s, %s\n\n%s%s\n", class, now.Format("Mon Jan 2 2006, 3:04 PM"), nodesMd, in.Text)
 	if sum := strings.TrimSpace(in.Summary); sum != "" {
-		body = fmt.Sprintf("# %s, %s\n\n## Summary & Extracted Homework\n\n%s\n\n## Full Transcript\n\n%s\n",
-			class, now.Format("Mon Jan 2 2006, 3:04 PM"), sum, in.Text)
+		body = fmt.Sprintf("# %s, %s\n\n## Summary & Extracted Homework\n\n%s\n\n%s## Full Transcript\n\n%s\n",
+			class, now.Format("Mon Jan 2 2006, 3:04 PM"), sum, nodesMd, in.Text)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
 	defer cancel()
@@ -384,12 +546,15 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(st.ClassNotes) > 50 {
 			st.ClassNotes = st.ClassNotes[len(st.ClassNotes)-50:]
 		}
+		if len(nodes) > 0 {
+			st.ClassNoteNodes = mergeClassNoteNodes(st.ClassNoteNodes, nodes)
+		}
 		return nil
 	}); uerr != nil {
 		s.store.LogAudit("owner", "class_note_history_failed", uerr.Error())
 	}
 	s.store.LogAudit("owner", "class_note", name)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name, "url": f.WebViewLink, "folder_id": folder, "history": rec})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name, "url": f.WebViewLink, "folder_id": folder, "history": rec, "nodes": nodes})
 }
 
 // ---------------------------------------------------------------------------
@@ -1075,18 +1240,34 @@ func (s *Server) sttBackends() []sttBackend {
 	return b
 }
 
-func (s *Server) classNotesStatusHTTP(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) classNotesStatusHTTP(w http.ResponseWriter, r *http.Request) {
 	mode := "browser"
 	if b := s.sttBackends(); len(b) > 0 {
 		mode = b[0].name
 	}
 	_, st, err := s.store.Get()
 	folder := ""
+	var nodes []ClassNoteNode
 	if err == nil && st != nil {
 		folder = s.classNotesFolder(st, "")
+		nodes = st.ClassNoteNodes
+	}
+	if nodes == nil {
+		nodes = []ClassNoteNode{}
+	}
+	if r != nil {
+		if classQ := strings.TrimSpace(r.URL.Query().Get("class")); classQ != "" {
+			filtered := []ClassNoteNode{}
+			for _, n := range nodes {
+				if strings.EqualFold(n.ClassName, classQ) || strings.EqualFold(n.Subject, classQ) {
+					filtered = append(filtered, n)
+				}
+			}
+			nodes = filtered
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"transcriber": mode, "drive": folder != "" || s.driveStatus().Write,
-		"folder_id": folder, "write": s.driveStatus().Write})
+		"folder_id": folder, "write": s.driveStatus().Write, "nodes": nodes})
 }
 
 // classNotesFolder resolves where class-note files go, in order: an explicit request folder,
@@ -1175,9 +1356,23 @@ func (s *Server) classNotesHistoryHTTP(w http.ResponseWriter, r *http.Request) {
 	if history == nil {
 		history = []ClassNoteRecord{}
 	}
+	nodes := st.ClassNoteNodes
+	if nodes == nil {
+		nodes = []ClassNoteNode{}
+	}
+	if classQ := strings.TrimSpace(r.URL.Query().Get("class")); classQ != "" {
+		filtered := []ClassNoteNode{}
+		for _, n := range nodes {
+			if strings.EqualFold(n.ClassName, classQ) || strings.EqualFold(n.Subject, classQ) {
+				filtered = append(filtered, n)
+			}
+		}
+		nodes = filtered
+	}
 	ds := s.driveStatus()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"history":      history,
+		"nodes":        nodes,
 		"folder_id":    s.classNotesFolder(st, strings.TrimSpace(r.URL.Query().Get("folder_id"))),
 		"save_audio":   st.Rules.ClassNotesSaveAudio,
 		"transcriber":  mode,

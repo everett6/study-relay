@@ -390,6 +390,9 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 	if len(body.State.ClassNotes) == 0 && len(cur.ClassNotes) > 0 {
 		body.State.ClassNotes = cur.ClassNotes
 	}
+	if len(body.State.ClassNoteNodes) == 0 && len(cur.ClassNoteNodes) > 0 {
+		body.State.ClassNoteNodes = cur.ClassNoteNodes
+	}
 	body.State.Meta.UpdatedBy = "browser"
 	body.State.Meta.UpdatedAt = s.now().Format(localLayout)
 	nv, err := s.store.Put(body.BaseVersion, body.State)

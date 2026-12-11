@@ -402,6 +402,20 @@ export interface BrowserInsights {
   insights: string[];
 }
 
+/** One persistent concept node distilled from class-note transcripts (mirrors server/state.go ClassNoteNode). */
+export interface ClassNoteNode {
+  id: string;
+  class_name: string;
+  label: string;
+  detail?: string;
+  kind?: "concept" | "term" | "procedure" | "example";
+  subject?: string;
+  source?: "graph" | "transcript" | "distill" | "manual" | "server";
+  seen_count?: number;
+  last_seen_at?: string;
+  updated_at?: number;
+}
+
 export interface State {
   goals?: StudentGoal[];
   decisions?: ChatDecision[];
@@ -435,6 +449,8 @@ export interface State {
   browser_usage?: BrowserUsage;
   /** Recent class notes transcripts synced via the relay */
   class_notes?: { id: string; class_name: string; file_name: string; url?: string; summary?: string; created_at: string; chars: number; seconds?: number }[];
+  /** Persistent concept nodes distilled from class lectures; primes Whisper and feeds the Study Graph. */
+  class_note_nodes?: ClassNoteNode[];
 }
 
 export const SCHOOL = "SCHOOL";

@@ -6,7 +6,7 @@
 import { gradeTrend, matchCourse } from "./grades";
 import { isPianoItem } from "./schedule";
 import { currentDay, TRACKS } from "./tracks";
-import { SCHOOL, type State, type Subtimer, type Task } from "./types";
+import { SCHOOL, type ClassNoteNode, type State, type Subtimer, type Task } from "./types";
 import type { WorksheetItem } from "../app/worksheetsApi";
 
 export type GraphProvenance = "EXTRACTED" | "INFERRED";
@@ -797,6 +797,33 @@ export function buildStudyGraph(state: State, now: Date): StudyGraph {
       const cId = ensureConcept(cid, 1.2);
       if (cId) addEdge(cId, id, "supports_goal", "INFERRED", 0.8);
     }
+  }
+
+  // 9b. Index persistent class-note concept nodes (distilled from lectures; they carry
+  // context between sessions and prime later transcription).
+  const classNodes: ClassNoteNode[] = state.class_note_nodes ?? [];
+  for (const cn of classNodes) {
+    const label = (cn.label ?? "").trim();
+    if (!label) continue;
+    const subjName = (cn.subject ?? cn.class_name ?? "").trim() || "Study";
+    const subjId = resolveSubjectId(subjName);
+    const slug = cn.id?.trim()
+      ? cn.id.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
+      : normKey(label).replace(/_/g, "-");
+    const id = `classnote:${slug || normKey(label).replace(/_/g, "-")}`;
+    const seen = Math.max(1, Math.min(20, cn.seen_count ?? 1));
+    upsertNode({
+      id,
+      label,
+      kind: "concept",
+      subject: subjName,
+      weight: 1.1 + Math.min(1.2, seen * 0.12),
+      detail: cn.detail?.trim() || undefined,
+      meta: { source: "class_notes", className: cn.class_name, lastSeenAt: cn.last_seen_at, seenCount: seen, nodeKind: cn.kind },
+    });
+    if (subjId) addEdge(id, subjId, "belongs_to", "EXTRACTED", 0.9);
+    // Link to curated concepts mentioned in the label/detail so prereq chains connect.
+    linkConcepts(id, `${label} ${cn.detail ?? ""}`, "", "covers_concept");
   }
 
   // 10. Link subject aliases in same family (e.g., "AP Physics 1" <-> "PHYSICS")

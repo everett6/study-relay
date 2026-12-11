@@ -274,4 +274,23 @@ describe("studyGraph", () => {
     expect(longFitted.tokens).toBeLessThanOrEqual(BUDGETS.relay.long.context);
     expect(longFitted.text).toContain("Study Knowledge Graph");
   });
+
+  it("indexes persisted class-note nodes as concepts linked to their subject", () => {
+    const st = richState();
+    st.class_note_nodes = [
+      { id: "krebs-cycle", class_name: "AP Bio", label: "Krebs Cycle", detail: "citric acid cycle", kind: "concept", seen_count: 4, last_seen_at: "2026-12-10T00:00:00Z" },
+      { id: "momentum-notes", class_name: "AP Physics 1", label: "Momentum", detail: "p = mv", subject: "AP Physics 1", seen_count: 2 },
+    ];
+    const g = buildStudyGraph(st, NOW);
+    const krebs = g.nodes.find((n) => n.id === "classnote:krebs-cycle");
+    expect(krebs).toBeDefined();
+    expect(krebs!.kind).toBe("concept");
+    expect(krebs!.meta?.source).toBe("class_notes");
+    const hasSubjectEdge = g.edges.some((e) => e.source === krebs!.id && e.relation === "belongs_to");
+    expect(hasSubjectEdge).toBe(true);
+    expect(g.nodes.some((n) => n.id === "classnote:momentum-notes")).toBe(true);
+    // Empty/absent nodes must not change the graph.
+    const empty = buildStudyGraph(defaultState(), NOW);
+    expect(empty.nodes.some((n) => n.id.startsWith("classnote:"))).toBe(false);
+  });
 });

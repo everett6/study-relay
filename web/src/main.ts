@@ -24,7 +24,8 @@ import { renderTaskWorksheetBar, renderWorksheetEditorForm, renderWorksheetsPane
 import { assignWorksheetAsTask, buildTrackDriveSeed, createOrUpdateWorksheet, deleteWorksheetItem, downloadWorksheetFile, extractDriveFolderId, fetchWorksheets, syncDriveWorksheets, uploadWorksheetFile, type DriveFolderItem, type DriveStatusInfo, type WorksheetItem } from "./app/worksheetsApi";
 import { openExtensionSheet } from "./app/extensionView";
 import { openStudyGraphSheet } from "./app/studyGraphView";
-import { distillTranscriptWithModel, openClassNotes } from "./app/classNotes";
+import { distillTranscriptWithModel, openClassNotes, type ClassNoteNode } from "./app/classNotes";
+import { buildStudyGraph } from "./core/studyGraph";
 import { linkedAccountsSection } from "./app/linkedAccountsView";
 import { distillHomeworkWithFreeModel, distillTranscriptWithFreeModel, fetchFreeDistillModels } from "./ai/distill";
 import type { Quadrant } from "./core/matrix";
@@ -465,7 +466,32 @@ function winsTodayCount(s: State, today: string): number {
 }
 
 function openClassNotesModal(): void {
+  // Seed concept nodes from the Study Graph (curated concepts + persisted lecture nodes)
+  // so the first Whisper chunk already knows the class vocabulary.
+  let initialNodes: ClassNoteNode[] = [];
+  try {
+    const graph = buildStudyGraph(store.state, new Date());
+    initialNodes = graph.nodes
+      .filter((n) => n.kind === "concept")
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 40)
+      .map((n) => ({
+        id: n.id.replace(/^concept:/, "").replace(/^classnote:/, ""),
+        class_name: typeof n.meta?.className === "string" ? n.meta.className : (n.subject ?? ""),
+        label: n.label,
+        detail: n.detail,
+        kind: "concept" as const,
+        subject: n.subject,
+        source: n.meta?.source === "class_notes" ? "server" as const : "graph" as const,
+        seen_count: typeof n.meta?.seenCount === "number" ? n.meta.seenCount : 1,
+        last_seen_at: typeof n.meta?.lastSeenAt === "string" ? n.meta.lastSeenAt : undefined,
+      }));
+  } catch { /* graph priming is best-effort; server nodes still load in the sheet */ }
   void openClassNotes(classNames(store.state), {
+    initialNodes,
+    onNodesChanged: (nodes) => {
+      store.update((st) => { st.class_note_nodes = nodes; });
+    },
     onAddTasks: (items) => {
       const created = items.map((it) => newTask(
         it.title,
@@ -478,7 +504,7 @@ function openClassNotesModal(): void {
     onDistillTranscript: async (transcript, opts) => {
       try {
         const res = await distillTranscriptWithFreeModel(opts.className, transcript, opts.model, api);
-        if (res.markdown) return res.markdown;
+        if (res.markdown) return { markdown: res.markdown, concepts: res.concepts };
       } catch { /* fall back to direct markdown prompt */ }
       return distillTranscriptWithModel(transcript, opts.model, opts.className, api);
     },

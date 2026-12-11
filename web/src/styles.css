@@ -1319,6 +1319,9 @@ body.dropping .ask { outline: 2px dashed var(--accent); outline-offset: 3px; }
 .class-notes-meter-fill { height: 100%; width: 0%; background: var(--ok); transition: width 80ms linear; }
 .class-notes-actions { gap: 8px; }
 .class-notes-distilled { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.84rem; }
+.class-notes-nodes { gap: 4px; }
+.class-notes-nodes-list { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; max-height: 120px; overflow: auto; }
+.class-notes-node-chip { border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: 0.82rem; background: var(--card); }
 .class-notes-drive { padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); gap: 8px; }
 .class-notes-save-audio-label { display: flex; align-items: center; gap: 8px; font-size: 0.86rem; cursor: pointer; }
 .class-notes-history-list { list-style: none; margin: 4px 0 0; padding: 0; display: grid; gap: 4px; max-height: 150px; overflow: auto; }

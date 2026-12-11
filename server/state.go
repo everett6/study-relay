@@ -52,6 +52,9 @@ type State struct {
 	LinkedAccounts []LinkedAccount `json:"linked_accounts,omitempty"`
 	// ClassNotes is the recent history of voice-transcribed class notes saved to Drive.
 	ClassNotes []ClassNoteRecord `json:"class_notes,omitempty"`
+	// ClassNoteNodes are persistent concept nodes distilled from lectures; they prime
+	// transcription context and feed the Study Graph. Capped at 200 (see normalizeWeek).
+	ClassNoteNodes []ClassNoteNode `json:"class_note_nodes,omitempty"`
 }
 
 // LinkedAccount is one named contributor link. The raw token is shown to the owner once at
@@ -81,6 +84,22 @@ type ClassNoteRecord struct {
 	CreatedAt string  `json:"created_at"`
 	Chars     int     `json:"chars"`
 	Seconds   float64 `json:"seconds,omitempty"`
+}
+
+// ClassNoteNode is one persistent concept node distilled from class lectures
+// (mirrors web/src/core/types.ts ClassNoteNode). Server-side sanitisation lives
+// in sanitizeClassNoteNodes (family_notes.go).
+type ClassNoteNode struct {
+	ID         string `json:"id"`
+	ClassName  string `json:"class_name"`
+	Label      string `json:"label"`
+	Detail     string `json:"detail,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	Subject    string `json:"subject,omitempty"`
+	Source     string `json:"source,omitempty"`
+	SeenCount  int    `json:"seen_count,omitempty"`
+	LastSeenAt string `json:"last_seen_at,omitempty"`
+	UpdatedAt  int64  `json:"updated_at,omitempty"`
 }
 
 // AINote is one remembered fact, lesson from a correction, or slang word.
@@ -465,6 +484,9 @@ func (s *State) normalizeWeek(now time.Time) {
 	if len(s.ClassNotes) > 50 {
 		s.ClassNotes = s.ClassNotes[len(s.ClassNotes)-50:]
 	}
+	if len(s.ClassNoteNodes) > 200 {
+		s.ClassNoteNodes = s.ClassNoteNodes[len(s.ClassNoteNodes)-200:]
+	}
 }
 
 const weeklyRotationDecisionKey = "weekly-rotation-2026-12"
@@ -588,6 +610,9 @@ func (s *State) fillDefaults() {
 	}
 	if len(s.ClassNotes) > 50 {
 		s.ClassNotes = s.ClassNotes[len(s.ClassNotes)-50:]
+	}
+	if len(s.ClassNoteNodes) > 200 {
+		s.ClassNoteNodes = s.ClassNoteNodes[len(s.ClassNoteNodes)-200:]
 	}
 	if len(s.Inbox) > 200 {
 		s.Inbox = s.Inbox[len(s.Inbox)-200:]
