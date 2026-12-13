@@ -138,3 +138,41 @@ describe("planner buffer rules", () => {
     expect(validateBlock(r, [], "2026-12-28T10:00", "2026-12-28T10:45")).toBeNull();
   });
 });
+
+describe("dinner moves out of an evening class", () => {
+  const WED = new Date(2026, 10, 25, 12, 0);
+  const ev = (title: string, s: string, e: string) => ({ id: title, title, kind: "blackout" as const, start: `2026-11-25T${s}`, end: `2026-11-25T${e}` });
+  const thinkAcademy = [ev("Drive to class", "17:30", "18:00"), ev("ThinkAcademy Class", "18:00", "21:00"), ev("Drive home", "21:00", "21:30")];
+  const dinner = (s: State) => fixedSpans(s.rules, WED, s.events).find((f) => f.kind === "dinner")!;
+  const hhmm = (d: Date) => `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+
+  it("eats before the drive when class covers dinner, and nothing is planned over it", () => {
+    const s = state([task({ due_at: "2026-11-27T23:59", estimated_minutes: 240, llm_minutes: 240, recommended_45m_blocks: [45, 45, 45, 45, 45] })]);
+    s.rules.dinner_min = 60;
+    s.events = thinkAcademy as State["events"];
+    const d = dinner(s);
+    expect([hhmm(d.s), hhmm(d.e)]).toEqual(["16:30", "17:30"]);
+    const p = plan(s, WED);
+    const wed = p.blocks.filter((b) => b.date === "2026-11-25");
+    expect(wed.length).toBeGreaterThan(0);
+    for (const b of wed) expect(mm(b.end) <= 16 * 60 + 30 || mm(b.start) >= 17 * 60 + 30).toBe(true);
+  });
+
+  it("stays at its usual time with no clash, for a dinner event, and for a deleted class", () => {
+    const s = state();
+    expect(hhmm(dinner(s).s)).toBe("19:00");
+    s.events = [ev("Dinner with grandma", "18:30", "20:30")] as State["events"];
+    expect(hhmm(dinner(s).s)).toBe("19:00");
+    s.events = [{ ...ev("Banquet", "18:30", "21:00"), kind: "event" }, ev("No study after Banquet", "18:30", "22:30")] as State["events"];
+    expect(hhmm(dinner(s).s)).toBe("19:00");
+    s.events = thinkAcademy.map((e) => ({ ...e, deleted_at: 1 })) as State["events"];
+    expect(hhmm(dinner(s).s)).toBe("19:00");
+  });
+
+  it("goes after the event when before would be too early, if that ends by sleep", () => {
+    const s = state();
+    s.rules.dinner_min = 60; s.rules.sleep_cutoff = "22:30";
+    s.events = [ev("Practice", "16:30", "19:30")] as State["events"];
+    expect(hhmm(dinner(s).s)).toBe("19:30");
+  });
+});

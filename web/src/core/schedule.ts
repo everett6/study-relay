@@ -158,6 +158,29 @@ export function isRecommendationSpan(f: { kind: string }): boolean {
  *  planner caps it at midnight (it plans one calendar day at a time). */
 export const sleepMin = (r: Rules): number => { const m = hm(r.sleep_cutoff || "22:30"); return m < 12 * 60 ? 24 * 60 : m; };
 
+/** Dinner start (minutes) for a day. When an event run covers dinner (an evening class with its
+ *  drives), dinner moves to just before the run (not before 16:00), else just after it if that ends
+ *  by the sleep cutoff; otherwise it stays put. It also stays when an "event" (banquet, party) or a
+ *  dinner block overlaps it: that may be the meal itself. The Go planner (dinnerStart) mirrors this. */
+export function dinnerStart(r: Rules, d0: Date, events: CalEvent[]): number {
+  const len = r.dinner_min, want = hm(r.dinner_start);
+  const span = (ev: CalEvent) => [(parseLocal(ev.start).getTime() - d0.getTime()) / 60000, (parseLocal(ev.end).getTime() - d0.getTime()) / 60000];
+  const live = events.filter((ev) => !ev.deleted_at && !isPianoItem(ev) && !isHiddenHold(ev));
+  if (live.some((ev) => { const [a, b] = span(ev); return a < want + len && b > want && (ev.kind !== "blackout" || /\b(dinner|supper)\b/i.test(ev.title)); })) return want;
+  const busy = live.filter((ev) => ev.kind === "blackout").map(span).filter(([a, b]) => b > 0 && a < 24 * 60);
+  const hits = (s: number, e: number) => busy.some(([a, b]) => a < e && b > s);
+  const first = busy.filter(([a, b]) => a < want + len && b > want);
+  if (len <= 0 || !first.length) return want;
+  let rs = Math.min(...first.map(([a]) => a)), re = Math.max(...first.map(([, b]) => b)), grew = true;
+  while (grew) { // widen to every event that touches the run
+    grew = false;
+    for (const [a, b] of busy) if (a <= re && b >= rs && (a < rs || b > re)) { rs = Math.min(rs, a); re = Math.max(re, b); grew = true; }
+  }
+  if (rs - len >= 16 * 60 && !hits(rs - len, rs)) return rs - len;
+  if (re + len <= sleepMin(r) && !hits(re, re + len)) return re;
+  return want;
+}
+
 export function fixedSpans(r: Rules, day: Date, events: CalEvent[], opts?: { includePiano?: boolean }): Fixed[] {
   const out: Fixed[] = [];
   const add = (kind: string, title: string, s: Date, e: Date) => { if (e > s) out.push({ kind, title, s, e }); };
@@ -168,10 +191,10 @@ export function fixedSpans(r: Rules, day: Date, events: CalEvent[], opts?: { inc
     if (comm > 0) add("buffer", "Commute", atMin(day, end), atMin(day, end + comm));
     add("buffer", "Snack & decompress", atMin(day, end + comm), atMin(day, end + comm + r.after_school_min));
   }
-  const dn = hm(r.dinner_start);
+  const d0 = startOfDay(day), d1 = addDays(d0, 1);
+  const dn = dinnerStart(r, d0, events);
   add("dinner", "Dinner & family", atMin(day, dn), atMin(day, dn + r.dinner_min));
   add("sleep", "Sleep (hard cutoff)", atMin(day, sleepMin(r)), atMin(day, 24 * 60));
-  const d0 = startOfDay(day), d1 = addDays(d0, 1);
   for (const ev of events) {
     if (ev.deleted_at) continue; // tombstone: a deleted event protects no time
     if (!opts?.includePiano && isPianoItem(ev)) continue;

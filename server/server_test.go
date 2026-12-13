@@ -1460,3 +1460,16 @@ func TestResetClearsUsageAndCorrections(t *testing.T) {
 		t.Fatalf("a save from before the reset got %v, want a conflict", err)
 	}
 }
+
+// Like the web planner: work with no due date, or due past the 7-day window, does not fit yet but is not "at risk".
+func TestReplanAtRiskOnlyWithinWindow(t *testing.T) {
+	st := DefaultState()
+	st.Tasks = []Task{{ID: "soon", Title: "Soon", DueAt: "2026-11-21T08:00", EstMinutes: 3000, Status: "open", CognitiveLoad: 3},
+		{ID: "nodue", Title: "No due", EstMinutes: 3000, Status: "open", CognitiveLoad: 3},
+		{ID: "march", Title: "March", DueAt: "2027-03-31T23:59", EstMinutes: 3000, Status: "open", CognitiveLoad: 3}}
+	n := 0
+	ReplanServer(st, time.Date(2026, 11, 19, 15, 0, 0, 0, la), func() string { n++; return fmt.Sprint(n) }, la)
+	if len(st.Meta.AtRisk) != 1 || st.Meta.AtRisk[0].TaskID != "soon" {
+		t.Fatalf("at risk %v, want only the task due in the window", st.Meta.AtRisk)
+	}
+}

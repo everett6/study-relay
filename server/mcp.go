@@ -132,7 +132,7 @@ var tools = []tool{
 		Name: "apply_event_override",
 		Description: "Handle an evening event (banquet, competition, ...): pre-clear Tier 1 Canvas work due by " +
 			"tomorrow earlier in the day, drop study blocks from the event to the sleep cutoff, and never " +
-			"schedule past the 10:30 PM cutoff.",
+			"schedule past the sleep cutoff.",
 		InputSchema: obj(map[string]any{
 			"title":            str("event name, e.g. Banquet"),
 			"start":            str("HH:MM or YYYY-MM-DDTHH:MM"),
@@ -554,7 +554,7 @@ func (s *Server) handleRPC(rq rpcRequest) *rpcResponse {
 			},
 			"serverInfo": map[string]any{"name": "study-relay", "version": version},
 			"instructions": "Adaptive study scheduler. Times are local wall-clock (YYYY-MM-DDTHH:MM). " +
-				"Protected: school, 45-min after-school break, between-block breaks, breakfast (08:30-09:00 / before morning blocks), weekend lunch (12:00-13:30), 90-min dinner at 7 PM, 10:30 PM sleep cutoff. Always keep breakfast and lunch protected when scheduling. " +
+				"Protected: school, 45-min after-school break, between-block breaks, breakfast (08:30-09:00 / before morning blocks), weekend lunch (12:00-13:30), dinner and the sleep cutoff at the times in the rules (on a night with an evening class over dinner, dinner moves to just before it). Always keep breakfast and lunch protected when scheduling. " +
 				"Classwork tasks (work_mode:\"classwork\") are skipped at home; use add_or_override_task to switch work_mode/priority or mark_task_done (done/dismissed) to free its slots for the next re-plan. " +
 				"FAST PATH: For today-only questions, call get_daily_briefing once. For multi-day scheduling, call get_planning_context once (it includes priority_score, work_mode, grade_focus, and tomorrow_plan) instead of chaining get_week_overview, get_grades, get_momentum_and_sessions, or search_tasks separately. " +
 				"To apply tasks, blocks, recurring rules, and break/cutoff updates, call batch_update_schedule once with all actions. " +
@@ -1904,7 +1904,7 @@ func (s *Server) getPrompt(name string, _ map[string]string) (map[string]any, er
 		"morning_check_in": "Call get_daily_briefing(). Summarize today's blocks, highlight quiet home-alone windows and the top grade-ROI Canvas opportunities, " +
 			"surface the weakest competition topic from problem_next_step, and ask if any events changed today.",
 		"plan_tonight": "Call get_schedule_and_buckets and get_momentum_and_sessions. Summarize what is scheduled tonight, " +
-			"flag any at-risk deadlines, respect the 45-min after-school break, dinner, and 10:30 PM sleep cutoff, and propose next steps.",
+			"flag any at-risk deadlines, respect the after-school break, dinner, and the sleep cutoff, and propose next steps.",
 		"catch_up_after_miss": "Call reschedule_missed_blocks() and find_free_slots(days=2). Re-anchor the rest of today without guilt, " +
 			"prioritize any at-risk deadlines or high-ROI zero/EC items via triage_canvas_opportunities, and confirm the updated blocks.",
 		"weekend_sprint": "Call get_week_overview(), find_free_slots(days=3, min_minutes=30), and get_next_problems(). " +

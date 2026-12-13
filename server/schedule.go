@@ -118,6 +118,69 @@ func sleepMin(r Rules) int {
 	return 24 * 60
 }
 
+var dinnerWordRE = regexp.MustCompile(`(?i)\b(dinner|supper)\b`)
+var pianoWordRE = regexp.MustCompile(`(?i)\bpiano\b`)
+
+// dinnerStart mirrors web/src/core/schedule.ts dinnerStart: when an event run (an evening class
+// with its drives) covers dinner, dinner moves to just before the run (not before 16:00), else
+// just after it if that ends by the sleep cutoff; otherwise it stays at the usual time. It also
+// stays when an "event" (banquet, party) or a dinner block overlaps it.
+func dinnerStart(r Rules, day time.Time, events []Event) int {
+	n, want := r.DinnerMin, hm(r.DinnerStart)
+	d0 := at(day, 0)
+	var busy [][2]int
+	for _, ev := range events {
+		if ev.DeletedAt > 0 || isHiddenHoldEvent(ev) || pianoWordRE.MatchString(ev.Title) {
+			continue
+		}
+		s, err1 := parseLocal(ev.Start, day.Location())
+		e, err2 := parseLocal(ev.End, day.Location())
+		a, b := int(s.Sub(d0).Minutes()), int(e.Sub(d0).Minutes())
+		if err1 != nil || err2 != nil || b <= 0 || a >= 24*60 {
+			continue
+		}
+		if ev.Kind != "blackout" || dinnerWordRE.MatchString(ev.Title) {
+			if a < want+n && b > want {
+				return want // a banquet, party or dinner block may be the meal itself
+			}
+			continue
+		}
+		busy = append(busy, [2]int{a, b})
+	}
+	hits := func(s, e int) bool {
+		for _, x := range busy {
+			if x[0] < e && x[1] > s {
+				return true
+			}
+		}
+		return false
+	}
+	rs, re := 24*60, 0
+	for _, x := range busy {
+		if x[0] < want+n && x[1] > want {
+			rs, re = min(rs, x[0]), max(re, x[1])
+		}
+	}
+	if n <= 0 || re == 0 {
+		return want
+	}
+	for grew := true; grew; { // widen to every event that touches the run
+		grew = false
+		for _, x := range busy {
+			if x[0] <= re && x[1] >= rs && (x[0] < rs || x[1] > re) {
+				rs, re, grew = min(rs, x[0]), max(re, x[1]), true
+			}
+		}
+	}
+	if rs-n >= 16*60 && !hits(rs-n, rs) {
+		return rs - n
+	}
+	if re+n <= sleepMin(r) && !hits(re, re+n) {
+		return re
+	}
+	return want
+}
+
 // FixedSpans returns the protected blocks of a day: school, snack break, dinner, events, sleep.
 func FixedSpans(r Rules, day time.Time, events []Event) []struct {
 	Kind, Title string
@@ -137,14 +200,14 @@ func FixedSpans(r Rules, day time.Time, events []Event) []struct {
 		}
 		out = append(out, fx{"buffer", "Snack & decompress", at(day, end+comm), at(day, end+comm+r.AfterSchoolMin)})
 	}
-	d := hm(r.DinnerStart)
+	d := dinnerStart(r, day, events)
 	out = append(out, fx{"dinner", "Dinner & family", at(day, d), at(day, d+r.DinnerMin)})
 	out = append(out, fx{"sleep", "Sleep (hard cutoff)", at(day, sleepMin(r)), at(day, 24*60)})
 	dayS, dayE := at(day, 0), at(day, 24*60)
 	for _, ev := range events {
 		s, err1 := parseLocal(ev.Start, day.Location())
 		e, err2 := parseLocal(ev.End, day.Location())
-		if err1 != nil || err2 != nil || !e.After(dayS) || !s.Before(dayE) {
+		if ev.DeletedAt > 0 || err1 != nil || err2 != nil || !e.After(dayS) || !s.Before(dayE) {
 			continue
 		}
 		if ev.Kind == "event" && r.EventPrepMin > 0 {
@@ -1089,6 +1152,10 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 	})
 
 	atRisk := []AtRisk{}
+	// Like the web planner: work with no due date, or due past the 7-day window, is planned later, not "at risk".
+	risky := func(mustToday, late bool, hard time.Time) bool {
+		return mustToday || late || (!hard.IsZero() && !hard.After(at(now, 7*24*60)))
+	}
 	for _, rt := range open {
 		t := rt.t
 		est := t.EstMinutes
@@ -1151,7 +1218,9 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 					sp, ok = takeInFiltered(minDay, 6, chunk, by, preferQuiet, nil)
 				}
 				if !ok {
-					atRisk = append(atRisk, AtRisk{TaskID: t.ID, Title: t.Title, Minutes: rem, Reason: "not enough free time before deadline"})
+					if risky(rt.mustToday, rt.late, rt.hard) {
+						atRisk = append(atRisk, AtRisk{TaskID: t.ID, Title: t.Title, Minutes: rem, Reason: "not enough free time before deadline"})
+					}
 					break
 				}
 				ds := sp.s.Format(dateLayout)
@@ -1252,7 +1321,7 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 			if rem > 0 {
 				atRisk = append(atRisk, AtRisk{TaskID: t.ID, Title: t.Title, Minutes: rem, Reason: "not enough free time today before sleep cutoff"})
 			}
-		} else if rem > 0 {
+		} else if rem > 0 && risky(rt.mustToday, rt.late, rt.hard) {
 			atRisk = append(atRisk, AtRisk{TaskID: t.ID, Title: t.Title, Minutes: rem, Reason: "not enough free time before deadline"})
 		}
 	}
