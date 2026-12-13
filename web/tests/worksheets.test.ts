@@ -102,12 +102,12 @@ describe("worksheetsApi", () => {
 
     it("does not include token when localStorage is undefined (SSR)", () => {
       // Simulate SSR by temporarily removing localStorage
-      const originalLS = global.localStorage;
-      // @ts-ignore
-      delete global.localStorage;
-      const headers = relayHeaders();
-      expect(headers["X-Relay-Token"]).toBeUndefined();
-      global.localStorage = originalLS;
+      vi.stubGlobal("localStorage", undefined);
+      try {
+        expect(relayHeaders()["X-Relay-Token"]).toBeUndefined();
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
   });
 
