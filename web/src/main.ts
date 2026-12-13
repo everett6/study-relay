@@ -1868,7 +1868,7 @@ function Tasks(s: State) {
   const spare = cushion(s, t0, engine.pace(s));
   const lastSync = s.meta.last_canvas_sync;
   const staleHours = lastSync ? (t0.getTime() - parseLocal(lastSync).getTime()) / 3600000 : Infinity;
-  const staleSync = staleHours > 24;
+  const staleSync = staleHours > 1; // auto sync runs every 2 min, so an hour behind means it is failing
   const seenKeys = new Set<string>();
   const cutoff14 = addDays(t0, -14).getTime();
   const hasCleanup = open.some((t) => {
@@ -2076,15 +2076,20 @@ function openGrade(course: string) {
 /** Quietly pull grades (one Canvas request) when the saved ones are over 6 hours old. */
 async function refreshGrades(force = false) {
   if (!integrations.canvas_server_token && !force) return;
-  const old = (iso?: string) => !iso || now().getTime() - parseLocal(iso).getTime() >= 6 * 3600000;
+  const old = (iso?: string, ms = 6 * 3600000) => !iso || now().getTime() - parseLocal(iso).getTime() >= ms;
   // The relay refreshes grades by itself, so assignments keep their own clock or they would never sync.
-  if (!force && store.state.tasks.length && old(store.state.meta.last_canvas_sync)) { await doCanvasSync(); return; }
+  // 110 s, not 120: the saved time is cut to the minute and the 2-minute timer can fire a little early.
+  if (!force && store.state.tasks.length && old(store.state.meta.last_canvas_sync, 110000)) { await doCanvasSync(undefined, true); return; }
   const last = (store.state.grades ?? []).reduce((m, g) => (g.updated > m ? g.updated : m), "");
   if (!force && !old(last)) return;
   try { engine.updateGrades(await fetchGrades(proxyFetcher()), now()); } catch { /* offline or no Canvas: keep the saved grades */ }
 }
 
-async function doCanvasSync(btn?: HTMLButtonElement) {
+let canvasSyncing = false;
+/** quiet: the 2-minute auto sync, which only speaks up when something new arrives. */
+async function doCanvasSync(btn?: HTMLButtonElement, quiet = false) {
+  if (canvasSyncing) return;
+  canvasSyncing = true;
   btn?.classList.add("spin");
   try {
     const t = now();
@@ -2103,11 +2108,11 @@ async function doCanvasSync(btn?: HTMLButtonElement) {
       ({ tasks: st.tasks, added } = r);
       st.meta.last_canvas_sync = fmtLocal(t);
     });
-    toast(`Canvas synced: ${incoming.length} open assignments, ${added} new.${flagNote}`, flagNote ? "warn" : "ok");
+    if (!quiet || added || flagNote) toast(`Canvas synced: ${incoming.length} open assignments, ${added} new.${flagNote}`, flagNote ? "warn" : "ok");
     await engine.estimateMissing();
   } catch (e) {
-    toast(`Canvas sync failed: ${(e as Error).message}`, "warn");
-  } finally { btn?.classList.remove("spin"); }
+    if (!quiet) toast(`Canvas sync failed: ${(e as Error).message}`, "warn"); // auto-sync failures show as the stale banner
+  } finally { canvasSyncing = false; btn?.classList.remove("spin"); }
 }
 
 function openAddTask(defaultDue?: string, opts?: { priority?: "high" | "normal" | "low"; doToday?: boolean }) {
@@ -4235,6 +4240,7 @@ document.addEventListener("keydown", (e) => {
     if (await store.pull()) engine.afterSync();
   }, 5000);
   setInterval(() => { engine.afterSync(); render(); }, 60000); // close out passed blocks, refresh countdowns
+  setInterval(() => { if (!document.hidden) void refreshGrades(); }, 120000); // Canvas auto sync every 2 min
   document.addEventListener("visibilitychange", async () => {
     if (document.hidden) return;
     if (await store.pull()) engine.afterSync();
