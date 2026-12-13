@@ -578,7 +578,7 @@ export function parseCommon(text: string, now: Date, buckets: Pick<Bucket, "key"
     if (start && end && start < end) calls.push({ tool: "block_time", args: { title: why ? why[0].toUpperCase() + why.slice(1) : "Free time", start, end, dates: [dayOf(t) ?? today] } });
   }
   // a weekly dismissal change ("on wednesdays i get out at 1:30"); a single day's early release is not one
-  if (/\b(every|always|from now on|weekdays|each day)\b/.test(t) && (m = t.match(/\bschool (?:starts|begins|will start) (?:at )?(\d{1,2})(?::(\d{2}))?\s*(am)?\b/))) {
+  if ((m = t.match(/\bschool start(?: time)? (?:to|is|at) (\d{1,2})(?::(\d{2}))?\s*(am)?\b/) ?? (/\b(every|always|from now on|weekdays|each day|regular|usual|normal)\b/.test(t) ? t.match(/\bschool (?:starts|begins|will start) (?:at )?(\d{1,2})(?::(\d{2}))?\s*(am)?\b/) : null))) {
     calls.push({ tool: "set_schedule", args: { school_start: `${m[1].padStart(2, "0")}:${m[2] ?? "00"}` } });
   }
   if ((m = t.match(/\b(?:school (?:ends|gets out|lets out)|i get out(?: of school)?)\s+(?:early )?(?:on [a-z]+ )?at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?/))) {
@@ -724,6 +724,12 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
       calls.push({ tool: "order_blocks", args: { first: resolveBucket(m[1], buckets) ?? m[1], then: resolveBucket(m[2], buckets) ?? m[2], date: parseDate(c, now) } });
       continue;
     }
+    if ((m = c.match(/\b(?:pre-?clear|finish|knock out|get)\s+(?:my\s+)?(.+?)\s+(?:done\s+)?(?:before|by)\s+(.+)$/))) {
+      const prev = [...calls].reverse().find((x) => x.tool === "add_event");
+      const t = /^then\b/.test(m[2].trim()) && prev ? String(prev.args.start) : parseTime(m[2]);
+      const dt = /^then\b/.test(m[2].trim()) && prev ? String(prev.args.date) : d;
+      if (t) { calls.push({ tool: "preclear_task", args: { task_query: m[1], date: dt, before: t } }); continue; }
+    }
     if ((m = c.match(/^(?:i want to\s+|let me\s+|i'?ll\s+|i'?d rather\s+|i'?m going to\s+)?(?:do|work on|finish|knock out|tackle)\s+(?:my\s+|the\s+)?(.+?)\s+(?:on\s+|this\s+|next\s+)?(today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday)(?:\s+(morning|afternoon|evening|night))?$/))
       && TASK_WORDS.test(m[1])) {
       const d2 = parseDate(m[2], now);
@@ -771,19 +777,13 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
           : /^(stressed|overwhelmed|exhausted|burnt|burned|anxious|sad|sick|drained|dead|cooked)$/.test(w) ? 1 : 0;
       if (mood) { calls.push({ tool: "check_in", args: { mood } }); continue; }
     }
-    if ((m = c.match(/\b(?:pre-?clear|finish|knock out|get)\s+(?:my\s+)?(.+?)\s+(?:done\s+)?(?:before|by)\s+(.+)$/))) {
-      const prev = [...calls].reverse().find((x) => x.tool === "add_event");
-      const t = /^then\b/.test(m[2].trim()) && prev ? String(prev.args.start) : parseTime(m[2]);
-      const dt = /^then\b/.test(m[2].trim()) && prev ? String(prev.args.date) : d;
-      if (t) { calls.push({ tool: "preclear_task", args: { task_query: m[1], date: dt, before: t } }); continue; }
-    }
     if (/\b(cancel|drop|skip|clear|no)\b.*\b(study|studying|block|blocks|session|work)\b/.test(c) && !/\bpre-?clear\b/.test(c)) {
       const a = c.match(/\bafter\s+(.+)$/);
       calls.push({ tool: "cancel_study", args: { date: d, after: a ? parseTime(a[1], true) : null } });
       continue;
     }
-    if ((m = c.match(/(?:bump|set|change|raise|lower|increase|decrease|make|put)\s+(?:my\s+)?(.+?)\s+(?:(?:weekly\s+)?(?:target|goal|hours|bucket)(?:\s+\w+)?\s+)?(?:to|at|=)\s+(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)?/)) && !/\bestimate\b/.test(m[1])) {
-      const b = resolveBucket(m[1], buckets);
+    if ((m = c.match(/(?:bump|set|change|raise|lower|increase|decrease|make|put)\s+(?:my\s+)?(.+?)\s+(?:(?:weekly\s+)?(?:target|goal|hours|bucket)(?:\s+\w+)?\s+)?(?:to|at|=)\s+(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)?/)) && !/\b(estimate|start|end|time)\b/.test(m[1])) {
+      const b = resolveBucket(m[1].replace(/\s+(goal|target)$/, ""), buckets);
       if (b) { calls.push({ tool: "set_bucket_target", args: { bucket: b, hours: Number(m[2]) } }); continue; }
     }
     if ((m = c.match(/\b(?:move|shift|push)\s+(?:my\s+)?(.+?)\s+(?:block\s+|session\s+)?to\s+(.+)$/))) {
@@ -812,7 +812,7 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
       continue;
     }
     if ((m = c.match(/(?:set|mark|make)\s+(?:my\s+)?(.+?)\s+(?:difficulty|load|cognitive load)\s+(?:as|to|at|=)\s+([1-5])/))
-      ?? (m = c.match(/^(?:the\s+|my\s+)?(.+?)\s+is\s+.*?,\s*(?:difficulty|load)\s+([1-5])\b/))) {
+      ?? (m = c.match(/^(?:the\s+|my\s+)?(.+?)\s+is\s+[^,]*,\s*(?:difficulty|load)\s+([1-5])\b/))) {
       calls.push({ tool: "set_load", args: { task_query: m[1], cognitive_load: Number(m[2]) } });
       continue;
     }
@@ -822,7 +822,7 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
       continue;
     }
     if ((m = c.match(/(?:(?:i have|i've got|i got|there(?:'s| is)|attending|i'm going to|going to|add)\s+(?:a|an|my|the)?\s*)?(.+?)\s+(?:(?:tonight|today|tomorrow|this evening|(?:on\s+)?(?:mon|tue|wed|thu|fri|sat|sun)\w*)\s+)?(?:at|from)?\s*(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s+(?:to|until|till|-)\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)?(?:\s+(?:tonight|today|tomorrow))?)$/))) {
-      const title = m[1].replace(/\b(tonight|today|tomorrow|this evening|event|on|(?:mon|tue|wed|thu|fri|sat|sun)\w*)\b/g, "").trim() || "Event";
+      const title = m[1].replace(/\b(tonight|today|tomorrow|this evening|event|on|from|at|(?:mon|tue|wed|thu|fri|sat|sun)\w*)\b/g, "").trim() || "Event";
       const span = m[2].split(/\s+(?:to|until|till|-)\s+/);
       const hasMer = /\b(am|pm|a\.m\.|p\.m\.)/i.test(m[2]);
       const start = parseTime(span[0], true);
@@ -869,7 +869,8 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
     if (wants.has("explain_plan")) {
       return [{ tool: "explain_plan", args: day ? { date: day } : {} }];
     }
-    if (wants.has("prioritize") && /\b(prioriti[sz]e|first|most important|start|matrix|eisenhower)\b/.test(whole)) {
+    // "help me plan my week" alone: the week is already planned, so say what comes first
+    if (wants.has("prioritize") && (/\b(prioriti[sz]e|first|next|most important|start|matrix|eisenhower)\b/.test(whole) || /\bplan (out )?(my|the|this) week\b/.test(whole))) {
       return [{ tool: "prioritize", args: { limit: 5 } }];
     }
   }
@@ -1167,7 +1168,8 @@ export function intendedTools(text: string): Set<ToolName> {
     for (const k of Object.keys(TOOL_SPECS) as ToolName[]) out.add(k);
     if (!hadSetSchedule) out.delete("set_schedule");
   }
-  on("prioritize", /\b(prioriti[sz]e|what (should|do) i (do|work on|start)( with)? first|most important|where (do|should) i start|what'?s? (first|next)|matrix|eisenhower|urgent)\b/);
+  on("prioritize", /\b(prioriti[sz]e|what (should|do) i (do|work on|start)( with)? (first|next)|most important|where (do|should) i start|what'?s? (first|next)|matrix|eisenhower|urgent)\b/);
+  on("prioritize", /^(please )?(can you )?(help me )?plan (out )?(my|the|this) week\W*$/i);
   on("decision_matrix", /\b(should i|which (one|is better|should)|decide|decision|pros and cons|compare|worth it|\bvs\.?\b|versus|or should)\b/);
   out.add("ask_user"); // asking is always allowed; it changes nothing
   out.add("remember"); // so is learning

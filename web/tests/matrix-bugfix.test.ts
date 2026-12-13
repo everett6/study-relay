@@ -47,10 +47,26 @@ describe("decision matrix", () => {
     expect(out.map((o) => o.text).join(" ")).toMatch(/priority matrix[\s\S]*1\. Bio: essay/);
     expect(engine.lastMatrix?.kind).toBe("tasks");
     expect(store.state.tasks.length).toBe(before);
+    // the suggestion button's own wording must work without a model too
+    for (const q of ["What should I work on next?", "Help me plan my week"]) {
+      const out2 = await engine.run(q);
+      expect(out2.map((o) => o.text).join(" ")).toMatch(/priority matrix[\s\S]*1\. Bio: essay/);
+    }
+    expect(store.state.tasks.length).toBe(before);
   });
 });
 
 describe("bug-check fixes", () => {
+  it("a school start time change is a rule, never a 9-hour weekly goal", async () => {
+    for (const q of ["Change my regular school start time to 9 AM", "set my school start time to 9am"]) {
+      const store = new Store(null, false);
+      store.state = defaultState();
+      const goal = store.state.buckets.find((b) => b.key === "SCHOOL")?.target_hours;
+      await new Engine(store, new LLMClient(), () => NOW).run(q);
+      expect(store.state.rules.school_start).toBe("09:00");
+      expect(store.state.buckets.find((b) => b.key === "SCHOOL")?.target_hours).toBe(goal);
+    }
+  });
   it("routines don't delete unrelated tasks or overwrite similar routines", async () => {
     const store = new Store(null, false);
     store.state = defaultState();
