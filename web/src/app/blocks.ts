@@ -2,7 +2,7 @@
 // Pure helpers; the engine applies them and re-plans everything else around the result.
 
 import { SCHOOL, type Block, type CalEvent, type State, type Task } from "../core/types";
-import { customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem } from "../core/schedule";
+import { aimeGapOk, customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem } from "../core/schedule";
 import { atMin, fmtDate, fmtLocal, isoDow, minutesBetween, parseLocal, startOfDay } from "../core/time";
 import { resolveBucket, resolveTarget } from "../ai/heuristics";
 
@@ -210,7 +210,7 @@ export function findAutoSlot(
   st: State,
   date: string,
   durationMin: number,
-  opts: { goal?: string; taskId?: string; kind?: "study" | "busy" | "event"; now?: Date } = {},
+  opts: { goal?: string; taskId?: string; kind?: "study" | "busy" | "event"; now?: Date; minStartHHMM?: string } = {},
 ): AutoSlotResult {
   if (!realDate(date)) return { error: "Pick a date." };
   const dur = Math.round(durationMin);
@@ -222,6 +222,8 @@ export function findAutoSlot(
   const brkMs = Math.max(0, st.rules.break_min) * 60000;
   const minBlock = st.rules.min_block_min;
   const probeRules = dur < minBlock ? { ...rules, min_block_min: dur } : rules;
+  // Earliest allowed start (e.g. "move this block later today"): slots starting before it don't qualify.
+  const minStart = opts.minStartHHMM && TIME.test(opts.minStartHHMM) ? parseLocal(`${date}T${opts.minStartHHMM}`) : null;
 
   const taskLoad = opts.taskId ? st.tasks.find((t) => t.id === opts.taskId)?.cognitive_load : undefined;
   const bucketLoad = opts.goal ? st.buckets.find((b) => b.key === opts.goal)?.load : undefined;
@@ -270,8 +272,9 @@ export function findAutoSlot(
           : [[rs, re]];
 
         for (const [cs, ce] of candidates) {
-          if (minutesBetween(cs, ce) >= dur) {
-            const s = cs;
+          const startAt = minStart && cs < minStart ? minStart : cs;
+          if (minutesBetween(startAt, ce) >= dur) {
+            const s = startAt;
             const e = new Date(s.getTime() + dur * 60000);
             const mid = s.getTime() + (e.getTime() - s.getTime()) / 2;
             const quiet = iv.quiet.some(([qs, qe]) => qs.getTime() <= mid && mid < qe.getTime());
@@ -442,13 +445,13 @@ export function pickBestSlot(
   st: State,
   date: string,
   durationMin: number,
-  opts: { goal?: string; taskId?: string; kind?: "study" | "busy" | "event"; now?: Date; ignoreBlockIds?: string[] } = {},
+  opts: { goal?: string; taskId?: string; kind?: "study" | "busy" | "event"; now?: Date; ignoreBlockIds?: string[]; minStartHHMM?: string } = {},
 ): BestSlotPick | { error: string } {
   const now = opts.now ?? new Date();
   const work: State = opts.ignoreBlockIds?.length
     ? { ...st, blocks: st.blocks.filter((b) => !opts.ignoreBlockIds!.includes(b.id)) }
     : st;
-  const slot = findAutoSlot(work, date, durationMin, { goal: opts.goal, taskId: opts.taskId, kind: opts.kind, now });
+  const slot = findAutoSlot(work, date, durationMin, { goal: opts.goal, taskId: opts.taskId, kind: opts.kind, now, minStartHHMM: opts.minStartHHMM });
   if ("error" in slot) return slot;
   const warnings: string[] = [];
   const range = checkRange(work, date, slot.start, slot.end);
@@ -469,7 +472,9 @@ export function pickBestSlot(
   return { date, start: slot.start, end: slot.end, quiet: slot.quiet, note: slot.note, warnings, balanceNote };
 }
 
-/** Shift one planned block to the next free slot of the same length on its day (or the next day with room). */
+/** Shift one planned block to the next free slot of the same length on its day (or the next day with room).
+ *  Honors rest days and AIME spacing, and on the block's own day only offers slots starting
+ *  strictly after the block's current start (later same-day slots are not skipped). */
 export function nextFreeSlotForBlock(
   st: State,
   blockId: string,
@@ -478,14 +483,19 @@ export function nextFreeSlotForBlock(
   const b = st.blocks.find((x) => x.id === blockId);
   if (!b) return { error: "Block not found." };
   const dur = minutesOf(b);
-  const ignore = new Set([b.id]);
+  const isAime = b.bucket === "AIME" || /\baime\b/i.test(`${b.title} ${b.task_id ? st.tasks.find((t) => t.id === b.task_id)?.title ?? "" : ""}`);
+  const aimeDays = new Set(st.blocks.filter((x) => x.id !== b.id && !x.deleted_at && x.status !== "missed"
+    && (x.bucket === "AIME" || /\baime\b/i.test(x.title))).map((x) => x.date));
   for (let i = 0; i < 7; i++) {
-    const d = fmtDate(addDaysLocal(parseLocal(`${b.date}T00:00`), i));
-    const pick = pickBestSlot(st, d, dur, { goal: b.bucket !== SCHOOL ? b.bucket : undefined, taskId: b.task_id, now, ignoreBlockIds: [b.id] });
+    const dayDate = addDaysLocal(parseLocal(`${b.date}T00:00`), i);
+    const d = fmtDate(dayDate);
+    if ((st.rules.rest_days ?? []).includes(isoDow(dayDate))) continue;
+    if (isAime && !aimeGapOk(d, aimeDays, 1)) continue;
+    const minStartHHMM = i === 0 ? b.start.slice(11) : undefined;
+    const pick = pickBestSlot(st, d, dur, { goal: b.bucket !== SCHOOL ? b.bucket : undefined, taskId: b.task_id, now, ignoreBlockIds: [b.id], minStartHHMM });
     if ("error" in pick) continue;
-    if (d === b.date && pick.start <= b.start.slice(11)) continue; // must actually move later/somewhere else
+    if (i === 0 && pick.start <= b.start.slice(11)) continue; // must actually move later/somewhere else
     return { date: d, start: pick.start, end: pick.end, note: pick.note };
   }
-  void ignore;
   return { error: "No later free slot this week for that block." };
 }

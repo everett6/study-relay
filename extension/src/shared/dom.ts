@@ -1,4 +1,5 @@
 import { getExtensionApi, sendMessage } from "./browserApi";
+import { sanitizeRelayUrl } from "./relayClient";
 import type {
   BrowserInsights,
   BrowserName,
@@ -276,6 +277,16 @@ export function parseSafeHttpUrl(raw: string | null | undefined): string | null 
   } catch {
     return null;
   }
+}
+
+/**
+ * Like parseSafeHttpUrl but applies the relay restriction (https anywhere,
+ * http only for localhost/LAN/Tailscale) so a public http:// relay URL —
+ * which would leak the relay token in cleartext — is rejected. Returns the
+ * normalized relay URL (no trailing slash, no credentials).
+ */
+export function parseSafeRelayUrl(raw: string | null | undefined): string | null {
+  return sanitizeRelayUrl(raw);
 }
 
 export function sanitizeHttpUrl(

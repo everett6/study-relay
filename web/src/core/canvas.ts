@@ -178,6 +178,18 @@ export function parseAssignments(course: RawCourse, list: RawAssignment[], now: 
   return out;
 }
 
+/** Offset (ms) of `tz` from UTC at the given wall-clock fields, via Intl (no tz database needed). */
+function tzOffsetMs(tz: string, y: number, mo: number, d: number, h: number, mi: number, s: number): number | null {
+  try {
+    const asUTC = Date.UTC(y, mo - 1, d, h, mi, s);
+    const parts = new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" })
+      .formatToParts(new Date(asUTC));
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? NaN);
+    const wallAsUTC = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+    return Number.isFinite(wallAsUTC) ? wallAsUTC - asUTC : null;
+  } catch { return null; }
+}
+
 /** Minimal VEVENT parser for the Canvas calendar feed (assignments show up as all-day or timed events). */
 export function parseICS(text: string, now: Date): Task[] {
   const unfolded = text.replace(/\r?\n[ \t]/g, "");
@@ -189,9 +201,18 @@ export function parseICS(text: string, now: Date): Task[] {
     if (!summary || !dt) continue;
     const m = dt.match(/^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?/);
     if (!m) continue;
-    const due = m[4] === undefined ? new Date(+m[1], +m[2] - 1, +m[3], 23, 59)
-      : m[7] ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]))
+    // DTSTART may carry ;TZID=Area/City: the wall-clock fields are in that zone, not local.
+    // Resolve the zone's UTC offset with Intl and convert to an absolute instant.
+    const tzid = ev.match(/^DTSTART;[^:\r\n]*TZID=([^;:\r\n]+)/im)?.[1]?.trim();
+    let due: Date;
+    if (m[4] === undefined) due = new Date(+m[1], +m[2] - 1, +m[3], 23, 59);
+    else if (m[7]) due = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]));
+    else if (tzid) {
+      const off = tzOffsetMs(tzid, +m[1], +m[2], +m[3], +m[4], +m[5], +m[6]);
+      due = off != null
+        ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) - off)
         : new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+    } else due = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
     if (due.getTime() < now.getTime() - 86400000) continue;
     const cm = summary.match(/^(.*)\s\[(.+)\]$/); // "Lab 4 [AP Physics C]"
     const title = cm ? cm[1] : summary, course = cm ? cleanCourse(cm[2]) : "";
@@ -246,27 +267,42 @@ export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]
   const submitted: string[] = []; // task ids already turned in
   const fetchedCourses: string[] = []; // courses whose assignment list was actually read (authoritative)
   const noteSubmitted = (list: RawAssignment[]) => { for (const a of list) if (isSubmitted(a)) submitted.push(`canvas-${a.id}`); };
+  let fetchedCount = 0;
   for (const c of courses) {
     let list: RawAssignment[];
     try {
+      // Newest-due first so a page cap can't push Nov/Dec work out behind Aug/Sep assignments.
       list = await getAll<RawAssignment>(f,
-        `/api/v1/courses/${c.id}/assignments?include[]=submission&include[]=submission_comments&order_by=due_at&bucket=future&per_page=50`, 3);
+        `/api/v1/courses/${c.id}/assignments?include[]=submission&include[]=submission_comments&order_by=-due_at&bucket=future&per_page=50`, 3);
     } catch {
       continue; // per-course failure: not authoritative — never substitute [] as if Canvas returned nothing
     }
+    fetchedCount++;
     fetchedCourses.push(cleanCourse(c.name));
     tasks.push(...parseAssignments(c, list, now));
     noteSubmitted(list);
   }
-  // past work, for zeros and missing assignments (one or two pages per class)
+  // If every active course failed, this sync read nothing: fail loudly instead of
+  // letting callers treat an empty task list as "Canvas has no work".
+  if (courses.length > 0 && fetchedCount === 0) throw new Error("Canvas assignments unavailable for every course");
+  // past work, for zeros and missing assignments (one or two pages per class).
+  // A single course failing (e.g. 403) must not discard flags already gathered:
+  // continue and mark the result partial instead of breaking out of the loop.
   let flags: FlagIn[] | null = [];
+  let flagsPartial = false;
   for (const c of courses) {
-    const past = await getAll<RawAssignment>(f, `/api/v1/courses/${c.id}/assignments?include[]=submission&bucket=past&order_by=due_at&per_page=50`, 2)
+    const past = await getAll<RawAssignment>(f, `/api/v1/courses/${c.id}/assignments?include[]=submission&bucket=past&order_by=-due_at&per_page=50`, 2)
       .catch(() => null);
-    if (!past) { flags = null; break; } // couldn't read everything: keep the saved list as is
+    if (!past) { flagsPartial = true; continue; }
     flags.push(...parseFlags(c, past, now));
     noteSubmitted(past);
+    // Recent (<3d) unsubmitted past work still belongs in `tasks` (parseAssignments drops
+    // anything older): otherwise fetchedCourses would wrongly dismiss overdue tasks.
+    // Dedupe against the future-bucket tasks already collected for this course.
+    const seenIds = new Set(tasks.map((t) => t.id));
+    for (const t of parseAssignments(c, past, now)) if (!seenIds.has(t.id)) tasks.push(t);
   }
+  if (flagsPartial) flags = null; // couldn't read everything: keep the saved list as is
   // Best-effort syllabus/modules snapshot: a 403/404 here must never fail the assignment sync.
   const courseContexts = await syncCourseContexts(f, courses, now).catch(() => [] as CourseContext[]);
   return { tasks, courses: courses.map((c) => cleanCourse(c.name)), grades: parseGrades(courses), flags, submitted, fetchedCourses, courseContexts };
@@ -280,7 +316,7 @@ interface RawModule { name?: string; position?: number; items?: { title?: string
  * field empty instead of failing the whole sync.
  */
 export async function syncCourseContexts(f: Fetcher, courses: RawCourse[], now: Date): Promise<CourseContext[]> {
-  const updated_at = now.toISOString();
+  const updated_at = fmtLocal(now);
   const out: CourseContext[] = [];
   for (const c of courses) {
     const { course, teacher, period } = parseCourseTeacherPeriod(c.name);
@@ -355,9 +391,11 @@ export function mergeTasks(existing: Task[], incoming: Task[], submitted: string
     if (old && (old.status === "dismissed" || old.deleted_at != null)) continue;
     if (!old) { byId.set(t.id, t); added++; continue; }
     byId.set(t.id, { ...old, title: t.title, course: t.course, description: t.description, comments: t.comments, due_at: old.due_override ?? t.due_at,
-      points: t.points, category: old.est_source === "human" ? old.category : t.category, work_mode: old.work_mode ?? t.work_mode,
-      // Canvas still returns it as unsubmitted: reopen a task previously closed as submitted.
-      ...(old.status === "done" && !submittedSet.has(t.id) ? { status: "open" as const } : {}) });
+      points: t.points, category: old.est_source === "human" ? old.category : t.category, work_mode: old.work_mode ?? t.work_mode });
+      // Never reopen a locally-"done" task merely because Canvas hasn't marked it submitted:
+      // paper / in-class / manual-done work may never gain a submitted_at, and reopening it
+      // every sync resurrects finished work. Only an explicit unsubmit (not modelled here)
+      // or the student reopening it by hand changes "done" back to "open".
   }
   for (const id of submitted) {
     const t = byId.get(id);

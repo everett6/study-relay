@@ -10,7 +10,7 @@ import {
   modeLabel,
   openSafeUrl,
   parseDomainList,
-  parseSafeHttpUrl,
+  parseSafeRelayUrl,
   sendExtMessage,
   svgIcon,
 } from "../shared/dom";
@@ -452,12 +452,12 @@ async function handleSaveAndSync(ev: Event): Promise<void> {
   ev.preventDefault();
   hideNotice(relayFeedbackEl);
 
-  const parsedUrl = parseSafeHttpUrl(relayUrlInput.value);
+  const parsedUrl = parseSafeRelayUrl(relayUrlInput.value);
   if (!parsedUrl) {
     showNotice(
       relayFeedbackEl,
       "danger",
-      "Please enter a valid http:// or https:// Study Flow Relay URL."
+      "Please enter a valid Study Flow Relay URL (https://, or http:// for localhost/LAN/Tailscale)."
     );
     relayUrlInput.focus();
     return;
@@ -514,12 +514,12 @@ async function handleSaveAndSync(ev: Event): Promise<void> {
 
 async function handleTestConnection(): Promise<void> {
   hideNotice(relayFeedbackEl);
-  const parsedUrl = parseSafeHttpUrl(relayUrlInput.value);
+  const parsedUrl = parseSafeRelayUrl(relayUrlInput.value);
   if (!parsedUrl) {
     showNotice(
       relayFeedbackEl,
       "danger",
-      "Enter a valid http:// or https:// Relay URL before testing."
+      "Enter a valid Relay URL (https://, or http:// for localhost/LAN/Tailscale) before testing."
     );
     relayUrlInput.focus();
     return;

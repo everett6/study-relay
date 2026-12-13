@@ -5,6 +5,8 @@
 //  - A generic weighted decision matrix (`decide`) for anything: options x criteria x weights.
 import type { Rules, State, Task, WorkMode } from "./types";
 import { hm, isoDow, parseLocal } from "./time";
+import { matchCourse } from "./grades";
+import { isDoTodayTask, isPianoItem } from "./schedule";
 
 const clamp = (x: number) => Math.max(0, Math.min(1, x));
 
@@ -31,26 +33,29 @@ const remainingMin = (t: Task) => Math.max(0, (t.human_minutes ?? t.estimated_mi
 
 /** Raw 0..1 signals for one task. */
 export function taskSignals(t: Task, state: Pick<State, "tasks" | "grades" | "flags">, now: Date): Signals {
-  // urgency: do_today or overdue = 1, then it falls off over two weeks (half-way at 3 days; "urgent" = due within ~3.5 days)
-  let urgency = t.do_today ? 1 : 0.05;
+  // urgency: do-today (expiry-aware) or overdue = 1, then it falls off over two weeks
+  // (half-way at 3 days; "urgent" = due within ~3.5 days)
+  const doToday = isDoTodayTask(t, now);
+  let urgency = doToday ? 1 : 0.05;
   const due = t.due_at ? parseLocal(t.due_at) : null;
   const pre = t.preclear_by ? parseLocal(t.preclear_by) : null;
   const dl = pre && pre > now ? pre : due;
-  if (!t.do_today && dl) {
+  if (!doToday && dl) {
     const h = (dl.getTime() - now.getTime()) / 3600000;
     // a malformed date gives NaN, which would poison the sort; treat it as "no deadline"
     if (Number.isFinite(h)) urgency = h <= 0 ? 1 : Math.max(0.1, clamp(1 / (1 + h / 72)));
   }
-  // importance: points relative to the course's biggest open item, the student's priority, grade gap
-  const peers = state.tasks.filter((x) => x.course === t.course && x.points != null && x.status === "open");
+  // importance: points relative to the course's biggest open item, the student's priority, grade gap.
+  // Peer/grade lookups go through matchCourse so "Precalculus/AP" ~ "precalculus" agree everywhere.
+  const peers = state.tasks.filter((x) => !x.deleted_at && x.status === "open" && (x.course === t.course || matchCourse([{ course: x.course }], t.course)?.course === x.course) && x.points != null);
   const maxPts = Math.max(0, ...peers.map((x) => x.points ?? 0));
   const pts = t.points != null && maxPts > 0 ? clamp(t.points / maxPts) : 0.4;
   const cat = t.category === "test" || t.task_type === "Exam" ? 0.35
     : t.category === "project" || t.category === "quiz" ? 0.2 : 0;
   const pri = t.priority === "high" ? 0.3 : t.priority === "low" ? -0.3 : 0;
-  const g = (state.grades ?? []).find((x) => x.course === t.course && !x.ignore);
+  const g = matchCourse((state.grades ?? []).filter((x) => !x.ignore), t.course);
   const gap = g?.score != null ? clamp(((g.target ?? 93) - g.score) / 10) * 0.25 : 0;
-  const flagged = t.source === "makeup" || (state.flags ?? []).some((f) => f.task_id === t.id && f.status !== "dismissed") ? 0.25 : 0;
+  const flagged = t.source === "makeup" || (state.flags ?? []).some((f) => (f.task_id === t.id || f.id === t.id) && f.status !== "dismissed") ? 0.25 : 0;
   const importance = clamp(0.25 + pts * 0.35 + cat + pri + gap + flagged);
   // effort: minutes (2 h = 1) blended with how hard it is (load 1-5)
   const effort = clamp(0.65 * clamp(remainingMin(t) / 120) + 0.35 * clamp(((t.cognitive_load ?? 3) - 1) / 4));
@@ -265,7 +270,8 @@ export function rankTasksWithOptions(
   const uCut = opts.urgencyCutoff ?? 0.45;
   const iCut = opts.importanceCutoff ?? 0.5;
   const weights = opts.weights ?? DEFAULT_MATRIX_WEIGHTS;
-  return (opts.tasks ?? state.tasks.filter((t) => t.status === "open")).map((task) => {
+  const pool = (opts.tasks ?? state.tasks.filter((t) => t.status === "open")).filter((t) => !t.deleted_at && !isPianoItem(t));
+  return pool.map((task) => {
     const signals = taskSignals(task, state, now);
     const q = quadrant(signals, uCut, iCut), kind = effortImpact(signals);
     return { task, signals, score: priorityScore(signals, weights), quadrant: q, kind, why: whyLine(signals, q, kind) };
@@ -422,7 +428,7 @@ export function rankClasswork(
   now: Date,
   tasks?: Task[],
 ): ClassworkEval[] {
-  return (tasks ?? state.tasks.filter((t) => t.status === "open")).map((task) => {
+  return (tasks ?? state.tasks.filter((t) => t.status === "open")).filter((t) => !t.deleted_at && !isPianoItem(t)).map((task) => {
     const { prob, reasons } = classworkProb(task, state.rules);
     const sig = taskSignals(task, state, now);
     const confirmed = task.work_mode === "classwork" || task.work_mode === "homework";

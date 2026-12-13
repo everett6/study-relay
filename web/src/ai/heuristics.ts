@@ -214,6 +214,8 @@ export function validateSchedulePatch(value: unknown): SchedulePatch | null {
     ...TIME_SETTINGS, ...Object.keys(MINUTE_SETTINGS), "school_days", "rest_days",
     "school_end_by_day", "quiet_weekday", "quiet_weekend", "quiet_by_day",
   ]);
+  // null means "unchanged" in model output: treat it as omitted, never as a rejection.
+  for (const k of Object.keys(input)) if (input[k] == null) delete input[k];
   if (!Object.keys(input).length || Object.keys(input).some((key) => !allowed.has(key))) return null;
   const patch: SchedulePatch = {};
   const validTime = (time: unknown) => typeof time === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(time);
@@ -385,7 +387,6 @@ export const splitClauses = (text: string): string[] =>
 /** Enhanced rule parsing for schedule editing - handles more natural language patterns */
 export function parseScheduleEdit(text: string, now: Date, buckets: Pick<Bucket, "key" | "name">[]): ToolCall[] {
   const calls: ToolCall[] = [];
-  const ctxDate = parseDate(text, now) ?? fmtDate(now);
   const whole = text.toLowerCase().trim();
   
   // "keep X but move Y" - split into two calls
@@ -395,7 +396,7 @@ export function parseScheduleEdit(text: string, now: Date, buckets: Pick<Bucket,
     const moveTarget = keepMoveMatch[4].replace(/\s+(?:block|session)\s*$/i, "").trim();
     const to = parseDate(keepMoveMatch[4], now) ?? parseDate(text, now);
     if (to) {
-      calls.push({ tool: "keep_block", args: { target: TASK_WORDS.test(keepTarget) ? keepTarget : resolveBucket(keepTarget, buckets) ?? keepTarget, date: ctxDate } });
+      calls.push({ tool: "keep_block", args: { target: TASK_WORDS.test(keepTarget) ? keepTarget : resolveBucket(keepTarget, buckets) ?? keepTarget, date: parseDate(keepTarget, now) ?? parseDate(text, now) } });
       const fromMatch = keepMoveMatch[4].match(/\bfrom\s+(.+)$/i);
       const cleanMoveTarget = fromMatch ? keepMoveMatch[4].slice(0, fromMatch.index).trim() : moveTarget;
       const fromDate = fromMatch ? parseDate(fromMatch[1], now) : null;
@@ -522,7 +523,7 @@ const spoken = (h: string, m: string | undefined, mer: string | undefined, eveni
   parseTime(`${h}${m ? `:${m}` : ""}${mer ?? ""}`, evening);
 
 /** The schedule requests students make most, understood without any AI model. */
-export function parseCommon(text: string, now: Date, buckets: Pick<Bucket, "key" | "name">[]): ToolCall[] {
+export function parseCommon(text: string, now: Date, buckets: Pick<Bucket, "key" | "name">[], existingRestDays: number[] = []): ToolCall[] {
   const t = tidy(text);
   const calls: ToolCall[] = [];
   const today = fmtDate(now);
@@ -596,7 +597,7 @@ export function parseCommon(text: string, now: Date, buckets: Pick<Bucket, "key"
     const after = spoken(m[1], m[2], m[3], true);
     if (after) calls.push({ tool: "cancel_study", args: { date: dayOf(t) ?? today, after } });
   } else if (!/\b(move|touch|change|keep)\b/.test(t) && (m = t.match(new RegExp(`\\b(?:no|nothing|don't|do not)\\b[^.;]{0,20}?\\b(?:study(?:ing)?|work)\\b[^.;]{0,15}?\\b(?:on |this )(${ALL_DAYS})(s?)\\b`)))) {
-    if (m[2]) calls.push({ tool: "set_schedule", args: { rest_days: [dayNum(m[1])!] } });
+    if (m[2]) calls.push({ tool: "set_schedule", args: { rest_days: [...new Set([...existingRestDays, dayNum(m[1])!])].sort((a, b) => a - b) } });
     else calls.push({ tool: "clear_day", args: { date: dayOf(m[1])! } });
   }
   if ((m = t.match(/\b(today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday) is (?:an? )?(.+?) day\b/))) {
@@ -645,6 +646,8 @@ const DAY_NUM: Record<string, number> = { mon: 1, tue: 2, wed: 3, thu: 4, fri: 5
  *  Clock times ("lunch 1-1:45 every day") are protected time, not a routine, so they're left alone. */
 export function parseHabit(text: string): ToolCall | null {
   const t = text.toLowerCase();
+  // A question about a routine ("What is my routine on weekdays?") is not a habit to set.
+  if (/\?\s*$/.test(t.trim()) || /^(what|when|why|how|is|are|does|did|should)\b/.test(t.trim())) return null;
   if (!HABIT_WORDS.test(t)) return null;
   if (/\b(lunch|dinner|breakfast|sleep|bed|school|no studying|rest)\b/.test(t)) return null;
   // a fixed time: "affecient from 3:00-3:30 every day" -> start 15:00, 30 min (1-7 without am = afternoon)
@@ -684,17 +687,26 @@ export function parseHabit(text: string): ToolCall | null {
   return { tool: "set_habit", args: { title: name, minutes, days: days.length && days.length < 7 ? days : null, bucket: null, ...(start ? { start } : {}) } };
 }
 
-export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" | "name">[]): ToolCall[] {
+export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" | "name">[], existingRestDays: number[] = []): ToolCall[] {
   // An answer to our own question: read the original request plus the answer.
   const ans = text.match(/^([\s\S]*?)\n\(You asked: [\s\S]*?The student answered: “([\s\S]*?)”/);
   if (ans) text = `${ans[1].trim()} ${ans[2].trim()}`;
+  // Habits are per-clause: a habit in one clause must not swallow trailing clauses.
+  const clauses = splitClauses(text);
+  if (clauses.length > 1) {
+    const firstHabit = parseHabit(clauses[0]);
+    if (firstHabit && firstHabit.tool === "set_habit") {
+      const rest = ruleParse(clauses.slice(1).join("; "), now, buckets);
+      return [firstHabit, ...rest];
+    }
+  }
   const habit = parseHabit(text);
   if (habit) return [habit];
   const block = parseBlockEdit(text, now, buckets);
   if (block) return block;
   const work = parseWorkList(text, now);
-  if (work && work.items.length >= 2) return [{ tool: "plan_work", args: { ...work } }];
-  const common = parseCommon(text, now, buckets);
+  if (work && (work.items.length >= 2 || (work.items.length === 1 && work.items[0].minutes != null && work.date))) return [{ tool: "plan_work", args: { ...work } }];
+  const common = parseCommon(text, now, buckets, existingRestDays);
   if (common.length) return common;
   // First try enhanced schedule editing patterns
   const scheduleCalls = parseScheduleEdit(text, now, buckets);
@@ -822,7 +834,7 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
       calls.push({ tool: "mark_done", args: { task_query: m[1] } });
       continue;
     }
-    if ((m = c.match(/(?:(?:i have|i've got|i got|there(?:'s| is)|attending|i'm going to|going to|add)\s+(?:a|an|my|the)?\s*)?(.+?)\s+(?:(?:tonight|today|tomorrow|this evening|(?:on\s+)?(?:mon|tue|wed|thu|fri|sat|sun)\w*)\s+)?(?:at|from)?\s*(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s+(?:to|until|till|-)\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)?(?:\s+(?:tonight|today|tomorrow))?)$/))) {
+    if (!/^\s*(why|what|when|how|is|are|does|did|should)\b/.test(c) && (m = c.match(/(?:(?:i have|i've got|i got|there(?:'s| is)|attending|i'm going to|going to|add)\s+(?:a|an|my|the)?\s*)?(.+?)\s+(?:(?:tonight|today|tomorrow|this evening|(?:on\s+)?(?:mon|tue|wed|thu|fri|sat|sun)\w*)\s+)?(?:at|from)?\s*(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s+(?:to|until|till|-)\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)?(?:\s+(?:tonight|today|tomorrow))?)$/))) {
       const title = m[1].replace(/\b(tonight|today|tomorrow|this evening|event|on|from|at|(?:mon|tue|wed|thu|fri|sat|sun)\w*)\b/g, "").trim() || "Event";
       const span = m[2].split(/\s+(?:to|until|till|-)\s+/);
       const hasMer = /\b(am|pm|a\.m\.|p\.m\.)/i.test(m[2]);
@@ -898,8 +910,14 @@ export function validateCalls(raw: unknown): ToolCall[] {
   };
   const normTime = (v: unknown) => {
     if (typeof v !== "string") return v;
-    const m = v.trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
-    return m ? `${m[1].padStart(2, "0")}:${m[2]}` : v;
+    const m = v.trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*([ap])\.?m\.?$/i);
+    if (m) {
+      let h = Number(m[1]) % 12;
+      if (m[3].toLowerCase() === "p") h += 12;
+      return `${String(h).padStart(2, "0")}:${m[2]}`;
+    }
+    const m2 = v.trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+    return m2 ? `${m2[1].padStart(2, "0")}:${m2[2]}` : v;
   };
   for (const c of list as Record<string, unknown>[]) {
     const tool = (c?.tool ?? c?.name) as ToolName;
@@ -1057,7 +1075,14 @@ export function validateCalls(raw: unknown): ToolCall[] {
         return true;
       },
       plan_work: () => {
-        if (typeof args.items === "string") args.items = args.items.split(/,|\band\b/).map((what: string) => ({ what }));
+        if (typeof args.items === "string") {
+          const s = (args.items as string).trim();
+          let parsed: unknown = null;
+          try { parsed = JSON.parse(s); } catch { parsed = null; }
+          args.items = Array.isArray(parsed) ? parsed
+            : parsed && typeof parsed === "object" ? [parsed]
+            : s.split(/,|\band\b/).map((what: string) => ({ what }));
+        }
         if (!Array.isArray(args.items)) return false;
         args.items = args.items.map((x: unknown) => (typeof x === "string" ? { what: x } : x))
           .filter((x: unknown): x is { what: string; minutes?: unknown } => !!x && typeof (x as { what?: unknown }).what === "string" && (x as { what: string }).what.trim().length > 1)
@@ -1163,13 +1188,18 @@ export function intendedTools(text: string): Set<ToolName> {
   on("block_time", /\b(block|busy|unavailable|lunch|dinner|break|practice|meeting)\b/);
   on("focus_day", /\b(focus|prioriti[sz]e|mostly|all day)\b/);
   on("undo_last", /\b(undo|revert|go back|take that back)\b/);
-  on("delete_task", /\b(delete|remove|drop|trash|cancel)\b.{0,40}\b(task|assignment|homework|hw|project|lab|quiz|test|item)\b/);
+  on("delete_task", /\b(delete|remove|drop|trash|cancel)\b.{0,40}\b(task|assignment|homework|hw|project|lab|quiz|test|item|worksheet|essay|reading)\b/);
+  on("delete_task", /\b(worksheet|essay|reading)\b.{0,30}\b(delete|remove|drop|trash|gone|get rid)\b/);
   on("delete_event", /\b(delete|remove|cancel|drop|override|ignore)\b.{0,40}\b(event|banquet|practice|appointment|meeting|blackout|lunch|dinner|class|skipped|block)\b|(?:don'?t|do not|no)\s+have\b.{0,40}\b(class|event|practice|meeting|banquet|lunch|dinner)\b|\bno\s+(?:class|practice|meeting|dinner|physics)\b|\bskip\s+(?:dinner|lunch|class)\b/);
   on("edit_task", /\b(rename|edit|update|change)\b.{0,40}\b(task|assignment|title|course|first step|step)\b|\b(classwork|homework)\b.{0,30}\b(not|instead|actually|is|mark|set)\b|\bis\s+(classwork|in[- ]?class|homework)\b|\b(mark|set|classify)\b.{0,40}\b(classwork|homework)\b/);
   on("triage_inbox", /\b(inbox|draft|drafts|approve all|accept all|send all)\b/);
   on("break_down_goal", /\b(break down|decompose|milestone|milestones|roadmap|steps for|plan out)\b/);
-  on("configure_ai", /\b(relay ai|auto[- ]?route|fallback|model pool|switch model|primary model|context length|clear (ai )?memory)\b/);
+  on("configure_ai", /\b(relay ai|auto[- ]?route|fallback|model pool|switch model|primary model|context length|clear (ai )?memory|configure ai|ai settings|change (the )?model|use (the )?free model|paid model|openrouter)\b/);
   on("set_habit", HABIT_WORDS);
+  on("set_habit", /\b(every (day|morning|night|evening|weekday|weekend)|daily|routine|habit|15 min|20 min|30 min|vocab|scales|affecienta)\b.{0,40}\b(every|daily|routine|habit|day|weekday)\b|\b(add|set up|start|make)\b.{0,40}\b(routine|habit|every day|daily)\b/);
+  on("days_off", /\b(school is (cancel+ed|closed|off|cancelled)|no school|school'?s (cancelled|canceled|closed|off)|cancel+ed school)\b/);
+  on("triage_inbox", /\b(inbox|email|emails|e-mail|mail)\b.{0,40}\b(approve|accept|dismiss|triage|clear|sort|process|to[- ]?do|task)\b|\b(approve|accept|dismiss|triage|clear|sort|process)\b.{0,40}\b(inbox|email|emails|e-mail|mail)\b/);
+  on("set_goal_days", /\b(only|just|every|weekends?|weekdays?)\b.{0,40}\b(days?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?)\b/);
   // these had no rule, so the model was told to use them without being shown how
   on("set_due", /\b(due|deadline|extended|extension|pushed back)\b/);
   on("set_workload", /\b(less|more|lighter|heavier|easy|easier|tired|exhausted|overwhelmed|swamped|sick|too much|free time|workload)\b/);

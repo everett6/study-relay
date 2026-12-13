@@ -18,7 +18,7 @@ export interface Budget { context: number; history: number }
 /** Token budgets. Keep context lean via vector retrieval so small/fast models stay sharp. */
 export const BUDGETS: Record<"relay" | "browser", Record<Depth, Budget>> = {
   relay: { quick: { context: 3000, history: 800 }, long: { context: 3600, history: 1200 } },
-  browser: { quick: { context: 1200, history: 500 }, long: { context: 1800, history: 600 } },
+  browser: { quick: { context: 700, history: 300 }, long: { context: 900, history: 400 } },
 };
 
 /** Lightweight local cosine similarity over word + char-trigram vectors (for RAG retrieval). */
@@ -50,7 +50,7 @@ export const isPlanningRequest = (text: string): boolean => {
     && /\b(goals?|targets?)\b/i.test(text)
     && !/\b(plan|roadmap|progress|on track|strategy|advice|should|future|months?|years?|long[- ]term)\b/i.test(text);
   if (simpleGoalLookup) return false;
-  return /\b(plan|planning|roadmap|timeline|goals?|on track|progress|prepare|prep|semester|summer|colleges?|applications?|admissions?|career|months?|years?|long[- ]term|explain|compare|financial aid|scholarship|future|guidance|advice|strategy|what should|how can|how am i)\b/i.test(text);
+  return /\b(plan|planning|roadmap|timeline|goals?|on track|progress|prepare|prep|semester|summer|colleges?|applications?|admissions?|career|months?|years?|long[- ]term|explain|compare|financial aid|scholarship|future|guidance|advice|strategy|what should|how can|how am i|schedule|organize|organise|study for|catch up|plan out|work out|set up my|arrange)\b/i.test(text);
 };
 
 export interface Section {
@@ -75,8 +75,11 @@ export function fitContext(sections: Section[], budget: number): Fitted {
     if (total() <= budget) break;
     if (p.short) { p.text = p.short(); p.state = "shortened"; }
   }
+  // Drop weakest sections, but never the last live one: a lone oversized section is
+  // truncated below instead of vanishing (the old safety break stopped there).
   for (const p of weakest) {
     if (total() <= budget) break;
+    if (parts.filter((q) => q.state !== "left out").length <= 1) break;
     p.state = "left out";
   }
   // Still over budget (e.g. one huge section): truncate the largest remaining section to fit.
@@ -88,9 +91,10 @@ export function fitContext(sections: Section[], budget: number): Fitted {
     const over = total() - budget;
     const keepChars = Math.max(0, big.text.length - Math.ceil(over * 3.5));
     if (keepChars <= 0) { big.state = "left out"; big.text = ""; continue; }
+    const beforeLen = big.text.length;
     big.text = big.text.slice(0, keepChars);
     big.state = "shortened";
-    if (estimateTokens(big.text) >= total()) break; // safety: no progress
+    if (big.text.length >= beforeLen) { big.state = "left out"; big.text = ""; } // safety: no progress
   }
   return {
     text: parts.filter((p) => p.state !== "left out" && p.text).map((p) => p.text).join("\n"),
@@ -322,8 +326,14 @@ export function browserFocusLines(state: State, now: Date): string {
   return lines.join("\n");
 }
 
+/** A module entry may be a plain string or a Canvas object ({name/title/...}); render either safely. */
+export const moduleText = (m: unknown): string =>
+  typeof m === "string" ? m
+    : m && typeof m === "object" ? String((m as Record<string, unknown>).name ?? (m as Record<string, unknown>).title ?? (m as Record<string, unknown>).text ?? "")
+    : m == null ? "" : String(m);
+
 /** School bell schedule plus each class's teacher, period, current unit/modules and a syllabus highlight. */
-export function schoolClassLines(state: State, now?: Date, maxCourses = 8): string {
+export function schoolClassLines(state: State, now?: Date, maxCourses = 8, mention = ""): string {
   const dn = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const r = state.rules;
   const ends = Object.entries(r.school_end_by_day ?? {}).map(([d, t]) => `${dn[+d]} ${t}`).join(", ");
@@ -333,11 +343,15 @@ export function schoolClassLines(state: State, now?: Date, maxCourses = 8): stri
   const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
   const ctxs = state.course_contexts ?? [];
   if (ctxs.length) {
-    const lines = ctxs.slice(0, maxCourses).map((c) => {
+    // Courses the student actually named come first, so a mentioned class is never sliced away.
+    const ment = mention.toLowerCase();
+    const ordered = ment ? [...ctxs].sort((a, b) =>
+      (ment.includes(b.course.toLowerCase()) ? 1 : 0) - (ment.includes(a.course.toLowerCase()) ? 1 : 0)) : ctxs;
+    const lines = ordered.slice(0, maxCourses).map((c) => {
       const who = [c.teacher, c.period].filter(Boolean).join(", ");
       const bits: string[] = [];
       if (c.current_unit) bits.push(`now: ${c.current_unit}`);
-      if (c.modules?.length) bits.push(`modules: ${c.modules.slice(-4).join(", ")}`);
+      if (c.modules?.length) bits.push(`modules: ${c.modules.slice(-4).map(moduleText).filter(Boolean).join(", ")}`);
       if (c.syllabus) bits.push(`syllabus: ${clip(c.syllabus, 180)}`);
       if (c.announcements?.length) bits.push(`announcement: ${clip(c.announcements[0], 120)}`);
       return `- ${c.course}${who ? ` (${who})` : ""}${bits.length ? ` — ${bits.join("; ")}` : ""}`;
@@ -354,10 +368,13 @@ export function schoolClassLines(state: State, now?: Date, maxCourses = 8): stri
 }
 
 /** Recent lecture summaries, learned teacher profiles, and the concepts actually covered in class. */
-export function classNotesLines(state: State, now?: Date, maxNotes = 5): string {
+export function classNotesLines(state: State, now?: Date, maxNotes = 5, mention = ""): string {
   const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
+  const ment = mention.toLowerCase();
   const notes = [...(state.class_notes ?? [])]
     .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""))
+    .sort((a, b) => (ment && ment.includes((b.class_name ?? "").toLowerCase()) ? 1 : 0)
+      - (ment && ment.includes((a.class_name ?? "").toLowerCase()) ? 1 : 0))
     .slice(0, maxNotes);
   const lines: string[] = [];
   for (const n of notes) {

@@ -13,7 +13,7 @@ export function recordGrades(list: CourseGrade[] | undefined, fresh: { course: s
   const out = (list ?? []).map((g) => ({ ...g, history: [...g.history] }));
   for (const f of fresh) {
     if (!f.course) continue;
-    let g = out.find((x) => x.course === f.course);
+    let g = matchCourse(out, f.course);
     if (!g) { g = { course: f.course, score: null, grade: null, history: [], updated: "" }; out.push(g); }
     g.score = f.score == null ? null : round1(f.score);
     g.grade = f.grade;
@@ -28,11 +28,12 @@ export function recordGrades(list: CourseGrade[] | undefined, fresh: { course: s
   return out;
 }
 
-/** Points gained (+) or lost (-) compared with about two weeks ago (oldest point in the last 21 days). */
+/** Points gained (+) or lost (-) compared with about two weeks ago (oldest point in the last 21 days).
+ *  No point inside the window -> no trend (null), never a misleading ancient baseline. */
 export function gradeTrend(g: CourseGrade, now: Date): number | null {
   if (g.score == null) return null;
   const today = fmtDate(now), cutoff = fmtDate(addDays(now, -21));
-  const base = g.history.find((h) => h.date >= cutoff && h.date < today) ?? (g.history.length > 1 ? g.history[g.history.length - 2] : undefined);
+  const base = g.history.find((h) => h.date >= cutoff && h.date < today);
   return base ? round1(g.score - base.score) : null;
 }
 
@@ -88,7 +89,13 @@ export function matchCourse<T extends { course: string }>(list: T[], course: str
 }
 export const focusFor = (focus: Focus[], course: string | undefined): Focus | undefined => matchCourse(focus, course);
 
-const matchCourseFlags = <T extends { course: string }>(flags: T[], course: string) => flags.filter((f) => norm(f.course) === norm(course));
+/** All flags for a course, matched the same loose way as grades (not exact-string only). */
+const matchCourseFlags = <T extends { course: string }>(flags: T[], course: string) => {
+  const exact = flags.filter((f) => norm(f.course) === norm(course));
+  if (exact.length) return exact;
+  const hit = matchCourse(flags, course);
+  return hit ? flags.filter((f) => f === hit || norm(f.course) === norm(hit.course)) : [];
+};
 
 /** Letter grades people type ("an A-") to a percent goal. */
 export function targetFrom(text: string): number | null {

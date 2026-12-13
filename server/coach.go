@@ -676,7 +676,8 @@ func (s *Server) openRouterModelsHTTP(w http.ResponseWriter, r *http.Request) {
 // provider overload, and gateway timeouts. A 400/401/404 is a real problem and is not retried.
 func retryableLLMStatus(code int) bool {
 	switch code {
-	case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, 529:
 		return true
 	}
 	return false
@@ -720,6 +721,9 @@ func openRouterDailyLimit(status int, header http.Header, body []byte) (bool, ti
 		}
 	}
 	if n, err := strconv.ParseInt(ms, 10, 64); err == nil && n > 0 {
+		if n < 1e12 { // seconds since epoch, not milliseconds
+			n *= 1000
+		}
 		return true, time.UnixMilli(n)
 	}
 	return true, time.Time{}
@@ -956,9 +960,13 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && payload["response_format"] != nil {
 		delete(payload, "response_format")
 		raw, _ = json.Marshal(payload)
-		if resp2, body2, err2 := sendReq(raw); err2 == nil {
-			resp, body = resp2, body2
+		resp2, body2, err2 := sendReq(raw)
+		if err2 != nil {
+			recordModelOutcome(model, http.StatusBadGateway, time.Since(started).Milliseconds(), s.now())
+			httpError(w, http.StatusBadGateway, "local LLM unreachable on retry without response_format: "+err2.Error())
+			return
 		}
+		resp, body = resp2, body2
 	}
 	// Free tiers rate-limit hard (429) and providers occasionally return 502/503/504.
 	// If we only have 1 model, retry with backoff; if a fallback pool is configured, fail over immediately.
@@ -969,7 +977,9 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			wait := retryAfterDelay(resp.Header.Get("Retry-After"), attempt)
 			if wait > 8*time.Second {
-				wait = 8 * time.Second // don't hold the request open longer than the client will wait
+				// Retrying into a long Retry-After would just time out the client; fail fast.
+				httpError(w, http.StatusTooManyRequests, "LLM rate-limited; retry after "+resp.Header.Get("Retry-After"))
+				return
 			}
 			log.Printf("llm: upstream %d (%s), retrying in %s (attempt %d/3)", resp.StatusCode, model, wait, attempt+1)
 			select {
@@ -978,16 +988,19 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			case <-time.After(wait):
 			}
-			if resp2, body2, err2 := sendReq(raw); err2 == nil {
-				resp, body = resp2, body2
-			} else {
-				break
+			resp2, body2, err2 := sendReq(raw)
+			if err2 != nil {
+				recordModelOutcome(model, http.StatusBadGateway, time.Since(started).Milliseconds(), s.now())
+				httpError(w, http.StatusBadGateway, "local LLM unreachable on retry: "+err2.Error())
+				return
 			}
+			resp, body = resp2, body2
 		}
 	}
 	// A paid model the account can't pay for is answered by the relay's own default instead.
 	notice := ""
 	requested := model
+	var lastAltErr error
 	if resp.StatusCode >= 400 && len(pool) > 1 && !(paymentRefused(resp.StatusCode, body) && defaultModel != model) {
 		prevStatus := resp.StatusCode
 		for _, alt := range pool[1:] {
@@ -1020,24 +1033,37 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 				payload["temperature"] = temp
 			}
 			raw, _ = json.Marshal(payload)
-			if resp2, body2, err2 := sendReq(raw); err2 == nil {
-				if (resp2.StatusCode == http.StatusBadRequest || resp2.StatusCode == http.StatusUnprocessableEntity) && payload["response_format"] != nil {
-					delete(payload, "response_format")
-					raw, _ = json.Marshal(payload)
-					if resp3, body3, err3 := sendReq(raw); err3 == nil {
-						resp2, body2 = resp3, body3
-					}
-				}
-				resp, body = resp2, body2
-				model = alt
-				recordModelOutcome(alt, resp.StatusCode, time.Since(started).Milliseconds(), s.now())
-				if resp.StatusCode < 400 {
-					notice = fmt.Sprintf("%s returned %d, so %s answered.", requested, prevStatus, alt)
-					break
-				}
-				prevStatus = resp.StatusCode
+			resp2, body2, err2 := sendReq(raw)
+			if err2 != nil {
+				lastAltErr = err2
+				recordModelOutcome(alt, http.StatusBadGateway, time.Since(started).Milliseconds(), s.now())
+				continue
 			}
+			lastAltErr = nil
+			if (resp2.StatusCode == http.StatusBadRequest || resp2.StatusCode == http.StatusUnprocessableEntity) && payload["response_format"] != nil {
+				delete(payload, "response_format")
+				raw, _ = json.Marshal(payload)
+				resp3, body3, err3 := sendReq(raw)
+				if err3 != nil {
+					lastAltErr = err3
+					recordModelOutcome(alt, http.StatusBadGateway, time.Since(started).Milliseconds(), s.now())
+					continue
+				}
+				resp2, body2 = resp3, body3
+			}
+			resp, body = resp2, body2
+			model = alt
+			recordModelOutcome(alt, resp.StatusCode, time.Since(started).Milliseconds(), s.now())
+			if resp.StatusCode < 400 {
+				notice = fmt.Sprintf("%s returned %d, so %s answered.", requested, prevStatus, alt)
+				break
+			}
+			prevStatus = resp.StatusCode
 		}
+	}
+	if lastAltErr != nil && resp.StatusCode >= 400 {
+		httpError(w, http.StatusBadGateway, "local LLM unreachable on all fallback models: "+lastAltErr.Error())
+		return
 	}
 	if paymentRefused(resp.StatusCode, body) {
 		log.Printf("llm: payment refused (%s)", model)
@@ -1192,6 +1218,14 @@ func (s *Server) toolManageResearchMilestone(a researchArgs) (map[string]any, er
 		if strings.TrimSpace(a.Title) == "" {
 			return nil, fmt.Errorf("title is required")
 		}
+		if a.AddDeadline {
+			if len(a.DueAt) < 16 {
+				return nil, fmt.Errorf("due_at (YYYY-MM-DDTHH:MM) is required when add_deadline_event is true")
+			}
+			if _, err := time.ParseInLocation(localLayout, a.DueAt[:16], s.loc); err != nil {
+				return nil, fmt.Errorf("due_at must be YYYY-MM-DDTHH:MM, got %q", a.DueAt)
+			}
+		}
 		est := 120
 		if a.EstMinutes != nil && *a.EstMinutes >= 5 && *a.EstMinutes <= 1200 {
 			est = int(*a.EstMinutes + 0.5)
@@ -1240,7 +1274,7 @@ func (s *Server) toolManageResearchMilestone(a researchArgs) (map[string]any, er
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"milestone": created, "needs_replan": false}, nil
+		return map[string]any{"milestone": created, "needs_replan": false, "deadline_event_created": a.AddDeadline}, nil
 	default:
 		return nil, fmt.Errorf("action must be add, list, or complete")
 	}
@@ -1393,13 +1427,21 @@ func (s *Server) toolPlanCompetitionGoal(goal, target, deadline string, assign b
 					existing[strings.ToLower(t.Title)] = true
 				}
 			}
+			deadlineDay := time.Time{}
+			if deadline != "" && len(deadline) >= 10 {
+				if d, err := time.ParseInLocation(dateLayout, deadline[:10], s.loc); err == nil {
+					deadlineDay = d
+				}
+			}
 			for i, w := range rm.Worksheets {
 				if existing[strings.ToLower(w.Title)] {
 					continue
 				}
 				due := now.AddDate(0, 0, (i+1)*2).Format("2006-01-02") + "T21:00"
-				if deadline != "" && len(deadline) >= 10 {
-					due = deadline[:10] + "T21:00"
+				if !deadlineDay.IsZero() {
+					// Stagger backwards from the deadline instead of stacking every
+					// worksheet on the same day at 21:00.
+					due = deadlineDay.AddDate(0, 0, -(len(rm.Worksheets)-i)).Format("2006-01-02") + "T21:00"
 				}
 				t := Task{
 					ID:            "goal-" + s.newID(),

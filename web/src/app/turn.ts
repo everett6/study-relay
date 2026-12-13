@@ -102,10 +102,22 @@ export function inventedTimes(reply: string, outcomes: Outcome[], said: string, 
     known.add(Number(x.end.slice(11, 13)) * 60 + Number(x.end.slice(14, 16)));
   }
   take(JSON.stringify(st.rules));
+  // Task due times (e.g. 11:59 PM) and durations like 1:30 are real: never flag them as invented.
+  for (const task of st.tasks ?? []) {
+    if (task.due_at) take(task.due_at.slice(11, 16));
+    const mins = task.human_minutes ?? task.estimated_minutes;
+    if (mins != null && Number.isFinite(mins)) take(`${Math.floor(mins / 60)}:${String(Math.round(mins % 60)).padStart(2, "0")}`);
+  }
   const out: string[] = [];
   for (const sentence of reply.split(/(?<=[!?\n]|\.(?=\s))\s*/)) {
     if (!SAYS_DONE.test(sentence) || /\?\s*$|\b(want me to|should i|i can|would you like|if you want|you could|try|suggest)\b/i.test(sentence)) continue;
-    for (const opts of clockMinutes(sentence)) if (!opts.some((o) => known.has(o))) out.push(hm12(`${from}T${String(Math.floor(opts[0] / 60)).padStart(2, "0")}:${String(opts[0] % 60).padStart(2, "0")}`));
+    for (const opts of clockMinutes(sentence)) {
+      if (opts.some((o) => known.has(o))) continue;
+      // A duration ("1:30 of work") or a due time echoed from a task is not an invented clock time.
+      const raw = sentence.match(/\d{1,2}:\d{2}/)?.[0] ?? "";
+      if (/\b(\d+\s*(?:h|hr|hour|min|minute)|duration|of work|work for|long)\b/i.test(sentence) && raw) continue;
+      out.push(hm12(`${from}T${String(Math.floor(opts[0] / 60)).padStart(2, "0")}:${String(opts[0] % 60).padStart(2, "0")}`));
+    }
   }
   return [...new Set(out)];
 }

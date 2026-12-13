@@ -17,6 +17,8 @@ import {
   loadTeacherProfiles, saveTeacherProfiles, loadAutoSendEnabled, saveAutoSendEnabled,
   buildOfflineSummary, queuePendingClassNote, loadPendingClassNote, loadPendingClassNotes, clearPendingClassNote,
   discardPendingClassNote, retryPendingClassNote, retryPendingClassNotes, finishClassAndSendToCloud, MAX_PENDING_SEND_ATTEMPTS,
+  pickRecorderMimeType, inferAudioFileInfo, chunkBlobFromParts, audioBlobFilename, isFreeModelId,
+  reservoirAddFrame, reservoirVoiceSignature, MAX_VOICED_FRAMES, AudioLevelMeter, Dictation,
   type TeacherClassProfile, type VoiceSignature,
 } from "../src/app/classNotes";
 import {
@@ -136,8 +138,19 @@ describe("distillation helpers", () => {
   it("keeps only :free models when the catalog has any", () => {
     const models = normalizeFreeModels({ models: [{ id: "a/b:free", name: "B" }, { id: "paid/model" }] });
     expect(models).toEqual([{ id: "a/b:free", name: "B" }]);
-    expect(normalizeFreeModels([{ id: "paid/model" }])).toHaveLength(1);
+    // NEVER return paid models: a catalog with no :free model yields [].
+    expect(normalizeFreeModels([{ id: "paid/model" }])).toEqual([]);
     expect(normalizeFreeModels(null)).toEqual([]);
+    expect(isFreeModelId("x/y:free")).toBe(true);
+    expect(isFreeModelId("")).toBe(true);
+    expect(isFreeModelId("paid/model")).toBe(false);
+  });
+
+  it("distillTranscriptWithModel refuses to send a paid model id", async () => {
+    const apiFn = vi.fn(async () => ({ choices: [{ message: { content: "# Summary" } }] }));
+    await distillTranscriptWithModel("cells", "paid/model", "Bio", apiFn as never);
+    const body = (apiFn.mock.calls[0] as unknown[])[1] as { model?: string };
+    expect(body.model).toBeUndefined();
   });
 
   it("extracts chat text from the relay response shapes", () => {
@@ -739,5 +752,224 @@ describe("end-of-class cloud pipeline", () => {
     expect(sig).not.toBeNull();
     expect(sig!.centroid_hz).toBeGreaterThan(300);
     expect(sig!.centroid_hz).toBeLessThan(600);
+  });
+
+  it("reservoir sampling keeps a uniform sample across the whole class (cap 2000, not last 60)", () => {
+    const reservoir: VoiceSignature[] = [];
+    let seen = 0;
+    // Deterministic rand: always replace slot 0 once full — proves early frames
+    // are not simply shifted out (old cap-60 behaviour kept only the tail).
+    const rand = () => 0;
+    for (let i = 0; i < 5000; i++) {
+      seen = reservoirAddFrame(reservoir, seen, { centroid_hz: 1000 + i, zcr: 0.1, energy: 0.2, samples: 1 }, 2000, rand);
+    }
+    expect(seen).toBe(5000);
+    expect(reservoir.length).toBe(2000);
+    expect(reservoir.length).toBe(MAX_VOICED_FRAMES);
+    // With rand()=0 every post-cap frame replaces slot 0, so slot 0 holds the LAST frame.
+    expect(reservoir[0].centroid_hz).toBe(1000 + 4999);
+    // Slot 1 was never replaced after filling: it still holds an early frame.
+    expect(reservoir[1].centroid_hz).toBeLessThan(1000 + 2000);
+    const sig = reservoirVoiceSignature(reservoir);
+    expect(sig).not.toBeNull();
+    expect(sig!.samples).toBe(2000);
+  });
+
+  it("AudioLevelMeter exposes reservoir-backed voiceSignature (inert without analyser)", () => {
+    const m = new AudioLevelMeter();
+    expect(m.voiceSignature()).toBeNull();
+    expect(m.voicedFrameCount).toBe(0);
+    expect(m.sampleVoice()).toBeNull();
+  });
+});
+
+describe("Safari MediaRecorder MIME negotiation", () => {
+  it("pickRecorderMimeType probes isTypeSupported in preference order", () => {
+    const safariOnly = (m: string) => m === "audio/mp4";
+    expect(pickRecorderMimeType(safariOnly)).toBe("audio/mp4");
+    const chrome = (m: string) => m === "audio/webm;codecs=opus" || m === "audio/webm";
+    expect(pickRecorderMimeType(chrome)).toBe("audio/webm;codecs=opus");
+    expect(pickRecorderMimeType(() => false)).toBe("");
+    expect(pickRecorderMimeType(undefined, "Mozilla/5.0 Safari/605.1")).toBe("audio/mp4");
+    expect(pickRecorderMimeType(undefined, "Mozilla/5.0 Chrome/120 Safari/537")).toBe("");
+  });
+
+  it("inferAudioFileInfo maps mp4/aac->m4a, ogg, wav, webm and Safari-empty->m4a", () => {
+    expect(inferAudioFileInfo("audio/mp4")).toEqual({ ext: "m4a", type: "audio/mp4" });
+    expect(inferAudioFileInfo("audio/aac")).toEqual({ ext: "m4a", type: "audio/mp4" });
+    expect(inferAudioFileInfo("audio/ogg;codecs=opus")).toEqual({ ext: "ogg", type: "audio/ogg" });
+    expect(inferAudioFileInfo("audio/wav")).toEqual({ ext: "wav", type: "audio/wav" });
+    expect(inferAudioFileInfo("audio/webm")).toEqual({ ext: "webm", type: "audio/webm" });
+    expect(inferAudioFileInfo("", "Mozilla/5.0 Safari/605.1")).toEqual({ ext: "m4a", type: "audio/mp4" });
+    expect(inferAudioFileInfo("", "Mozilla/5.0 Chrome/120")).toEqual({ ext: "webm", type: "audio/webm" });
+  });
+
+  it("chunkBlobFromParts never yields an empty type and audioBlobFilename infers extension", () => {
+    const safariBlob = chunkBlobFromParts([new Blob(["x"])], "", "Mozilla/5.0 Safari/605.1");
+    expect(safariBlob.type).toBe("audio/mp4");
+    const webmBlob = chunkBlobFromParts([new Blob(["x"], { type: "audio/webm" })], "audio/webm;codecs=opus");
+    expect(webmBlob.type).toBe("audio/webm");
+    expect(audioBlobFilename(new Blob(["x"], { type: "audio/mp4" }), "chunk")).toBe("chunk.m4a");
+    expect(audioBlobFilename(new Blob(["x"], { type: "audio/ogg" }), "recording")).toBe("recording.ogg");
+  });
+
+  it("ChunkRecorder.stopAndFlush resolves only after the final chunk is delivered", async () => {    const chunks: Blob[] = [];
+    let fireStop: (() => void) | null = null;
+    class FakeRecorder {
+      state = "inactive";
+      mimeType = "audio/mp4";
+      ondataavailable: ((e: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: ((e: unknown) => void) | null = null;
+      static isTypeSupported(m: string) { return m === "audio/mp4"; }
+      start() { this.state = "recording"; this.ondataavailable?.({ data: new Blob(["audio"], { type: "audio/mp4" }) }); }
+      stop() {
+        this.state = "inactive";
+        // Async onstop like a real MediaRecorder: flush must wait for it.
+        fireStop = () => this.onstop?.();
+      }
+    }
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevMR = g.MediaRecorder;
+    const prevNav = g.navigator;
+    const prevWindow = g.window;
+    const track = { stop: vi.fn() };
+    const stream = { getTracks: () => [track] };
+    g.MediaRecorder = FakeRecorder;
+    Object.defineProperty(g, "navigator", {
+      value: { mediaDevices: { getUserMedia: async () => stream }, userAgent: "Mozilla/5.0 Safari/605.1" },
+      configurable: true,
+    });
+    // ChunkRecorder uses window.setTimeout for the chunk timer.
+    if (!g.window) Object.defineProperty(g, "window", { value: g, configurable: true });
+    try {
+      const rec = new ChunkRecorder((b) => chunks.push(b), () => undefined);
+      await rec.start();
+      expect(rec.listening).toBe(true);
+      let flushed = false;
+      const flushP = rec.stopAndFlush().then(() => { flushed = true; });
+      // Give microtasks a chance: flush must NOT resolve before onstop fires.
+      await new Promise((r) => setTimeout(r, 20));
+      expect(flushed).toBe(false);
+      expect(chunks).toHaveLength(0);
+      (fireStop as (() => void) | null)?.();
+      await flushP;
+      expect(flushed).toBe(true);
+      // Final chunk delivered BEFORE flush resolved (ordering guarantee for drain).
+      expect(chunks).toHaveLength(1);
+      expect(chunks[0].type).toBe("audio/mp4");
+    } finally {
+      g.MediaRecorder = prevMR;
+      if (prevNav) Object.defineProperty(g, "navigator", { value: prevNav, configurable: true });
+      if (!prevWindow) delete g.window;
+    }
+  });
+});
+
+describe("Dictation generation guard (RISK:4)", () => {
+  it("a late onend from a previous session cannot restart or re-notify the new session", async () => {
+    const instances: Array<{
+      start: () => void; stop: () => void;
+      onend: (() => void) | null; onerror: ((e: { error: string }) => void) | null;
+      onresult: unknown; lang: string; continuous: boolean; interimResults: boolean; starts: number;
+    }> = [];
+    class FakeRec {
+      lang = ""; continuous = false; interimResults = false;
+      onend: (() => void) | null = null;
+      onerror: ((e: { error: string }) => void) | null = null;
+      onresult: unknown = null;
+      starts = 0;
+      constructor() { instances.push(this); }
+      start() { this.starts++; }
+      stop() { /* late onend fired manually by the test */ }
+    }
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevWindow = g.window;
+    const prevNav = g.navigator;
+    Object.defineProperty(g, "window", {
+      value: { webkitSpeechRecognition: FakeRec }, configurable: true,
+    });
+    Object.defineProperty(g, "navigator", {
+      value: { language: "en-US", userAgent: "Safari" }, configurable: true,
+    });
+    try {
+      const stops: Array<string | undefined> = [];
+      const finals: string[] = [];
+      const dict = new Dictation((t) => finals.push(t), () => undefined, (err) => stops.push(err));
+      dict.start();
+      expect(instances).toHaveLength(1);
+      const first = instances[0];
+      // Stop session 1: stopAndFlush must settle via its own onend.
+      const flush = dict.stopAndFlush();
+      first.onend?.();
+      await flush;
+      expect(stops).toHaveLength(1);
+      // Start session 2 (new recognizer, generation bumped).
+      dict.start();
+      expect(instances).toHaveLength(2);
+      const second = instances[1];
+      expect(second.starts).toBe(1);
+      // Late onend/onerror from session 1 must be ignored entirely:
+      // no restart of session 2's recognizer, no second onStop.
+      first.onend?.();
+      first.onerror?.({ error: "not-allowed" });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(second.starts).toBe(1);
+      expect(stops).toHaveLength(1);
+      expect(dict.listening).toBe(true);
+      dict.stop();
+    } finally {
+      if (prevWindow) Object.defineProperty(g, "window", { value: prevWindow, configurable: true });
+      else delete g.window;
+      if (prevNav) Object.defineProperty(g, "navigator", { value: prevNav, configurable: true });
+    }
+  });
+});
+
+describe("pending-send queue legacy attempt tracking", () => {
+  function fakeStorage() {
+    const store = new Map<string, string>();
+    return {
+      store,
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+  }
+
+  it("legacy no-client_id entries increment attempts and are discarded at the cap", async () => {
+    const storage = fakeStorage();
+    // Legacy shape: single object, no client_id (the old `p === payload` bug).
+    storage.store.set("class_notes_pending_send", JSON.stringify({
+      class: "Bio", auto_sent: true, text: "legacy transcript", queued_at: "2026-01-05T09:00:00.000Z",
+    }));
+    const failing = vi.fn(async () => { throw new Error("down"); });
+    for (let i = 0; i < MAX_PENDING_SEND_ATTEMPTS - 1; i++) {
+      await retryPendingClassNotes(failing as never, storage);
+      const left = loadPendingClassNotes(storage);
+      expect(left).toHaveLength(1);
+      expect(left[0].attempts).toBe(i + 1);
+      expect(left[0].client_id).toBeUndefined();
+    }
+    await retryPendingClassNotes(failing as never, storage);
+    expect(loadPendingClassNotes(storage)).toEqual([]);
+  });
+
+  it("classifyTeacherClass dedupes universe by class name (no duplicate candidates)", () => {
+    let profiles: TeacherClassProfile[] = [];
+    profiles = updateTeacherClassProfile(profiles, {
+      className: "AP Bio", teacher: "Dr. Rivera", text: "mitosis chloroplast photosynthesis",
+      when: new Date(2026, 0, 5, 9),
+    });
+    const res = classifyTeacherClass({
+      text: "mitosis chloroplast photosynthesis",
+      profiles,
+      classes: ["AP Bio", "ap bio"],
+      courseContexts: [{ course: "AP Bio", teacher: "Dr. Rivera", current_unit: "Mitosis", syllabus: "mitosis chloroplast" }],
+      when: new Date(2026, 0, 12, 9),
+    });
+    const names = res.candidates.map((c) => c.className.toLowerCase());
+    expect(new Set(names).size).toBe(names.length);
+    expect(names.filter((n) => n === "ap bio")).toHaveLength(1);
   });
 });

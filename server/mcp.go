@@ -397,6 +397,18 @@ func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 	var out []byte
 	var rpcLabel string
 	var isInit bool
+	// Legacy SSE transport: validate the session BEFORE any RPC is handled, so a
+	// tool call on an unknown sessionId is never executed.
+	var legacySess *sseSession
+	if sid := r.URL.Query().Get("sessionId"); sid != "" {
+		s.sse.mu.Lock()
+		legacySess = s.sse.m[sid]
+		s.sse.mu.Unlock()
+		if legacySess == nil {
+			httpError(w, http.StatusNotFound, "unknown session")
+			return
+		}
+	}
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) > 0 && trimmed[0] == '[' {
 		var reqs []rpcRequest
@@ -444,14 +456,8 @@ func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if sid := r.URL.Query().Get("sessionId"); sid != "" { // legacy SSE transport
-		s.sse.mu.Lock()
-		sess := s.sse.m[sid]
-		s.sse.mu.Unlock()
-		if sess == nil {
-			httpError(w, http.StatusNotFound, "unknown session")
-			return
-		}
+	if sid := r.URL.Query().Get("sessionId"); sid != "" { // legacy SSE transport (validated above)
+		sess := legacySess
 		if out != nil {
 			select {
 			case sess.ch <- out:
@@ -536,15 +542,27 @@ func (s *Server) mcpSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRPC(rq rpcRequest) *rpcResponse {
-	isNotification := len(rq.ID) == 0 || string(rq.ID) == "null"
+	// Only an omitted id is a notification. An explicit id of null is a request
+	// and must be answered (with id null).
+	isNotification := len(rq.ID) == 0
+	replyID := rq.ID
+	if len(replyID) == 0 {
+		replyID = json.RawMessage("null")
+	}
 	reply := func(result any, err *rpcError) *rpcResponse {
 		if isNotification {
 			return nil
 		}
-		return &rpcResponse{JSONRPC: "2.0", ID: rq.ID, Result: result, Error: err}
+		return &rpcResponse{JSONRPC: "2.0", ID: replyID, Result: result, Error: err}
 	}
 	if rq.JSONRPC != "2.0" {
-		return reply(nil, &rpcError{-32600, "invalid request: jsonrpc must be 2.0"})
+		err := &rpcError{-32600, "invalid request: jsonrpc must be 2.0"}
+		// A malformed non-notification must always get a -32600 response, even
+		// when its id was omitted (reply would otherwise be nil).
+		if isNotification && !strings.HasPrefix(rq.Method, "notifications/") {
+			return &rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: err}
+		}
+		return reply(nil, err)
 	}
 	switch rq.Method {
 	case "initialize":
@@ -683,7 +701,10 @@ func (s *Server) callTool(name string, raw json.RawMessage) (map[string]any, err
 		defer cancel()
 		return s.canvasExplore(ctx, a)
 	case "list_inbox":
-		var a struct{ Status, Source string }
+		var a struct {
+			Status string `json:"status"`
+			Source string `json:"source"`
+		}
 		if err := json.Unmarshal(raw, &a); err != nil {
 			return nil, err
 		}
@@ -709,7 +730,13 @@ func (s *Server) callTool(name string, raw json.RawMessage) (map[string]any, err
 		}
 		return map[string]any{"inbox": items, "pending_drafts": drafts, "integrations": s.integ().Status()}, nil
 	case "draft_email":
-		var a struct{ To, Subject, Body, Reason, InboxID string }
+		var a struct {
+			To      string `json:"to"`
+			Subject string `json:"subject"`
+			Body    string `json:"body"`
+			Reason  string `json:"reason"`
+			InboxID string `json:"inbox_id"`
+		}
 		if err := json.Unmarshal(raw, &a); err != nil {
 			return nil, err
 		}
@@ -1119,11 +1146,11 @@ func (s *Server) resolveTime(date, v string) (string, error) {
 	if date == "" {
 		date = s.now().Format(dateLayout)
 	}
-	if hm(v) <= 0 && v != "00:00" {
+	t, err := time.Parse("15:04", v)
+	if err != nil {
 		return "", fmt.Errorf("time must be HH:MM")
 	}
-	m := hm(v)
-	return fmt.Sprintf("%sT%02d:%02d", date, m/60, m%60), nil
+	return fmt.Sprintf("%sT%02d:%02d", date, t.Hour(), t.Minute()), nil
 }
 
 func (s *Server) toolEvent(a eventArgs) (map[string]any, error) {
@@ -1209,6 +1236,15 @@ func freezeSubtimers(subs []Subtimer, now time.Time) []Subtimer {
 }
 
 func (s *Server) toolTimer(a timerArgs) (map[string]any, error) {
+	if a.Minutes != nil && (*a.Minutes <= 0 || *a.Minutes > 480) {
+		return nil, fmt.Errorf("minutes must be > 0 and <= 480")
+	}
+	if a.ActualMin != nil && (*a.ActualMin < 0 || *a.ActualMin > 480) {
+		return nil, fmt.Errorf("actual_minutes must be 0..480")
+	}
+	if a.Action == "complete" && a.Energy != "" && a.Energy != "high" && a.Energy != "med" && a.Energy != "low" {
+		return nil, fmt.Errorf("energy must be high, med, or low")
+	}
 	now := s.now()
 	var out map[string]any
 	_, _, err := s.store.Update(func(st *State) error {
@@ -1541,9 +1577,20 @@ func (s *Server) toolManageBlock(a blockArgs) (map[string]any, error) {
 				}
 				ne = parsedEnd
 			}
-			b.Date = a.Date
-			b.Start = ns.Format(localLayout)
-			b.End = ne.Format(localLayout)
+			// Validate the moved block before mutating it, so an invalid move
+			// leaves the original block untouched instead of committing it and
+			// only warning afterwards.
+			candidate := *b
+			candidate.Date = a.Date
+			candidate.Start = ns.Format(localLayout)
+			candidate.End = ne.Format(localLayout)
+			candidate.Locked = true
+			if err := ValidateBlock(st.Rules, st.Events, candidate, s.loc); err != nil {
+				return fmt.Errorf("invalid move: %w", err)
+			}
+			b.Date = candidate.Date
+			b.Start = candidate.Start
+			b.End = candidate.End
 			b.Locked = true
 			clearHiddenHoldsOver(st, b.Start, b.End, s.loc)
 		default:
@@ -1598,6 +1645,9 @@ func (s *Server) toolSetBucket(key string, targetHours, load *float64) (map[stri
 }
 
 func (s *Server) toolCheckIn(mood float64, note string) (map[string]any, error) {
+	if !(mood >= 1 && mood <= 5) {
+		return nil, fmt.Errorf("mood must be 1-5")
+	}
 	m := int(mood + 0.5)
 	if m < 1 || m > 5 {
 		return nil, fmt.Errorf("mood must be 1-5")

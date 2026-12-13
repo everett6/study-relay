@@ -65,7 +65,7 @@ export function isPianoItem(item: { title: string; course?: string }): boolean {
 
 const DO_TODAY_RE = /\b(need\s+to\s+do|must\s+do|have\s+to\s+do|do\s+(?:this|it)|finish)\s+(?:this\s+|it\s+)?(?:today|tonight)\b/i;
 
-export function isDoTodayTask(t: Pick<Task, "do_today" | "due_at" | "title" | "description" | "priority">, now: Date): boolean {
+export function isDoTodayTask(t: Pick<Task, "do_today" | "do_today_date" | "due_at" | "title" | "description" | "priority">, now: Date): boolean {
   const todayStr = fmtDate(now);
   // Explicit "need to do today" phrasing always counts (even for a future-due task the
   // student just phrased that way); low priority only suppresses the due-today shortcut below.
@@ -75,11 +75,18 @@ export function isDoTodayTask(t: Pick<Task, "do_today" | "due_at" | "title" | "d
     const dueDay = fmtDate(parseLocal(t.due_at));
     if (dueDay < todayStr) return true; // overdue
     if (dueDay === todayStr) return t.priority !== "low";
-    // Future due date: a stale do_today flag (auto-set on an earlier day, or left over
-    // after the due date moved out) must NOT force the task onto today. Only an
-    // explicit pin on a task with no due date (below) still forces today.
+    // Future due date: a stale DATED pin (do_today_date in the past) must NOT force the task
+    // onto today. An undated legacy do_today flag still counts (it is how older documents
+    // record an explicit pin), as does a pin dated today.
+    if (t.do_today && t.do_today_date && t.do_today_date < todayStr) return false;
+    if (t.do_today && t.do_today_date === todayStr) return true;
+    if (t.do_today && !t.do_today_date) return true;
     return false;
   }
+  // Undated pin: expires once its pin date is in the past, so yesterday's "do today"
+  // doesn't keep forcing the task onto every later day. A pin dated today (or a future
+  // pin date, or an undated legacy pin) still counts.
+  if (t.do_today_date && t.do_today_date < todayStr) return false;
   return !!t.do_today;
 }
 
@@ -166,8 +173,19 @@ export function dinnerStart(r: Rules, d0: Date, events: CalEvent[]): number {
   const len = r.dinner_min, want = hm(r.dinner_start);
   const span = (ev: CalEvent) => [(parseLocal(ev.start).getTime() - d0.getTime()) / 60000, (parseLocal(ev.end).getTime() - d0.getTime()) / 60000];
   const live = events.filter((ev) => !ev.deleted_at && !isPianoItem(ev) && !isHiddenHold(ev));
-  if (live.some((ev) => { const [a, b] = span(ev); return a < want + len && b > want && (ev.kind !== "blackout" || /\b(dinner|supper)\b/i.test(ev.title)); })) return want;
-  const busy = live.filter((ev) => ev.kind === "blackout").map(span).filter(([a, b]) => b > 0 && a < 24 * 60);
+  // Only an event whose title says it IS a meal (dinner/lunch/meal/banquet/supper) overlapping
+  // the usual slot may be the meal itself: keep dinner put. Any other evening event (game,
+  // concert...) overlapping dinner pushes dinner around it via the busy run below.
+  if (live.some((ev) => { const [a, b] = span(ev); return a < want + len && b > want && /\b(dinner|lunch|meal|banquet|supper)\b/i.test(ev.title); })) return want;
+  // Busy run = blackouts plus evening events (their prep span counts too: dinner must not
+  // land inside the get-ready window either). Events explicitly about a meal are excluded
+  // above; a meal-titled event elsewhere is still real busy time.
+  const busy = live.filter((ev) => ev.kind === "blackout" || ev.kind === "event").flatMap((ev) => {
+    const [a, b] = span(ev);
+    const spans: [number, number][] = [[a, b]];
+    if (ev.kind === "event" && r.event_prep_min > 0) spans.push([a - r.event_prep_min, a]);
+    return spans;
+  }).filter(([a, b]) => b > 0 && a < 24 * 60);
   const hits = (s: number, e: number) => busy.some(([a, b]) => a < e && b > s);
   const first = busy.filter(([a, b]) => a < want + len && b > want);
   if (len <= 0 || !first.length) return want;
@@ -222,7 +240,15 @@ export function studyWindow(r: Rules, day: Date): [Date, Date] {
 
 function quietRanges(r: Rules, day: Date): [Date, Date][] {
   const list = r.quiet_by_day?.[String(isoDow(day))] ?? (isSchoolDay(r, day) ? r.quiet_weekday : r.quiet_weekend);
-  return list.map((x) => { const [a, b] = x.split("-"); return [atMin(day, hm(a)), atMin(day, hm(b))] as [Date, Date]; });
+  const out: [Date, Date][] = [];
+  for (const x of list ?? []) {
+    if (typeof x !== "string" || !x.trim()) continue; // empty/malformed entries must not become NaN ranges
+    const [a, b] = x.split("-");
+    if (!a || !b || !/^\d{1,2}:\d{2}$/.test(a.trim()) || !/^\d{1,2}:\d{2}$/.test(b.trim())) continue;
+    const s = atMin(day, hm(a)), e = atMin(day, hm(b));
+    if (Number.isFinite(s.getTime()) && Number.isFinite(e.getTime()) && e > s) out.push([s, e]);
+  }
+  return out;
 }
 
 export function freeIntervals(r: Rules, day: Date, events: CalEvent[], busy: [Date, Date][], now?: Date,
@@ -398,6 +424,9 @@ export function plan(state: State, now: Date,
   const kept = state.blocks.filter((b) => !b.deleted_at && !(b.task_id && pianoTaskIds.has(b.task_id)) && !staleHold(b)
     && (b.status === "done" || b.locked || parseLocal(b.start) < now));
   const futureLocked = kept.filter((b) => b.status === "planned" && b.locked && parseLocal(b.start) >= now);
+  // A block already under way (started, not yet ended) is kept time too: credit its remaining
+  // minutes toward the task/bucket so replan doesn't double-schedule the same work later today.
+  const inProgress = kept.filter((b) => b.status === "planned" && parseLocal(b.start) < now && parseLocal(b.end) > now);
   const busy = new Map<string, [Date, Date][]>();
   const lockedTask = new Map<string, number>();
   const lockedBucketWeek = new Map<string, number>();
@@ -430,6 +459,15 @@ export function plan(state: State, now: Date,
     (busy.get(b.date) ?? busy.set(b.date, []).get(b.date)!).push([new Date(s.getTime() - brkMs), new Date(e.getTime() + brkMs)]);
     if (b.task_id) lockedTask.set(b.task_id, (lockedTask.get(b.task_id) ?? 0) + minutesBetween(s, e));
     else { const k = `${reviewKey(b.title) ?? b.bucket}|${isoWeek(s)}`; lockedBucketWeek.set(k, (lockedBucketWeek.get(k) ?? 0) + minutesBetween(s, e)); }
+  }
+  // In-progress blocks: credit the minutes still to run (now..end) so the task/bucket isn't
+  // planned again for the same minutes. Their full span is already in `busy` above.
+  for (const b of inProgress) {
+    const s = parseLocal(b.start), e = parseLocal(b.end);
+    const remaining = minutesBetween(now, e);
+    if (remaining <= 0) continue;
+    if (b.task_id) lockedTask.set(b.task_id, (lockedTask.get(b.task_id) ?? 0) + remaining);
+    else { const k = `${reviewKey(b.title) ?? b.bucket}|${isoWeek(s)}`; lockedBucketWeek.set(k, (lockedBucketWeek.get(k) ?? 0) + remaining); }
   }
   // review time already done this week counts toward that week's review target
   for (const b of kept) {
@@ -506,6 +544,13 @@ export function plan(state: State, now: Date,
     if (b.status !== "done" && !b.locked) continue;
     const start = parseLocal(b.start), end = parseLocal(b.end), day = fmtDate(start);
     if (dayKeys.includes(day)) tier1Day.set(day, (tier1Day.get(day) ?? 0) + minutesBetween(start, end));
+  }
+  // In-progress (unlocked) blocks count toward today's study load too, or tier1Day
+  // undercounts today and the planner piles duplicate work on top of the running block.
+  for (const b of inProgress) {
+    if (b.locked) continue; // already counted above
+    const day = fmtDate(parseLocal(b.start));
+    if (dayKeys.includes(day)) tier1Day.set(day, (tier1Day.get(day) ?? 0) + minutesBetween(parseLocal(b.start), parseLocal(b.end)));
   }
   const between = (a: Date, b: Date) => dayKeys.filter((_k, i) => days[i] >= startOfDay(a) && days[i] <= startOfDay(b));
 
@@ -624,7 +669,15 @@ export function plan(state: State, now: Date,
       }
       if (!got) return false;
       const dur = minutesBetween(got.s, got.e);
-      if (dur < c) chunks.unshift(c - dur);
+      // A partial take leaves a remainder: only re-queue it when it's a usable block.
+      // A < min_block_min sliver is dropped (reported via unplaced/shortfall by callers
+      // that track it) instead of being unshifted back as an awkward micro-chunk that
+      // then fails every pool take and distorts AIME spacing.
+      if (dur < c) {
+        const rem = c - dur;
+        if (rem >= r.min_block_min) chunks.unshift(rem);
+        else unplaced += rem;
+      }
       const d = fmtDate(got.s);
       tier1Day.set(d, (tier1Day.get(d) ?? 0) + dur);
       taskDay.set(`${t.id}|${d}`, (taskDay.get(`${t.id}|${d}`) ?? 0) + dur);
@@ -658,7 +711,11 @@ export function plan(state: State, now: Date,
         const got = softPool.take([todayStr], c, deadline, null, false, undefined, false);
         if (!got) { unplaced += c; continue; }
         const dur = minutesBetween(got.s, got.e);
-        if (dur < c) remChunks.unshift(c - dur);
+        if (dur < c) {
+          const rem = c - dur;
+          if (rem >= r.min_block_min) remChunks.unshift(rem);
+          else unplaced += rem;
+        }
         tier1Day.set(todayStr, (tier1Day.get(todayStr) ?? 0) + dur);
         taskDay.set(`${t.id}|${todayStr}`, (taskDay.get(`${t.id}|${todayStr}`) ?? 0) + dur);
         if (isAimeTask) {
@@ -724,6 +781,28 @@ export function plan(state: State, now: Date,
     const mon = mondayOf(wdays[0]);
     const all = Array.from({ length: 7 }, (_, i) => addDays(mon, i));
     const caps = new Map<string, number>();
+    // Window-filtered capacity per day+window: a goal restricted to afternoon/evening must
+    // not be assigned to a day whose only free time is in the morning.
+    const winCaps = new Map<string, number>();
+    const winCap = (k: string, wins?: ("morning" | "afternoon" | "evening")[]) => {
+      if (!wins?.length) return caps.get(k) ?? 0;
+      const key = `${k}|${wins.join(",")}`;
+      let v = winCaps.get(key);
+      if (v == null) {
+        const d = parseLocal(`${k}T12:00:00`);
+        const ivs = d < today ? [] : byDay.has(k) ? byDay.get(k)!
+          : freeIntervals(r, d, state.events, pianoBusySpans(r, state.events, state.blocks, pianoTaskIds, d), undefined, { includePiano: true });
+        v = 0;
+        for (const iv of ivs) for (const w of wins) {
+          const [from, to] = WINDOW[w];
+          const s = Math.max(iv.s.getTime(), atMin(d, from).getTime());
+          const e = Math.min(iv.e.getTime(), atMin(d, to).getTime());
+          if (e > s) v += Math.round((e - s) / 60000);
+        }
+        winCaps.set(key, v);
+      }
+      return v;
+    };
     for (const d of all) {
       const k = fmtDate(d);
       caps.set(k, d < today ? 0 : byDay.has(k) ? pool.capacity(k)
@@ -767,8 +846,10 @@ export function plan(state: State, now: Date,
       (queue.get(k) ?? queue.set(k, []).get(k)!).push(...ses.cs.map((c) => ({ b: ses.b, c })));
     };
     const pickDay = (ses: (typeof sessions)[number], pass: number) => {
+      const wins = r.goal_windows?.[ses.b.key];
       const fits = (k: string) => {
-        if (usedTime.get(k)! + span(ses) > caps.get(k)! || study(ses) > capLeft(k, ses.b.key)) return false;
+        // Capacity must be measured inside the goal's allowed windows, not the whole day.
+        if (usedTime.get(k)! + span(ses) > winCap(k, wins) || study(ses) > capLeft(k, ses.b.key)) return false;
         const dow = isoDow(parseLocal(`${k}T12:00:00`));
         // On Thursday (or any day shared by Physics + Project in goal_days), split pass 1 evenly so both goals get room.
         if (pass === 1 && dow === 4 && (r.goal_days?.PHYSICS?.includes(4) ?? false) && (r.goal_days?.RESEARCH?.includes(4) ?? false)
@@ -816,7 +897,7 @@ export function plan(state: State, now: Date,
       const fromQueue = new Set(queued);
       const items = carry.concat(queued);
       carry = [];
-      if (!byDay.has(k)) continue;
+      if (!byDay.has(k)) { carry = items; continue; } // out-of-horizon day: keep the work, don't drop it
       // One subject at a time (its blocks back to back): reviews first, then hardest goal.
       // The day already holds only a few subjects and fits the daily cap (assigned above).
       const grouped = new Map<string, typeof items>();
@@ -844,9 +925,12 @@ export function plan(state: State, now: Date,
           if (roomToday < r.min_block_min) break;
           // Prefer an in-goal-window slot; only if none fits today, take the day's slot
           // (carry-over is already past its queued day, so don't lose it entirely) — but
-          // never on a disallowed goal day (guarded above).
-          const got = pool.take([k], Math.min(left, roomToday), null, b.load >= 4, !!opts.pace, r.goal_windows?.[b.key])
-            ?? pool.take([k], Math.min(left, roomToday), null, b.load >= 4, !!opts.pace, undefined);
+          // never on a disallowed goal day (guarded above). Queued-for-today items keep
+          // their goal windows strictly: falling back to any window would put e.g. AIME
+          // in the morning just because the afternoon is full.
+          const goalWins = r.goal_windows?.[b.key];
+          const got = pool.take([k], Math.min(left, roomToday), null, b.load >= 4, !!opts.pace, goalWins)
+            ?? (fromQueue.has(item) ? null : pool.take([k], Math.min(left, roomToday), null, b.load >= 4, !!opts.pace, undefined));
           if (!got) break;
           const placed = minutesBetween(got.s, got.e);
           left -= placed;
@@ -907,10 +991,7 @@ export function scheduleQuality(state: State, blocks: Block[], now: Date): Sched
   const byDay = new Map<string, number>();
   for (const b of planned) byDay.set(b.date, (byDay.get(b.date) ?? 0) + minutesBetween(parseLocal(b.start), parseLocal(b.end)));
   // quiet ranges per day, for the peak-hours check
-  const quietFor = (day: Date): [Date, Date][] => {
-    const list = state.rules.quiet_by_day?.[String(isoDow(day))] ?? (isSchoolDay(state.rules, day) ? state.rules.quiet_weekday : state.rules.quiet_weekend);
-    return list.map((x) => { const [a, c] = x.split("-"); return [atMin(day, hm(a)), atMin(day, hm(c))] as [Date, Date]; });
-  };
+  const quietFor = (day: Date): [Date, Date][] => quietRanges(state.rules, day);
   let runMin = 0, runTitle = "";
   for (let i = 0; i < planned.length; i++) {
     const b = planned[i];

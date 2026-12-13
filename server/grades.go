@@ -84,9 +84,13 @@ func recordGrades(list []CourseGrade, fresh []gradeIn, now time.Time) []CourseGr
 		}
 		g := &out[i]
 		g.History = append([]GradePoint(nil), g.History...)
-		g.Grade, g.Updated = f.Grade, now.Format(localLayout)
+		g.Updated = now.Format(localLayout)
+		if f.Grade != nil {
+			g.Grade = f.Grade
+		}
 		if f.Score == nil {
-			g.Score = nil
+			// Canvas temporarily omitting a score must not wipe the last known
+			// score/history (gradeTrend/gradeFocus would lose the trend).
 			continue
 		}
 		v := round1(*f.Score)
@@ -114,9 +118,8 @@ func gradeTrend(g CourseGrade, now time.Time) (float64, bool) {
 			return round1(*g.Score - h.Score), true
 		}
 	}
-	if n := len(g.History); n > 1 {
-		return round1(*g.Score - g.History[n-2].Score), true
-	}
+	// No point inside the 21d window: no trend (a 1-day-ago fallback would be
+	// mislabelled trend_2wk).
 	return 0, false
 }
 

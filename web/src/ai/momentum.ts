@@ -100,7 +100,7 @@ export function reconcile(state: State, now: Date): { changed: number; missed: B
   const used = new Set<string>();
   let changed = 0;
   for (const b of state.blocks) {
-    if (b.status !== "planned") continue;
+    if (b.status !== "planned" || b.deleted_at) continue;
     if (parseLocal(b.end).getTime() + GRACE_MIN * 60000 > now.getTime()) continue;
     const s = sessionCovers(b, state.sessions, used);
     if (s) {
@@ -122,6 +122,10 @@ export function reconcile(state: State, now: Date): { changed: number; missed: B
 /** Record a finished Study Mode session against the baseline. */
 export function recordSession(state: State, now: Date, s: { blockId?: string; planned: number; actual: number; energy?: string }): void {
   const m = state.momentum ?? emptyMomentum(now);
+  // Unlinked timer sessions have no key to dedupe on: recording the same finish twice
+  // (e.g. a retry) would double-count it, so an identical recent unlinked hit is skipped.
+  if (!s.blockId && m.events.some((e) => !e.key && e.kind === (s.actual >= 0.8 * s.planned ? "hit" : "partial")
+    && e.minutes === s.actual && Math.abs(parseLocal(e.at).getTime() - now.getTime()) < 60000)) return;
   if (s.blockId && m.events.some((e) => e.key === s.blockId)) return;
   m.events.push({ at: fmtLocal(now), kind: s.actual >= 0.8 * s.planned ? "hit" : "partial", minutes: s.actual,
     key: s.blockId, energy: (s.energy && ENERGY[s.energy] !== undefined ? s.energy : undefined) as MomentumEvent["energy"] });

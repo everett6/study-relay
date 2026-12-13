@@ -121,6 +121,15 @@ func (s *Server) updateWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+// preRenderedWorksheet carries render results computed outside store.mu into
+// the locked merge in createOrUpdateWorksheet.
+type preRenderedWorksheet struct {
+	id                     string
+	primary                string
+	hasPDF, hasMD, hasHTML bool
+	sizes                  map[string]int64
+}
+
 // createOrUpdateWorksheet is the shared create/update path for HTTP and MCP.
 func (s *Server) createOrUpdateWorksheet(ctx context.Context, in CreateWorksheetInput, isUpdate bool) (map[string]any, error) {
 	title := strings.TrimSpace(in.Title)
@@ -130,6 +139,45 @@ func (s *Server) createOrUpdateWorksheet(ctx context.Context, in CreateWorksheet
 	push := in.PushToDrive == nil || *in.PushToDrive
 	var id, taskID string
 	var created bool
+	var preRendered *preRenderedWorksheet
+	// Render (CPU) + vault writes (disk I/O) BEFORE the store lock, mirroring
+	// uploadWorksheetHTTP: store.mu must not be held across PDF rendering.
+	// The preview mirrors the merge rules below; flags are re-applied inside
+	// Update from these precomputed results.
+	{
+		preview := Worksheet{Title: title, Course: in.Course, Track: in.Track, Subtitle: in.Subtitle, Format: in.Format, Content: in.Content, Problems: in.Problems}
+		if isUpdate && in.ID != "" {
+			if _, cur, gerr := s.store.Get(); gerr == nil {
+				if ew := worksheetByID(cur, in.ID); ew != nil {
+					preview.HasPDF, preview.HasMD, preview.HasHTML = ew.HasPDF, ew.HasMD, ew.HasHTML
+					preview.LocalExt = ew.LocalExt
+					preview.MimeType = ew.MimeType
+					if in.Content == "" && in.Problems == nil {
+						preview.Content, preview.Problems = ew.Content, ew.Problems
+						if preview.Format == "" {
+							preview.Format = ew.Format
+						}
+					}
+				}
+			}
+		}
+		if in.Content != "" || in.Problems != nil {
+			preview.MimeType, preview.LocalExt = "", ""
+		}
+		preview.ID = strings.TrimSpace(in.ID)
+		if preview.ID == "" {
+			preview.ID = "ws-" + s.newID()
+		}
+		files, primary, hasPDF, hasMD, hasHTML := renderWorksheetFiles(&preview)
+		if len(files) > 0 {
+			sizes, werr := s.writeWorksheetFiles(preview.ID, files)
+			if werr != nil {
+				return nil, werr
+			}
+			// Stash for the locked merge below via closure variables.
+			preRendered = &preRenderedWorksheet{id: preview.ID, primary: primary, hasPDF: hasPDF, hasMD: hasMD, hasHTML: hasHTML, sizes: sizes}
+		}
+	}
 	_, _, err := s.store.Update(func(st *State) error {
 		var w *Worksheet
 		if isUpdate && in.ID != "" {
@@ -138,6 +186,9 @@ func (s *Server) createOrUpdateWorksheet(ctx context.Context, in CreateWorksheet
 		created = w == nil
 		if created {
 			id := strings.TrimSpace(in.ID)
+			if preRendered != nil && preRendered.id != "" {
+				id = preRendered.id // vault files were written under the preview id
+			}
 			if id == "" {
 				id = "ws-" + s.newID()
 			}
@@ -182,7 +233,9 @@ func (s *Server) createOrUpdateWorksheet(ctx context.Context, in CreateWorksheet
 		}
 		w.UpdatedAt = s.now().Format(localLayout)
 
-		if _, _, err := s.renderWorksheetLocked(w); err != nil {
+		if preRendered != nil {
+			applyRenderedFlags(w, preRendered.primary, preRendered.hasPDF, preRendered.hasMD, preRendered.hasHTML, preRendered.sizes)
+		} else if _, _, err := s.renderWorksheetLocked(w); err != nil {
 			return err
 		}
 		id = w.ID
@@ -233,6 +286,7 @@ func (s *Server) uploadWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "upload must be under 20 MB")
 		return
 	}
+	defer r.MultipartForm.RemoveAll()
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
 		httpError(w, http.StatusBadRequest, "file field is required")
@@ -251,13 +305,26 @@ func (s *Server) uploadWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 	if f := strings.TrimSpace(r.FormValue("format")); f != "" {
 		ext = worksheetExt(f)
 	}
+	// Write the vault file BEFORE taking the store lock (20 MB of disk I/O
+	// must not block every Get/Put). The id is minted here when creating.
+	vaultID := id
+	if vaultID == "" {
+		vaultID = "ws-" + s.newID()
+	}
+	if v, verr := s.worksheetVault(); verr != nil {
+		httpError(w, http.StatusBadRequest, verr.Error())
+		return
+	} else if _, _, verr := v.WriteFile(vaultID, ext, data); verr != nil {
+		httpError(w, http.StatusBadRequest, verr.Error())
+		return
+	}
 	_, _, err = s.store.Update(func(st *State) error {
 		var w *Worksheet
 		if id != "" {
 			w = worksheetByID(st, id)
 		}
 		if w == nil {
-			w = &Worksheet{ID: "ws-" + s.newID(), CreatedAt: s.now().Format(localLayout)}
+			w = &Worksheet{ID: vaultID, CreatedAt: s.now().Format(localLayout)}
 			st.Worksheets = append(st.Worksheets, *w)
 			w = &st.Worksheets[len(st.Worksheets)-1]
 		}
@@ -277,13 +344,6 @@ func (s *Server) uploadWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 		w.UpdatedAt = s.now().Format(localLayout)
 		w.DownloadURL = "/api/worksheets/" + w.ID + "/download?format=" + strings.TrimPrefix(ext, ".")
 		setFormatFlags(w, ext)
-		v, err := s.worksheetVault()
-		if err != nil {
-			return err
-		}
-		if _, _, err := v.WriteFile(w.ID, ext, data); err != nil {
-			return err
-		}
 		id = w.ID
 		return nil
 	})
@@ -532,7 +592,9 @@ func (s *Server) addFolderHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Sync straight away when the folder is readable.
 	if s.driveConfig().Status().Read {
-		_, _ = s.syncDriveAll(r.Context())
+		cctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+		_, _ = s.syncDriveAll(cctx)
+		cancel()
 	}
 	_, st, _ := s.store.Get()
 	if st != nil {

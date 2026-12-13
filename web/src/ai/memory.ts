@@ -54,7 +54,7 @@ export function addNote(notes: AINote[] | undefined, n: Omit<AINote, "id" | "dat
 export function removeNote(notes: AINote[] | undefined, words: string): { notes: AINote[]; removed: AINote[] } {
   const w = norm(words);
   const has = (hay: string, needle: string) => !!needle && ` ${hay} `.includes(` ${needle} `);
-  const hit = (x: AINote) => w.length >= 2 && (norm(x.term ?? "") === w || (w.length >= 3 && has(norm(x.text), w)) || (w.length > 6 && has(w, norm(x.text))));
+  const hit = (x: AINote) => !!w && (norm(x.term ?? "") === w || (w.length >= 3 && has(norm(x.text), w)) || (w.length > 6 && has(w, norm(x.text))));
   const list = notes ?? [];
   return { notes: list.filter((x) => !hit(x)), removed: list.filter(hit) };
 }
@@ -149,17 +149,17 @@ export function autoLesson(prevAsk: string, prevDid: string, correction: string)
 /** What a reply claims was done, and which tools would have done it. */
 const CLAIMS: { label: string; said: RegExp; tools: ToolName[] }[] = [
   { label: "saved it to memory", said: /\b(saved|stored|noted|added|put|wrote)\b[^.!?\n]{0,40}\b(memory|remember|notes?)\b|\bi'?ll remember\b|\b(remembered|noted)\b(?!\s+that you)/i,
-    tools: ["remember", "save_goal", "set_goal_days", "set_habit", "set_schedule", "set_grade_target"] },
+    tools: ["remember", "save_goal", "set_goal_days", "set_habit", "set_schedule", "set_grade_target", "add_exam", "set_priority", "add_task", "break_down_goal", "mark_done"] },
   { label: "put it on the calendar", said: /\b(put|placed|added|scheduled|booked|slotted|blocked)\b[^.!?\n]{0,60}\b(calendar|schedule|tomorrow|tonight|today|monday|tuesday|wednesday|thursday|friday|saturday|sunday|block|session)\b/i,
-    tools: ["plan_work", "schedule_task", "move_block", "add_event", "block_time", "set_habit", "focus_day", "add_exam", "preclear_task", "order_blocks", "keep_block", "add_block", "edit_block", "shift_day"] },
+    tools: ["plan_work", "schedule_task", "move_block", "add_event", "block_time", "set_habit", "focus_day", "add_exam", "preclear_task", "order_blocks", "keep_block", "add_block", "edit_block", "shift_day", "add_task", "break_down_goal", "mark_done", "set_priority"] },
   { label: "set it up every day", said: /\b(every ?day|daily|each day)\b[^.!?\n]{0,30}\b(added|set|now|scheduled|saved)\b|\b(added|set|scheduled|saved)\b[^.!?\n]{0,50}\b(every ?day|daily|each day)\b/i,
     tools: ["set_habit", "block_time", "set_goal_days", "set_schedule", "set_workload"] },
   { label: "kept a goal out of a time of day", said: /\b(keep|kept|no|out of|away from|not)\b[^.!?\n]{0,30}\b(morning|afternoon|evening|early slots?)\b/i,
-    tools: ["set_goal_days", "remember", "save_goal", "move_block", "edit_block", "set_schedule"] },
+    tools: ["set_goal_days", "remember", "save_goal", "move_block", "edit_block", "set_schedule", "cancel_study", "block_time", "clear_day", "plan_work"] },
   { label: "removed it", said: /\b(removed|deleted|dropped|cleared|cancel+ed|took (it )?off)\b/i,
-    tools: ["remove_block", "delete_task", "delete_event", "clear_day", "cancel_study", "days_off", "set_habit", "remember", "remove_goal", "triage_inbox", "set_schedule"] },
+    tools: ["remove_block", "delete_task", "delete_event", "clear_day", "cancel_study", "days_off", "set_habit", "remember", "remove_goal", "triage_inbox", "set_schedule", "add_exam", "set_priority", "add_task", "break_down_goal", "mark_done"] },
   { label: "moved it", said: /\b(moved|shifted|pushed (it|them|back|everything|your)|rescheduled|bumped)\b/i,
-    tools: ["move_block", "edit_block", "shift_day", "order_blocks", "block_time", "add_event", "set_due", "set_schedule", "plan_work", "schedule_task", "focus_day", "days_off", "preclear_task", "set_goal_days", "set_habit", "cancel_study", "remove_block", "clear_day", "undo_last", "add_block", "delete_event"] },
+    tools: ["move_block", "edit_block", "shift_day", "order_blocks", "block_time", "add_event", "set_due", "set_schedule", "plan_work", "schedule_task", "focus_day", "days_off", "preclear_task", "set_goal_days", "set_habit", "cancel_study", "remove_block", "clear_day", "undo_last", "add_block", "delete_event", "add_exam", "set_priority", "add_task", "break_down_goal", "mark_done"] },
   { label: "renamed it", said: /\b(renamed|changed (the|its|that) (name|title)|(is|it'?s) now (called|named))\b/i, tools: ["edit_block", "edit_task", "undo_last"] },
 ];
 
@@ -178,7 +178,8 @@ export function ungroundedClaims(reply: string, tools: string[]): string[] {
 
 // ------------------------------------------------------------------ call repair
 
-const DAY_WORD = /\b(today|tonight|tomorrow|tmr|tmrw|this (morning|afternoon|evening)|on (mon|tue|wed|thu|fri|sat|sun)[a-z]*|(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?|\d{4}-\d{2}-\d{2}|calend[ae]r|schedule|block|session)\b/i;
+const DAY_WORD = /\b(today|tonight|tomorrow|tmr|tmrw|this (morning|afternoon|evening)|on (mon|tue|wed|thu|fri|sat|sun)[a-z]*|(mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?|sun)(day)?|\d{4}-\d{2}-\d{2}|calend[ae]r|block|session)\b(?!\s+schedule\b)|\bweekly schedule\b/i;
+const splitRepairClauses = (text: string): string[] => text.split(/[;,]|\.\s+|\s+and\s+|\s+then\s+/i).map((s) => s.trim()).filter(Boolean);
 const WEEKLY_WORD = /\b(per week|a week|each week|every week|weekly (goal|target|hours)|hours? (a|per) week|target)\b/i;
 
 /** Fix the model's most common wrong turn before it runs: a weekly-hours goal used for a session on
@@ -187,7 +188,15 @@ export function repairCalls(text: string, calls: ToolCall[], now: Date, state: P
   const fixed: string[] = [];
   calls = calls.map((c) => oneDayOnly(text, c, now, fixed));
   const goals = calls.filter((c) => c.tool === "set_bucket_target");
-  if (!goals.length || !DAY_WORD.test(text) || WEEKLY_WORD.test(text)) return { calls, fixed };
+  // A weekly-hours goal is only wrong when THIS goal's clause has a day but no weekly-hours
+  // wording; another clause mentioning "per week" must not shield a dated misroute (and vice versa).
+  const goalClauses = splitRepairClauses(text);
+  const misrouted = goals.some((c) => {
+    const b = String(c.args.bucket ?? "").toLowerCase();
+    const clause = goalClauses.find((cl) => !b || cl.toLowerCase().includes(b)) ?? text;
+    return DAY_WORD.test(clause) && !WEEKLY_WORD.test(clause) && !/\bweekly schedule\b/i.test(clause);
+  });
+  if (!goals.length || !misrouted) return { calls, fixed };
   const date = dayFrom(text, now);
   const items = goals.map((c) => {
     const key = String(c.args.bucket).toUpperCase();
@@ -210,8 +219,8 @@ export const PERMANENT = /\b(every|each|always|from now on|usually|permanent(ly)
 function oneDayOnly(text: string, c: ToolCall, now: Date, fixed: string[]): ToolCall {
   if (c.tool !== "set_schedule" || PERMANENT.test(text)) return c;
   const keys = Object.keys(c.args).filter((k) => c.args[k] != null);
-  const start = [c.args.weekend_start, c.args.study_start].find((v): v is string => typeof v === "string");
-  if (!start || keys.some((k) => !/^(weekend_start|study_start|quiet_weekend|quiet_weekday|quiet_by_day)$/.test(k))) return c;
+  const start = [c.args.weekend_start].find((v): v is string => typeof v === "string");
+  if (!start || keys.some((k) => !/^(weekend_start|quiet_weekend|quiet_weekday|quiet_by_day)$/.test(k))) return c;
   const date = dayFrom(text, now);
   if (!date && !/\b(move|shift|push|start|begin|late|woke|wake|everything|schedule)\b/i.test(text)) return c;
   fixed.push(`a permanent start time became a one-day move${date ? ` on ${date}` : ""}`);
@@ -230,6 +239,6 @@ function dayFrom(text: string, now: Date): string | null {
   if (/\b(today|tonight|this (morning|afternoon|evening))\b/.test(t)) return iso(d);
   const names = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
   const w = t.match(WEEKDAY_RE);
-  if (w) { const add = (names.indexOf(w[1]) - d.getDay() + 7) % 7 || 7; d.setDate(d.getDate() + add); return iso(d); }
+  if (w) { const add = (names.indexOf(w[1]) - d.getDay() + 7) % 7; d.setDate(d.getDate() + add); return iso(d); }
   return null;
 }

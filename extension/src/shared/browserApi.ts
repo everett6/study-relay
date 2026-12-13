@@ -65,6 +65,13 @@ export interface ExtensionApi {
       remove(keys: string | string[]): Promise<void>;
       clear?: () => Promise<void>;
     };
+    /** Session storage (MV3): survives service-worker restarts but is
+     *  cleared when the browser closes. Absent on older Safari/Firefox. */
+    session?: {
+      get(keys?: string | string[] | Record<string, unknown> | null): Promise<Record<string, unknown>>;
+      set(items: Record<string, unknown>): Promise<void>;
+      remove(keys: string | string[]): Promise<void>;
+    };
   };
   tabs: {
     query(queryInfo: {
@@ -189,6 +196,45 @@ export async function storageRemove(
 ): Promise<void> {
   if (!api?.storage?.local?.remove) return;
   await api.storage.local.remove(keys);
+}
+
+type SessionStorageArea = NonNullable<ExtensionApi["storage"]["session"]>;
+
+/** Return `storage.session` when available, else null (older Safari/Firefox). */
+export function getSessionStorage(
+  api: ExtensionApi | null = getExtensionApi()
+): SessionStorageArea | null {
+  const area = api?.storage?.session;
+  if (!area || typeof area.get !== "function" || typeof area.set !== "function") return null;
+  return area;
+}
+
+export async function sessionStorageGet<T = unknown>(
+  keys: string | string[],
+  api: ExtensionApi | null = getExtensionApi()
+): Promise<Record<string, T>> {
+  const area = getSessionStorage(api);
+  if (!area) return {};
+  try {
+    const result = await area.get(keys);
+    return (result ?? {}) as Record<string, T>;
+  } catch {
+    return {};
+  }
+}
+
+export async function sessionStorageSet(
+  items: Record<string, unknown>,
+  api: ExtensionApi | null = getExtensionApi()
+): Promise<boolean> {
+  const area = getSessionStorage(api);
+  if (!area) return false;
+  try {
+    await area.set(items);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function getActiveFocusedTab(

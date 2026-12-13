@@ -212,6 +212,70 @@ export function capDomainStats(
   return out;
 }
 
+export interface FlushSegment {
+  /** Local calendar date (YYYY-MM-DD) the segment belongs to. */
+  dateKey: string;
+  /** Local hour-of-day ("0".."23") the segment belongs to. */
+  hourKey: string;
+  /** Whole seconds credited to this segment. */
+  seconds: number;
+}
+
+/** Next local midnight strictly after `ms` (handles DST via Date fields). */
+export function nextLocalMidnightMs(ms: number): number {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
+}
+
+/**
+ * Split the interval ending at `endMs` (length `totalSec` whole seconds)
+ * across local hour/day boundaries, oldest segment first. Segments are
+ * anchored at `endMs` so their lengths sum exactly to `totalSec` and the
+ * final segment ends at `endMs`; each earlier segment ends at the local
+ * hour boundary before it. A session flushed just after midnight therefore
+ * credits its pre-midnight seconds to the previous day/hour instead of
+ * crediting everything to `nowMs`.
+ */
+export function splitFlushSegments(endMs: number, totalSec: number): FlushSegment[] {
+  if (!Number.isFinite(totalSec) || totalSec <= 0) return [];
+  const segments: FlushSegment[] = [];
+  let remainingSec = Math.floor(totalSec);
+  let segmentEndMs = endMs;
+  while (remainingSec > 0) {
+    const endDate = new Date(segmentEndMs);
+    const hourStartMs = new Date(
+      endDate.getFullYear(),
+      endDate.getMonth(),
+      endDate.getDate(),
+      endDate.getHours()
+    ).getTime();
+    const capacitySec = Math.floor((segmentEndMs - hourStartMs) / 1000);
+    if (capacitySec === 0) {
+      // Segment ends exactly on an hour boundary: step into the previous
+      // hour (last millisecond) and split there instead.
+      segmentEndMs = hourStartMs - 1;
+      continue;
+    }
+    const segSec = Math.min(capacitySec, remainingSec);
+    const segStartMs = segmentEndMs - segSec * 1000;
+    const segDate = new Date(segStartMs);
+    // When segSec < capacitySec the segment starts mid-hour in the same
+    // hour as its end; when it fills the hour, segStartMs is the hour
+    // start. Either way segStartMs's local date/hour own the segment —
+    // except a segment ending exactly at midnight, whose start falls in
+    // the previous day's last hour, which is exactly what we want.
+    segments.push({
+      dateKey: formatLocalDate(segStartMs),
+      hourKey: String(segDate.getHours()),
+      seconds: segSec,
+    });
+    remainingSec -= segSec;
+    segmentEndMs = segStartMs;
+  }
+  segments.reverse();
+  return segments;
+}
+
 export interface FlushResult {
   localDays: Record<string, BrowserUsageDay>;
   pendingDeltas: Record<string, PendingDeltas>;
@@ -271,61 +335,69 @@ export function flushSessionSeconds(
   const nextTickMs =
     rawSec >= MAX_TICK_FLUSH_SEC ? nowMs : session.lastTickMs + flushedSec * 1000;
 
-  const dateKey = formatLocalDate(nowMs);
-  const hourKey = String(new Date(nowMs).getHours());
   const category = classifyDomain(session.domain, settings);
 
-  const day = cloneDay(localDays[dateKey], dateKey);
-  const existingStat = day.by_domain[session.domain] ?? {
-    category,
-    seconds: 0,
-    visits: 0,
-    blocked: 0,
-  };
-  day.by_domain[session.domain] = {
-    category,
-    seconds: existingStat.seconds + flushedSec,
-    visits: existingStat.visits,
-    blocked: existingStat.blocked,
-  };
+  // Split at local hour/midnight boundaries so seconds elapsed before
+  // midnight are credited to the start day/hour, not all to nowMs.
+  const segments = splitFlushSegments(nowMs, flushedSec);
+  const nextDays: Record<string, BrowserUsageDay> = { ...localDays };
+  const nextPending: Record<string, PendingDeltas> = { ...pendingDeltas };
 
-  if (isProductiveCategory(category)) {
-    day.hourly_study_sec = day.hourly_study_sec ?? {};
-    day.hourly_study_sec[hourKey] = (day.hourly_study_sec[hourKey] ?? 0) + flushedSec;
-  } else if (category === "distraction") {
-    day.hourly_dist_sec = day.hourly_dist_sec ?? {};
-    day.hourly_dist_sec[hourKey] = (day.hourly_dist_sec[hourKey] ?? 0) + flushedSec;
+  for (const segment of segments) {
+    const day = cloneDay(nextDays[segment.dateKey], segment.dateKey);
+    const existingStat = day.by_domain[session.domain] ?? {
+      category,
+      seconds: 0,
+      visits: 0,
+      blocked: 0,
+    };
+    day.by_domain[session.domain] = {
+      category,
+      seconds: existingStat.seconds + segment.seconds,
+      visits: existingStat.visits,
+      blocked: existingStat.blocked,
+    };
+
+    if (isProductiveCategory(category)) {
+      day.hourly_study_sec = day.hourly_study_sec ?? {};
+      day.hourly_study_sec[segment.hourKey] =
+        (day.hourly_study_sec[segment.hourKey] ?? 0) + segment.seconds;
+    } else if (category === "distraction") {
+      day.hourly_dist_sec = day.hourly_dist_sec ?? {};
+      day.hourly_dist_sec[segment.hourKey] =
+        (day.hourly_dist_sec[segment.hourKey] ?? 0) + segment.seconds;
+    }
+    day.by_domain = capDomainStats(day.by_domain, MAX_DOMAINS_PER_DAY, session.domain);
+    nextDays[segment.dateKey] = day;
+
+    const pending = clonePending(nextPending[segment.dateKey], segment.dateKey);
+    const pStat = pending.deltas[session.domain] ?? {
+      category,
+      seconds: 0,
+      visits: 0,
+      blocked: 0,
+    };
+    pending.deltas[session.domain] = {
+      category,
+      seconds: pStat.seconds + segment.seconds,
+      visits: pStat.visits,
+      blocked: pStat.blocked,
+    };
+
+    if (isProductiveCategory(category)) {
+      pending.hourly_study_sec[segment.hourKey] =
+        (pending.hourly_study_sec[segment.hourKey] ?? 0) + segment.seconds;
+    } else if (category === "distraction") {
+      pending.hourly_dist_sec[segment.hourKey] =
+        (pending.hourly_dist_sec[segment.hourKey] ?? 0) + segment.seconds;
+    }
+    pending.deltas = capDomainStats(pending.deltas, MAX_DOMAINS_PER_DAY, session.domain);
+    nextPending[segment.dateKey] = pending;
   }
-
-  const pending = clonePending(pendingDeltas[dateKey], dateKey);
-  const pStat = pending.deltas[session.domain] ?? {
-    category,
-    seconds: 0,
-    visits: 0,
-    blocked: 0,
-  };
-  pending.deltas[session.domain] = {
-    category,
-    seconds: pStat.seconds + flushedSec,
-    visits: pStat.visits,
-    blocked: pStat.blocked,
-  };
-
-  if (isProductiveCategory(category)) {
-    pending.hourly_study_sec[hourKey] = (pending.hourly_study_sec[hourKey] ?? 0) + flushedSec;
-  } else if (category === "distraction") {
-    pending.hourly_dist_sec[hourKey] = (pending.hourly_dist_sec[hourKey] ?? 0) + flushedSec;
-  }
-
-  day.by_domain = capDomainStats(day.by_domain, MAX_DOMAINS_PER_DAY, session.domain);
-  pending.deltas = capDomainStats(pending.deltas, MAX_DOMAINS_PER_DAY, session.domain);
-
-  const nextDays = pruneOldDays({ ...localDays, [dateKey]: day }, nowMs);
-  const nextPending = pruneOldPendingDeltas({ ...pendingDeltas, [dateKey]: pending }, nowMs);
 
   return {
-    localDays: nextDays,
-    pendingDeltas: nextPending,
+    localDays: pruneOldDays(nextDays, nowMs),
+    pendingDeltas: pruneOldPendingDeltas(nextPending, nowMs),
     session: { ...session, category, lastTickMs: nextTickMs },
     flushedSec,
   };

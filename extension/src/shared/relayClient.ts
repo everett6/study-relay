@@ -111,11 +111,16 @@ function buildHeaders(token: string, hasJsonBody: boolean): Record<string, strin
   return headers;
 }
 
-function timeoutSignal(ms: number): AbortSignal | undefined {
+export function timeoutSignal(ms: number): AbortSignal | undefined {
   if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
     return AbortSignal.timeout(ms);
   }
-  return undefined;
+  if (typeof AbortController === "undefined") return undefined;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  // Don't let a pending fallback timer keep a Node process alive.
+  (timer as unknown as { unref?: () => void }).unref?.();
+  return controller.signal;
 }
 
 async function parseErrorMessage(res: Response): Promise<string> {

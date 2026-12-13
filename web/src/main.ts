@@ -91,7 +91,7 @@ async function seedTrackDriveFolders(): Promise<void> {
   trackSeedDone = true;
   const seed = buildTrackDriveSeed(TRACKS);
   if (!Object.keys(seed.tracks).length) return;
-  try { await api("/api/worksheets/seed", { method: "POST", body: JSON.stringify(seed) }); }
+  try { await api("/api/worksheets/seed", seed); }
   catch { /* offline or Drive not configured: the panel still works from the local vault */ }
 }
 
@@ -115,8 +115,11 @@ function WorksheetsPanel(s: State): HTMLElement {
   const worksheets = (s.worksheets?.length ? s.worksheets : wsWorksheets).filter((w) =>
     (!wsQuery || `${w.title} ${w.subtitle ?? ""} ${w.course ?? ""} ${w.track ?? ""}`.toLowerCase().includes(wsQuery.toLowerCase()))
     && (!wsTrack || w.track === wsTrack));
+  const allWs = s.worksheets?.length ? s.worksheets : wsWorksheets;
+  const allTracks = [...new Set(allWs.map((w) => w.track).filter(Boolean) as string[])];
   return renderWorksheetsPanel({
     worksheets,
+    allTracks,
     folders: s.drive_folders?.length ? s.drive_folders : wsFolders,
     status: wsStatus,
     lastSync: wsLastSync,
@@ -164,8 +167,8 @@ async function openLinkDriveFolder(): Promise<void> {
     const id = extractDriveFolderId(url.value.trim());
     if (!id) { toast("That doesn't look like a Drive folder link or ID.", "warn"); return; }
     void worksheetAction("Folder linked.", () => api("/api/worksheets/folders", {
-      method: "POST", body: JSON.stringify({ folder_id: id, name: name.value.trim() || undefined }),
-    })).then(() => close());
+      folder_id: id, name: name.value.trim() || undefined,
+    })).then((ok) => { if (ok) close(); });
   } },
     h("label", null, "Folder link or ID", url),
     h("label", null, "Name (optional)", name),
@@ -193,6 +196,10 @@ if (!["today", "week", "board", "tasks", "inbox"].includes(view)) view = "today"
 }
 let lastView: View | null = null;
 let lastRenderedRevision = -1;
+let bootPending = true;
+let preservedWeekScrollLeft: number | null = null;
+let preservedBoardScrollLeft: number | null = null;
+let preservedDoneListOpen: boolean | null = null;
 let integrations: Record<string, unknown> = {};
 
 const COLORS: Record<string, string> = { AIME: "violet", USAAIO: "blue", RESEARCH: "green", ACT: "orange", PHYSICS: "pink", [SCHOOL]: "teal" };
@@ -359,6 +366,13 @@ function render() {
     renderQueued = false;
     const main = document.getElementById("view")!;
     renderChrome();
+    if (bootPending) {
+      main.replaceChildren(h("div", { class: "page" },
+        h("section", { class: "card pad stack", style: "--i:0", "aria-busy": "true" },
+          h("h1", null, "Loading your schedule…"),
+          h("p", { class: "muted" }, "Syncing with your relay — one moment."))));
+      return;
+    }
     if (isAuthErrorText(store.lastError) || (!store.hasSynced && store.version === 0)) {
       // Never wipe the view blank: the schedule is safe on the relay, this device just isn't signed in.
       // (Also covers the pre-load flash: version 0 + never synced = don't paint defaultState().)
@@ -375,20 +389,53 @@ function render() {
       }
       return;
     }
-    const active = document.activeElement;
-    if (active && main.contains(active) && /INPUT|TEXTAREA|SELECT/.test(active.tagName) && (active as HTMLInputElement).type !== "checkbox" && lastView === view) {
+    const active = document.activeElement as (HTMLInputElement & HTMLSelectElement & HTMLTextAreaElement) | null;
+    const isLiveFilter = !!(active && main.contains(active) && (
+      active.hasAttribute?.("data-preserve-focus")
+      || active.classList?.contains("mx-search-input")
+      || active.classList?.contains("ws-search-input")
+      || (active as HTMLInputElement).type === "search"));
+    let focusRestore: { cls: string; tag: string; selStart: number | null; selEnd: number | null; value: string } | null = null;
+    if (active && main.contains(active) && /INPUT|TEXTAREA|SELECT/.test(active.tagName) && (active as HTMLInputElement).type !== "checkbox" && lastView === view && !isLiveFilter) {
       if (!deferredBlurEls.has(active)) {
         deferredBlurEls.add(active);
         active.addEventListener("blur", () => render(), { once: true });
       }
       return; // don't yank the field out from under the user
     }
+    if (isLiveFilter && active) {
+      let ss: number | null = null, se: number | null = null;
+      try { ss = active.selectionStart ?? null; se = active.selectionEnd ?? null; } catch { /* SELECT has no selection */ }
+      focusRestore = { cls: active.className ?? "", tag: active.tagName, selStart: ss, selEnd: se, value: (active as HTMLInputElement).value ?? "" };
+    }
     const s = store.state;
     const sameView = lastView === view;
     const prevScrollY = sameView ? window.scrollY : 0;
+    if (sameView) {
+      const wk = main.querySelector<HTMLElement>(".week"); if (wk) preservedWeekScrollLeft = wk.scrollLeft;
+      const bd = main.querySelector<HTMLElement>(".board"); if (bd) preservedBoardScrollLeft = bd.scrollLeft;
+      const dl = main.querySelector<HTMLDetailsElement>("details.done-list"); if (dl) preservedDoneListOpen = dl.open;
+    }
     const body = view === "today" ? Today(s) : view === "week" ? Week(s) : view === "board" ? Board(s) : view === "tasks" ? Tasks(s) : Inbox(s);
     const wrap = h("div", { class: `page ${!sameView ? "enter" : ""}` }, body);
     main.replaceChildren(wrap);
+    if (sameView) {
+      if (preservedWeekScrollLeft != null) { const wk = main.querySelector<HTMLElement>(".week"); if (wk) wk.scrollLeft = preservedWeekScrollLeft; }
+      if (preservedBoardScrollLeft != null) { const bd = main.querySelector<HTMLElement>(".board"); if (bd) bd.scrollLeft = preservedBoardScrollLeft; }
+      if (preservedDoneListOpen != null) { const dl = main.querySelector<HTMLDetailsElement>("details.done-list"); if (dl) dl.open = preservedDoneListOpen; }
+    }
+    if (focusRestore) {
+      const sel = focusRestore.tag === "SELECT" ? "select" : focusRestore.cls.includes("mx-search-input") ? ".mx-search-input" : focusRestore.cls.includes("ws-search-input") ? ".ws-search-input" : 'input[type="search"], [data-preserve-focus], select';
+      const target = main.querySelector<HTMLInputElement & HTMLSelectElement>(sel);
+      if (target) {
+        try {
+          target.focus({ preventScroll: true });
+          if ("value" in target && target.value !== focusRestore.value) target.value = focusRestore.value;
+          if (focusRestore.selStart != null && typeof (target as HTMLInputElement).setSelectionRange === "function")
+            (target as HTMLInputElement).setSelectionRange(focusRestore.selStart, focusRestore.selEnd ?? focusRestore.selStart);
+        } catch { /* element gone */ }
+      }
+    }
     lastView = view;
     lastRenderedRevision = store.revision;
     if (sameView && prevScrollY > 0 && window.scrollY !== prevScrollY) {
@@ -1274,9 +1321,11 @@ function openEvent(id: string) {
   const close = sheet(ev.title, h("div", { class: "stack" }, body, h("div", { class: "row end wrap" }, all, remove, go)), { focusSelector: ".sheet-head button" });
 }
 
-function openSpan(f: { s: Date; e: Date; title: string; kind: string }) {
-  const ev = store.state.events.find((x) =>
-    x.title === f.title && parseLocal(x.start).getTime() === f.s.getTime() && parseLocal(x.end).getTime() === f.e.getTime());
+function openSpan(f: { s: Date; e: Date; title: string; kind: string; id?: string }) {
+  const ev = (f.id ? store.state.events.find((x) => x.id === f.id) : undefined)
+    ?? store.state.events.find((x) =>
+      x.title === f.title && parseLocal(x.start).getTime() === f.s.getTime() && parseLocal(x.end).getTime() === f.e.getTime())
+    ?? store.state.events.find((x) => x.title === f.title && parseLocal(x.start) < f.e && parseLocal(x.end) > f.s);
   if (ev) openEvent(ev.id); else openProtectedBlocks();
 }
 
@@ -1293,7 +1342,20 @@ function openBlock(b: Block) {
   let close = () => {};
   const own = b.kind === "bucket" ? customTitle(b, store.state.buckets) : null;
   const del = h("button", { type: "button", class: "btn ghost danger", onclick: () => { close(); engine.deleteBlock(b.id); editToast("Removed."); } }, svg(ICON.trash), "Delete");
-  const dup = h("button", { type: "button", class: "btn ghost", onclick: () => { close(); openAddBlock({ title: own ?? (b.task_id ? "" : b.bucket === SCHOOL ? b.title : ""), goal: b.bucket, taskId: b.task_id, date: b.date, start: b.start.slice(11), end: b.end.slice(11) }); } }, "Duplicate");
+  const dup = h("button", { type: "button", class: "btn ghost", onclick: () => {
+    close();
+    const dur = mins(b);
+    const slot = nextFreeSlotForBlock(store.state, b.id, now());
+    if (!("error" in slot)) {
+      openAddBlock({ title: own ?? (b.task_id ? "" : b.bucket === SCHOOL ? b.title : ""), goal: b.bucket, taskId: b.task_id, date: slot.date, start: slot.start, end: slot.end });
+    } else {
+      // Fall back to just after the original block's end on the same day.
+      const endMin = parseLocal(b.end).getHours() * 60 + parseLocal(b.end).getMinutes();
+      const startStr = hmOf(Math.min(endMin, 24 * 60 - 1));
+      const endStr = hmOf(Math.min(endMin + dur, 24 * 60 - 1));
+      openAddBlock({ title: own ?? (b.task_id ? "" : b.bucket === SCHOOL ? b.title : ""), goal: b.bucket, taskId: b.task_id, date: b.date, start: startStr, end: endStr });
+    }
+  } }, "Duplicate");
   if (b.status !== "planned") {
     close = sheet(b.title, h("div", { class: "stack" },
       h("p", { class: "muted" }, `${new Date(b.date + "T00:00").toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })} · ${hm12(b.start)}–${hm12(b.end)} · ${b.status}`),
@@ -1360,7 +1422,11 @@ function Board(s: State) {
   };
   const Card = (c: BoardCard) => {
     const allDone = c.done > 0 && !c.planned;
-    const open = () => { if (c.first) openBlock(c.first); else go("tasks"); };
+    const open = () => {
+      if (c.first) openBlock(c.first);
+      else if (c.task) { openTaskId = c.task.id; go("tasks"); }
+      else go("tasks");
+    };
     return h("li", { class: `bcard ${c.color} ${allDone ? "done" : ""}`, tabindex: "0", title: c.title, onclick: open,
       onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") open(); } },
       h("small", { class: "bcard-label" }, c.label),
@@ -1372,6 +1438,7 @@ function Board(s: State) {
         c.due ? h("span", { class: "due" }, "Due") : null,
         !c.planned && !c.done && c.due ? h("span", { class: "muted" }, "not planned this day") : null));
   };
+  const weekHasAny = days.some((d) => cardsFor(fmtDate(d)).length > 0);
   return [
     h("div", { class: "card-head pad" },
       h("div", null, h("h1", null, "This week's tasks"), h("span", { class: "muted" }, "What you're working on each day")),
@@ -1379,6 +1446,7 @@ function Board(s: State) {
         h("button", { type: "button", class: "btn primary sm", onclick: () => openAddTask() }, "+ Add task"),
         h("button", { type: "button", class: "btn sm", onclick: () => openAddBlock({ kind: "event" }) }, "+ Add event"),
         addBlockButton())),
+    !weekHasAny ? h("p", { class: "muted small pad bcol-empty", style: "padding:0 16px 12px" }, "Nothing planned this week yet — add a task or a block to get started.") : null,
     h("div", { class: "board card", style: "--i:0" }, ...days.map((d, i) => {
       const key = fmtDate(d);
       const cards = cardsFor(key);
@@ -1389,14 +1457,14 @@ function Board(s: State) {
           h("b", null, `${d.toLocaleDateString("en-US", { weekday: "short" })} ${d.getDate()}`),
           h("small", null, total ? fmtMins(total) : "free"),
           dayFocus ? h("span", { class: "bcol-focus", title: dayFocus }, dayFocus) : null,
-          h("button", { type: "button", class: "btn ghost sm", title: `Add a block on ${d.toLocaleDateString("en-US", { weekday: "long" })}`, "aria-label": `Add block on ${key}`,
+          h("button", { type: "button", class: "btn ghost sm bcol-add-btn", title: `Add a block on ${d.toLocaleDateString("en-US", { weekday: "long" })}`, "aria-label": `Add block on ${key}`,
             onclick: () => openAddBlock({ date: key }) }, "+")),
         cards.length ? h("ul", { class: "bcards" }, cards.map(Card)) : h("p", { class: "muted small bcol-empty" }, "Nothing planned"));
     })),
     loose.length ? h("section", { class: "card pad loose" },
       h("h2", null, "Not on the calendar yet"),
       h("ul", { class: "loose-list" }, loose.map((x) => h("li", null,
-        h("div", null, h("b", null, x.title), h("small", { class: "muted" }, ` ${x.course}${x.due_at ? ` · due ${new Date(x.due_at).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}` : ""}`)),
+        h("div", null, h("b", null, x.title), h("small", { class: "muted" }, ` ${x.course}${x.due_at ? ` · due ${parseLocal(x.due_at).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}` : ""}`)),
         h("button", { class: "btn ghost sm", onclick: () => void planIt(x) }, "Plan it"))))) : null,
   ];
 }
@@ -1427,6 +1495,8 @@ function resizeHandle(el: HTMLElement, b: Block): HTMLElement {
   grip.addEventListener("click", (e) => e.stopPropagation());
   grip.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
+    const prevDraggable = el.draggable;
+    el.draggable = false;
     // macOS trackpads: only capture the pointer once the drag is deliberate (>=6px),
     // so tiny sub-6px jitters stay a normal click-to-open instead of a swallowed resize.
     const startY = e.clientY;
@@ -1441,8 +1511,14 @@ function resizeHandle(el: HTMLElement, b: Block): HTMLElement {
       el.style.height = `${Math.max(16, h0 + (next - endMin) * PX)}px`;
       el.classList.add("resizing");
     };
+    const cleanup = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
     const stop = (save: boolean) => {
-      grip.removeEventListener("pointermove", move);
+      cleanup();
+      el.draggable = prevDraggable;
       el.classList.remove("resizing");
       el.style.height = `${h0}px`;
       justResized = true;
@@ -1455,9 +1531,10 @@ function resizeHandle(el: HTMLElement, b: Block): HTMLElement {
         editToast(`Now ${hm12(b.start)}–${hm12(`${b.date}T${hmOf(next)}`)}.${hits.length ? ` It overlaps ${hits.slice(0, 2).join(", ")}.` : ""}`);
       }
     };
-    grip.addEventListener("pointermove", move);
-    grip.addEventListener("pointerup", () => stop(true), { once: true });
-    grip.addEventListener("pointercancel", () => stop(false), { once: true });
+    const onUp = (ev: PointerEvent) => stop(ev.type === "pointerup");
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   });
   return grip;
 }
@@ -1465,15 +1542,19 @@ function resizeHandle(el: HTMLElement, b: Block): HTMLElement {
 /** Click or drag on empty calendar time to add a block there. */
 function pickTime(bodyEl: HTMLElement, date: string) {
   bodyEl.addEventListener("pointerdown", (e) => {
-    if (e.button !== 0 || e.target !== bodyEl || e.pointerType === "touch") return;
-    const top = bodyEl.getBoundingClientRect().top;
-    const at = (y: number, round: (n: number) => number) => Math.max(DAY_START, Math.min(DAY_END, round((DAY_START + (y - top) / PX) / 15) * 15));
+    if (e.button !== 0 || e.target !== bodyEl) return;
+    const isTouch = e.pointerType === "touch";
+    const at = (y: number, round: (n: number) => number) => {
+      const top = bodyEl.getBoundingClientRect().top;
+      return Math.max(DAY_START, Math.min(DAY_END, round((DAY_START + (y - top) / PX) / 15) * 15));
+    };
     const from = at(e.clientY, Math.floor);
     const ghost = h("div", { class: "wblk-ghost", style: `top:${(from - DAY_START) * PX}px;height:${15 * PX}px` });
     let to = from;
     let ghostShown = false;
     const startX = e.clientX, startY = e.clientY;
     const move = (ev: PointerEvent) => {
+      if (isTouch && !ghostShown) return; // touch: only a deliberate long-press/drag creates a block; plain scroll/tap passes through
       // macOS trackpad jitter (<6px) must not spawn a drag ghost or swallow the click.
       if (!ghostShown && isClickJitter(ev.clientX - startX, ev.clientY - startY)) return;
       if (!ghostShown) { ghostShown = true; bodyEl.append(ghost); }
@@ -1588,14 +1669,21 @@ function Week(s: State) {
         const key = fmtDate(d);
         type Item = { a: number; z: number; col: number; cols: number; el: HTMLElement };
         const items: Item[] = [];
+        const allDaySpans: HTMLElement[] = [];
         for (const f of fixedSpans(s.rules, d, s.events).filter((x) => x.kind !== "break" && !isHiddenHold(x))) {
           const a = Math.max(DAY_START, f.s.getHours() * 60 + f.s.getMinutes());
           const z = Math.min(DAY_END, f.e.getDate() !== f.s.getDate() ? DAY_END : f.e.getHours() * 60 + f.e.getMinutes());
           if (z <= a) continue;
           const allDay = f.e.getTime() - f.s.getTime() >= 23 * 3600e3;
-          const label = fixedLabel(allDay ? "event" : f.kind, f.title).filter((x) => typeof x === "string");
+          if (allDay) {
+            allDaySpans.push(h("div", { class: `span all-day ${f.kind}`, title: f.title, role: "button", tabindex: "0",
+              style: "cursor:pointer", onclick: () => openSpan(f),
+              onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") openSpan(f); } }, f.title));
+            continue;
+          }
+          const label = fixedLabel(f.kind, f.title).filter((x) => typeof x === "string");
           const el = h("div", { class: `span ${f.kind}`, title: f.title,
-            style: `top:${(a - DAY_START) * PX}px;height:${Math.max(18, (z - a) * PX - 2)}px;cursor:pointer`,
+            style: `top:${Math.max(0, (a - DAY_START) * PX)}px;height:${Math.max(18, Math.min(DAY_END - a, z - a) * PX - 2)}px;cursor:pointer;overflow:hidden`,
             onclick: () => openSpan(f) }, z - a >= 20 ? label : "");
           items.push({ a, z, col: 0, cols: 1, el });
         }
@@ -1606,9 +1694,11 @@ function Week(s: State) {
           const study = run.reduce((sum, x) => sum + mins(x), 0);
           const allDone = run.every((x) => x.status === "done");
           const tip = `${b.title} · ${hm12(b.start)}–${hm12(last.end)}${run.length > 1 ? ` · ${run.length} blocks with breaks` : ""}`;
+          const clampedA = Math.max(DAY_START, a);
+          const clampedSpan = Math.max(15, Math.min(DAY_END, a + span) - clampedA);
           const el = h("div", { class: `wblk ${color(b)} ${allDone ? "done" : "planned"} ${run.length > 1 ? "run" : ""}`,
             draggable: b.status === "planned" ? "true" : "false", "data-id": b.id,
-            style: `top:${(a - DAY_START) * PX}px;height:${Math.max(22, span * PX - 3)}px`, title: tip,
+            style: `top:${(clampedA - DAY_START) * PX}px;height:${Math.max(22, clampedSpan * PX - 3)}px;overflow:hidden`, title: tip,
             onclick: () => { if (!justResized) openRun(run); } },
             h("b", null, shortTitle(b, true)),
             span >= 35 ? h("small", null, `${hm12(b.start)} · ${fmtMins(study)}${run.length > 1 ? ` · ${run.length}×` : ""}`) : null,
@@ -1616,7 +1706,7 @@ function Week(s: State) {
           el.addEventListener("dragstart", (e) => { e.dataTransfer!.setData("text/plain", b.id); e.dataTransfer!.effectAllowed = "move"; el.classList.add("dragging"); });
           el.addEventListener("dragend", () => el.classList.remove("dragging"));
           if (last.status === "planned") el.append(resizeHandle(el, last));
-          items.push({ a, z: a + span, col: 0, cols: 1, el });
+          items.push({ a: clampedA, z: clampedA + clampedSpan, col: 0, cols: 1, el });
         }
         // Assign side-by-side lanes whenever two blocks/events overlap so nothing covers anything else
         items.sort((x, y) => x.a - y.a || x.z - y.z);
@@ -1657,16 +1747,21 @@ function Week(s: State) {
             h("div", { class: "day-title" },
               h("span", { class: "day-dow" }, d.toLocaleDateString("en-US", { weekday: "short" })),
               h("b", { class: "day-num" }, String(d.getDate()))),
-            h("small", null, daySummary(key) || allDayTitle(d) || "")),
-          h("div", { class: "day-body", style: `height:${(DAY_END - DAY_START) * PX}px` }, ...items.map((x) => x.el), nowLine));
+            h("small", null, daySummary(key) || allDayTitle(d) || ""),
+            ...allDaySpans),
+          h("div", { class: "day-body", style: `height:${(DAY_END - DAY_START) * PX}px;overflow:hidden` }, ...items.map((x) => x.el), nowLine));
         const bodyEl = col.querySelector(".day-body") as HTMLElement;
         pickTime(bodyEl, key);
         bodyEl.addEventListener("dragover", (e) => { e.preventDefault(); bodyEl.classList.add("over"); });
-        bodyEl.addEventListener("dragleave", () => bodyEl.classList.remove("over"));
+        bodyEl.addEventListener("dragleave", (e) => {
+          if (e.relatedTarget && bodyEl.contains(e.relatedTarget as Node)) return;
+          bodyEl.classList.remove("over");
+        });
         bodyEl.addEventListener("drop", (e) => {
           e.preventDefault();
           bodyEl.classList.remove("over");
           const id = e.dataTransfer!.getData("text/plain");
+          if (!id || !s.blocks.some((x) => x.id === id)) return;
           const y = e.clientY - bodyEl.getBoundingClientRect().top;
           const m = Math.round((DAY_START + y / PX) / 15) * 15;
           const hmStr = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
@@ -1718,8 +1813,8 @@ function openDailyReview() {
     h("h3", null, "1. Imported deadlines to verify"),
     checkTasks.length
       ? h("div", { class: "stack tight" }, checkTasks.map((t) =>
-          h("div", { class: "row", style: "justify-content:space-between" },
-            h("span", { class: "small" }, h("strong", null, t.course || "Task"), `: ${t.title} `, h("span", { class: "muted" }, t.due_at ? `(${t.due_at.replace("T", " ")})` : "(no due date)")),
+          h("div", { class: "row wrap", style: "justify-content:space-between" },
+            h("span", { class: "small", style: "min-width:0;flex:1 1 180px" }, h("strong", null, t.course || "Task"), `: ${t.title} `, h("span", { class: "muted" }, t.due_at ? `(${t.due_at.replace("T", " ")})` : "(no due date)")),
             h("div", { class: "row" },
               h("button", { class: "btn ghost sm", onclick: () => { engine.correctEstimate(t.id, (t.human_minutes ?? t.estimated_minutes) + 15); close(); openDailyReview(); } }, "+15m"),
               h("button", { class: "btn ghost sm ok", onclick: () => { engine.markDone(t.id); close(); openDailyReview(); } }, "Done")))))
@@ -1727,8 +1822,8 @@ function openDailyReview() {
     h("h3", null, "2. Today's planned blocks"),
     todayBlocks.length
       ? h("div", { class: "stack tight" }, todayBlocks.map((b) =>
-          h("div", { class: "row", style: "justify-content:space-between" },
-            h("span", { class: "small" }, `${hm12(b.start)}–${hm12(b.end)} · `, h("strong", null, b.title)),
+          h("div", { class: "row wrap", style: "justify-content:space-between" },
+            h("span", { class: "small", style: "min-width:0;flex:1 1 180px" }, `${hm12(b.start)}–${hm12(b.end)} · `, h("strong", null, b.title)),
             h("button", { class: "btn ghost sm danger", onclick: () => { engine.removeBlock(b.id); close(); openDailyReview(); } }, "Drop"))))
       : h("p", { class: "muted small" }, "No study blocks remaining today."),
     ...(todaySessions.length ? [
@@ -2126,7 +2221,17 @@ function GradesCard(s: State) {
   return h("section", { class: "card grades", style: "--i:2" },
     h("div", { class: "card-head" }, h("h3", null, "Grades"),
       h("span", { class: "muted small" }, weekly ? `+${fmtMins(weekly)} review/week · ` : "", `updated ${ago(last)} · `,
-        h("button", { class: "link", onclick: async (e: Event) => { const b = e.currentTarget as HTMLButtonElement; b.textContent = "Refreshing…"; await refreshGrades(true); toast("Grades refreshed. The plan follows them.", "ok"); render(); } }, "Refresh"))),
+        h("button", { class: "link", onclick: async (e: Event) => {
+          const b = e.currentTarget as HTMLButtonElement;
+          if (b.disabled) return;
+          b.disabled = true; b.textContent = "Refreshing…";
+          try {
+            const ok = await refreshGrades(true);
+            if (ok === false) toast("Grades couldn't refresh — check Canvas connection and try again.", "warn");
+            else toast("Grades refreshed. The plan follows them.", "ok");
+          } catch (err) { toast(`Grades refresh failed: ${(err as Error).message}`, "warn"); }
+          finally { b.disabled = false; b.textContent = "Refresh"; render(); }
+        } }, "Refresh"))),
     h("ul", { class: "grade-list" },
       ...focus.map((f) => h("li", { class: `grade-row lvl-${f.level}`, tabindex: "0", title: `${f.reason}. Tap to set a goal.`, onclick: () => openGrade(f.course), onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") openGrade(f.course); } },
         h("span", { class: "g-name" }, f.course),
@@ -2169,7 +2274,7 @@ async function refreshGrades(force = false) {
   if (!force && store.state.tasks.length && old(store.state.meta.last_canvas_sync, 110000)) { await doCanvasSync(undefined, true); return; }
   const last = (store.state.grades ?? []).reduce((m, g) => (g.updated > m ? g.updated : m), "");
   if (!force && !old(last)) return;
-  try { engine.updateGrades(await fetchGrades(proxyFetcher()), now()); } catch { /* offline or no Canvas: keep the saved grades */ }
+  try { engine.updateGrades(await fetchGrades(proxyFetcher()), now()); return true; } catch { /* offline or no Canvas: keep the saved grades */ return false; }
 }
 
 let canvasSyncing = false;
@@ -2183,26 +2288,48 @@ async function doCanvasSync(btn?: HTMLButtonElement, quiet = false) {
     const ics = localStorage.getItem("ics_url");
     let incoming: Task[];
     let submitted: string[] = [];
+    let fetchedCourses: string[] | undefined;
     let flagNote = "";
     try {
-      const r = await syncCanvas(proxyFetcher(), t); incoming = r.tasks; submitted = r.submitted; engine.updateGrades(r.grades, t);
+      const r = await syncCanvas(proxyFetcher(), t); incoming = r.tasks; submitted = r.submitted; fetchedCourses = r.fetchedCourses; engine.updateGrades(r.grades, t);
       const courseContexts = (r as { courseContexts?: State["course_contexts"] }).courseContexts;
       if (courseContexts?.length) {
         // Merge by course: a per-course 403 must not wipe a good syllabus already saved.
         store.update((st) => {
-          const prev = new Map((st.course_contexts ?? []).map((c) => [c.course, c]));
-          st.course_contexts = courseContexts.map((c) => {
-            const old = prev.get(c.course);
-            return old && !c.syllabus && old.syllabus ? { ...old, ...c, syllabus: old.syllabus } : c;
-          });
+          const keyOf = (c: { course_id?: string; course: string }) => c.course_id || c.course;
+          const prev = new Map((st.course_contexts ?? []).map((c) => [keyOf(c), c]));
+          const merged = new Map<string, (typeof courseContexts)[number]>();
+          for (const c of courseContexts) {
+            const k = keyOf(c);
+            const old = prev.get(k);
+            merged.set(k, old ? {
+              ...old, ...c,
+              syllabus: c.syllabus || old.syllabus,
+              modules: c.modules?.length ? c.modules : old.modules,
+              current_unit: c.current_unit || old.current_unit,
+              announcements: c.announcements?.length ? c.announcements : old.announcements,
+            } : c);
+          }
+          // Keep courses not fetched this round (per-course failure must not wipe them).
+          for (const c of st.course_contexts ?? []) if (!merged.has(keyOf(c))) merged.set(keyOf(c), c);
+          st.course_contexts = [...merged.values()];
         });
       }
       if (r.flags) { const f = engine.updateFlags(r.flags, t); if (f.added) flagNote = ` Found ${f.added} zero/missing item${f.added > 1 ? "s" : ""}${f.planned ? `, planned make-up time for ${f.planned}` : ""}.`; }
     }
-    catch (e) { if (!ics) throw e; incoming = await syncICS(proxyFetcher(), ics, t); }
+    catch (e) {
+      if (!ics) throw e;
+      incoming = await syncICS(proxyFetcher(), ics, t);
+      // Avoid duplicate ics-* tasks when Canvas API tasks for the same title/course already exist.
+      const existing = store.state.tasks;
+      const hasCanvasTwin = (x: Task) => existing.some((o) => o.source === "canvas" && !o.id.startsWith("ics-")
+        && o.title.trim().toLowerCase() === x.title.trim().toLowerCase()
+        && (o.course || "") === (x.course || ""));
+      incoming = incoming.filter((x) => !hasCanvasTwin(x));
+    }
     let added = 0;
     store.update((st) => { // merge inside the update: a replay after a 409 must not bring back this tab's older list
-      const r = mergeTasks(st.tasks, incoming, submitted);
+      const r = mergeTasks(st.tasks, incoming, submitted, fetchedCourses);
       ({ tasks: st.tasks, added } = r);
       st.meta.last_canvas_sync = fmtLocal(t);
     });
@@ -2579,7 +2706,7 @@ function renderFocus() {
       h("div", { class: "subtimer-kbd-hint" },
         h("span", null, "Keys 1–9 switch problem · Enter marks solved & next"),
         h("span", null, "Double-click label to rename")));
-    focusEl = h("div", { class: `focus ${COLORS[t.bucket ?? SCHOOL] ?? "teal"}`, role: "dialog", "aria-label": "Study mode" },
+    focusEl = h("div", { class: `focus ${COLORS[t.bucket ?? SCHOOL] ?? "teal"}`, role: "dialog", "aria-modal": "true", "aria-label": "Study mode" },
       h("div", { class: "focus-inner" },
         h("small", { class: "focus-kicker" }, "Study mode"),
         h("h1", { id: "focus-title" }),
@@ -2604,6 +2731,17 @@ function renderFocus() {
         if (sub) { e.preventDefault(); engine.subtimerSelect(sub.id); }
         return;
       }
+      if (e.key === "Escape") { e.preventDefault(); openFinish(); return; }
+      if (e.key === "Tab") {
+        const items = [...focusEl!.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')].filter((x) => x.offsetParent !== null);
+        if (items.length) {
+          const first = items[0], last = items[items.length - 1];
+          if (!focusEl!.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+          else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        }
+        return;
+      }
       if (e.key === "Enter" && tag !== "BUTTON" && tag !== "A") {
         // A focused subtimer pill activates itself (select), it must not mark solved & advance.
         if (activeEl?.classList?.contains("subtimer-pill")) return;
@@ -2624,6 +2762,29 @@ function renderFocus() {
   const sig = `${t.state}|${activeSub?.id ?? ""}|${editKey}|${subs.map((x) => `${x.id}:${x.label}:${x.state}:${x.status ?? "open"}`).join(",")}`;
   const isTypingRename = !!(editingTarget && focusEl.querySelector(".subtimer-rename-input"));
 
+  const pillSigOnlySelection = (() => {
+    if (sig === lastSubSignature || isTypingRename) return false;
+    const prev = lastSubSignature.split("|");
+    const cur = sig.split("|");
+    // same subtimer ids/labels/statuses, only active id or timer state changed -> patch in place
+    return prev.length === cur.length && prev[0] === cur[0] && prev[2] === cur[2] && prev[3] === cur[3];
+  })();
+  if (pillSigOnlySelection && activeSub && focusEl.querySelectorAll(".subtimer-pill").length) {
+    lastSubSignature = sig;
+    for (const sub of subs) {
+      const pill = focusEl.querySelector<HTMLElement>(`.subtimer-pill[data-sub-id="${CSS.escape(sub.id)}"]`);
+      if (!pill) continue;
+      const isActive = sub.id === activeSub.id;
+      const status = sub.status ?? "open";
+      pill.className = `subtimer-pill ${isActive ? "active" : ""} ${status === "solved" ? "solved" : status === "review" ? "review" : ""}`;
+      pill.querySelector(".subtimer-pill-select")?.setAttribute("aria-pressed", String(isActive));
+      const tn = pill.querySelector(".subtimer-pill-time"); if (tn) tn.textContent = fmtStopwatch(engine.subtimerElapsed(sub));
+      const lab = pill.querySelector(".subtimer-pill-label"); if (lab && lab.textContent !== sub.label) lab.textContent = sub.label;
+    }
+    const heroTimeEl = focusEl.querySelector("#subtimer-hero-time"); if (heroTimeEl) heroTimeEl.textContent = fmtStopwatch(engine.subtimerElapsed(activeSub));
+    const heroDot = focusEl.querySelector("#subtimer-hero-dot");
+    if (heroDot) heroDot.className = `subtimer-dot ${t.state === "running" && activeSub.state === "running" ? "running" : activeSub.state === "done" ? "done" : "paused"}`;
+  }
   if (sig !== lastSubSignature && !isTypingRename) {
     lastSubSignature = sig;
     const heroHost = focusEl.querySelector("#subtimer-hero")!;
@@ -2649,6 +2810,7 @@ function renderFocus() {
           else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); commit(false); }
         },
         onblur: () => commit(true),
+        onpointerdown: (e: PointerEvent) => e.stopPropagation(),
       });
       requestAnimationFrame(() => { inp.focus(); inp.select(); });
       return inp;
@@ -2712,21 +2874,21 @@ function renderFocus() {
         const pace = subtimerPace(elSec);
         const pill = h("div", {
           class: `subtimer-pill ${isActive ? "active" : ""} ${status === "solved" ? "solved" : status === "review" ? "review" : ""}`,
-          role: "button",
-          tabindex: "0",
           "data-sub-id": sub.id,
-          "aria-pressed": String(isActive),
-          title: `${sub.label} — click to switch, double-click to rename`,
-          onclick: () => {
-            if (editingTarget?.id === sub.id) return;
-            engine.subtimerSelect(sub.id);
-          },
-          onkeydown: (e: KeyboardEvent) => {
-            // Enter activates the focused pill like Space; stopPropagation keeps the global
-            // focus handler (Enter = mark solved & next) from also firing for this pill.
-            if ((e.key === " " || e.key === "Enter") && e.target === pill) { e.preventDefault(); e.stopPropagation(); engine.subtimerSelect(sub.id); }
-          },
         },
+          h("button", {
+            type: "button",
+            class: "subtimer-pill-select",
+            "aria-pressed": String(isActive),
+            title: `${sub.label} — click to switch, double-click to rename`,
+            onclick: () => {
+              if (editingTarget?.id === sub.id) return;
+              engine.subtimerSelect(sub.id);
+            },
+            onkeydown: (e: KeyboardEvent) => {
+              if ((e.key === " " || e.key === "Enter") && e.target === e.currentTarget) { e.preventDefault(); e.stopPropagation(); engine.subtimerSelect(sub.id); }
+            },
+          },
           h("div", { class: "subtimer-pill-top" },
             editingTarget?.id === sub.id && editingTarget.where === "pill"
               ? makeRenameInput(sub)
@@ -2743,7 +2905,7 @@ function renderFocus() {
               : status === "review"
                 ? h("span", { class: "subtimer-pill-badge review", "aria-label": "Needs review" }, "?")
                 : null),
-          h("span", { class: "subtimer-pill-time" }, fmtStopwatch(elSec)),
+          h("span", { class: "subtimer-pill-time" }, fmtStopwatch(elSec))),
           h("button", {
             type: "button",
             class: "subtimer-reset",
@@ -2800,17 +2962,22 @@ function renderFocus() {
 }
 
 function chime() {
+  let ctx: AudioContext | null = null;
   try {
-    const ctx = new AudioContext();
+    ctx = new AudioContext();
+    const ac = ctx;
     [523.25, 659.25, 783.99].forEach((f, i) => {
-      const o = ctx.createOscillator(), g = ctx.createGain();
-      o.frequency.value = f; o.connect(g); g.connect(ctx.destination);
-      g.gain.setValueAtTime(0.0001, ctx.currentTime + i * 0.18);
-      g.gain.exponentialRampToValueAtTime(0.2, ctx.currentTime + i * 0.18 + 0.02);
-      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + i * 0.18 + 0.6);
-      o.start(ctx.currentTime + i * 0.18); o.stop(ctx.currentTime + i * 0.18 + 0.7);
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.frequency.value = f; o.connect(g); g.connect(ac.destination);
+      g.gain.setValueAtTime(0.0001, ac.currentTime + i * 0.18);
+      g.gain.exponentialRampToValueAtTime(0.2, ac.currentTime + i * 0.18 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + i * 0.18 + 0.6);
+      o.start(ac.currentTime + i * 0.18); o.stop(ac.currentTime + i * 0.18 + 0.7);
+      o.onended = () => { try { o.disconnect(); g.disconnect(); } catch { /* noop */ } };
     });
-  } catch { /* no audio */ }
+    const closeAt = ac.currentTime + 2 * 0.18 + 0.8;
+    window.setTimeout(() => { void ac.close().catch(() => {}); }, Math.max(0, (closeAt - ac.currentTime) * 1000));
+  } catch { /* no audio */ void ctx?.close().catch(() => {}); }
 }
 
 function openFinish() {
@@ -2956,12 +3123,26 @@ function openVoice() {
   const orb = h("div", { class: "orb" }, h("i"), h("i"), h("i"));
   const said = h("p", { class: "voice-said" }, "Listening…");
   const answer = h("p", { class: "voice-answer" });
-  const root = h("div", { class: "voice", role: "dialog", "aria-label": "Voice mode" },
+  const root = h("div", { class: "voice", role: "dialog", "aria-modal": "true", "aria-label": "Voice mode" },
     orb, said, answer,
     h("p", { class: "muted light" }, "Try: “I have robotics until 6 tomorrow”, “what's due this week?”, “start a focus session for AIME”"),
     h("button", { class: "btn glass", onclick: () => stop() }, svg(ICON.x), "Done"));
   document.body.appendChild(root);
-  const stop = () => { active = false; voice.abort(); voice.stopSpeaking(); root.classList.add("out"); setTimeout(() => root.remove(), 300); };
+  const stop = () => { active = false; voice.abort(); voice.stopSpeaking(); root.classList.add("out"); document.removeEventListener("keydown", onVoiceKey, true); setTimeout(() => root.remove(), 300); };
+  const onVoiceKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); stop(); }
+    else if (e.key === "Tab") {
+      const items = [...root.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex]:not([tabindex="-1"])')].filter((x) => x.offsetParent !== null);
+      if (items.length) {
+        const first = items[0], last = items[items.length - 1];
+        if (!root.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+        else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+    }
+  };
+  document.addEventListener("keydown", onVoiceKey, true);
+  root.querySelector<HTMLButtonElement>("button")?.focus();
   const loop = async () => {
     while (active) {
       orb.className = "orb listening"; said.textContent = "Listening…";
@@ -3385,11 +3566,17 @@ function openLoginSheet(preferPairing = false) {
     submitBtn.disabled = true;
     submitBtn.textContent = "Signing in…";
     try {
-      const r = await fetch("/api/login", {
+      let r: Response;
+      try {
+        r = await fetch("/api/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username: u, password: p }),
-      });
+          body: JSON.stringify({ username: u, password: p }),
+        });
+      } catch (err) {
+        showErr(`Sign-in failed: ${(err as Error).message || "network error"}`);
+        return;
+      }
       const j = await r.json().catch(() => ({})) as { ok?: boolean; token?: string; error?: string };
       if (!r.ok || !j.token) {
         showErr(j.error || "Invalid username or password");
@@ -3416,7 +3603,7 @@ function openLoginSheet(preferPairing = false) {
       h("div", { class: "stack", style: "margin-top:8px" },
         h("label", null, "Pairing link / token", pairInp),
         h("p", { class: "muted small" }, "On a new Mac or second device: paste the full pair link (https://…/#pair=…) from the relay, or the raw token. It signs in and pulls your schedule right away."),
-        h("div", { class: "row end" }, pairBtn)))), { locked: false });
+        h("div", { class: "row end" }, pairBtn)))), { locked: false, onClose: () => { if (!settled) tokenHintShown = true; } });
   pairBtn.addEventListener("click", async () => {
     errLine.hidden = true;
     const token = parsePairingToken(pairInp.value);
@@ -3526,7 +3713,7 @@ function openGoals() {
   draw();
   sheet("Goals, memory & context", h("div", { class: "stack" },
     h("h3", null, "Your goals"), list,
-    h("div", { class: "row wrap" }, text, kind, by, h("button", { type: "button", class: "btn primary sm", onclick: add }, "Add")),
+    h("div", { class: "row wrap" }, h("span", { style: "flex:1 1 200px;min-width:0" }, text), kind, by, h("button", { type: "button", class: "btn primary sm", onclick: add }, "Add")),
     h("h3", null, "What the coach has learned"), learned,
     h("h3", null, "Decisions it remembers"), kept,
     h("h3", null, "Hours per week, last 12 weeks"), trendBox,
@@ -3718,9 +3905,9 @@ function openSettings() {
     h("p", { class: "muted small" }, `School ${clockLabel(r.school_start)}–${clockLabel(r.school_end)} on weekdays${Object.entries(r.school_end_by_day ?? {}).length ? ` (out ${Object.entries(r.school_end_by_day ?? {}).map(([d, t]) => `${clockLabel(t)} ${["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][+d]}`).join(", ")})` : ""} · ${r.after_school_min}-min break after school · dinner ${clockLabel(r.dinner_start)} (${r.dinner_min} min) · lights out ${clockLabel(r.sleep_cutoff)} (never moved)`),
     h("label", null, "Commute after school (minutes)", commute),
     h("div", null, h("span", { class: "small muted" }, "Days kept completely free of study"), restRow),
-    h("div", { class: "row" },
-      h("label", { style: "flex:1" }, "Preferred weekday windows", quietWd),
-      h("label", { style: "flex:1" }, "Preferred weekend windows", quietWe)),
+    h("div", { class: "row wrap" },
+      h("label", { style: "flex:1 1 200px;min-width:0" }, "Preferred weekday windows", quietWd),
+      h("label", { style: "flex:1 1 200px;min-width:0" }, "Preferred weekend windows", quietWe)),
     h("h3", null, "Protected & fixed blocks"),
     h("p", { class: "muted small" }, "Auto-generated from your schedule rules and calendar events (classes, dinner, blackouts)."),
     protectedList,
@@ -3757,25 +3944,39 @@ function openSettings() {
     h("div", { class: "row wrap", style: "justify-content:space-between" },
       h("div", { class: "row" },
         h("button", { type: "button", class: "btn ghost sm", onclick: () => { const n = engine.clearSampleData(); toast(n ? `Cleared ${n} sample task(s).` : "No sample data found.", "ok"); } }, "Clear sample data"),
-        h("button", { type: "button", class: "btn ghost sm", onclick: () => { localStorage.removeItem("relay_token"); close(); openLoginSheet(); } }, "Sign out"),
+        h("button", { type: "button", class: "btn ghost sm", onclick: () => {
+          localStorage.removeItem("relay_token");
+          try { void Promise.resolve((store as unknown as { clearLocalSession?: () => Promise<void> | void }).clearLocalSession?.()).catch(() => {}); } catch { /* helper optional */ }
+          tokenHintShown = false;
+          close();
+          render();
+          openLoginSheet();
+        } }, "Sign out"),
         h("button", { type: "button", class: "btn ghost sm danger", onclick: async () => {
           if (!(await confirmSheet("Reset all data?", "Clears all tasks, blocks, sessions and AI usage to start fresh. The activity log and the daily backups (7 days) stay on the relay.", "Reset everything"))) return;
-          await api("/api/account/reset", {});
-          location.reload();
+          try {
+            await api("/api/account/reset", {});
+            location.reload();
+          } catch (err) { toast(`Reset failed: ${(err as Error).message}`, "warn"); }
         } }, "Reset all")),
       h("button", { class: "btn primary", onclick: () => {
       localStorage.setItem("ics_url", ics.value.trim());
       localStorage.setItem("motion", motion.checked ? "on" : "off");
       document.documentElement.dataset.motion = motion.checked ? "on" : "off";
-      const parseWins = (v: string, fb: string[]) => {
-        const list = v.split(",").map((x) => x.trim()).filter((x) => /^\d{2}:\d{2}-\d{2}:\d{2}$/.test(x));
-        return list.length ? list : fb;
+      const parseWins = (v: string, fb: string[], label: string): string[] | null => {
+        const raw = v.split(",").map((x) => x.trim()).filter(Boolean);
+        const bad = raw.filter((x) => !/^\d{2}:\d{2}-\d{2}:\d{2}$/.test(x) || (() => { const [a, b] = x.split("-"); const mins = (t: string) => (+t.slice(0, 2)) * 60 + (+t.slice(3)); return mins(a) >= mins(b) || mins(b) > 24 * 60; })());
+        if (bad.length) { toast(`Invalid ${label} window${bad.length > 1 ? "s" : ""}: ${bad.join(", ")} — use HH:MM-HH:MM, e.g. 16:15-18:30.`, "warn"); return null; }
+        return raw.length ? raw : fb;
       };
+      const parsedWd = parseWins(quietWd.value, r.quiet_weekday, "weekday");
+      const parsedWe = parseWins(quietWe.value, r.quiet_weekend, "weekend");
+      if (!parsedWd || !parsedWe) return;
       store.update((st) => {
         st.rules.commute_min = Math.max(0, Math.min(120, Number(commute.value) || 0));
         st.rules.rest_days = [...restDays].sort();
-        st.rules.quiet_weekday = parseWins(quietWd.value, st.rules.quiet_weekday);
-        st.rules.quiet_weekend = parseWins(quietWe.value, st.rules.quiet_weekend);
+        st.rules.quiet_weekday = parsedWd;
+        st.rules.quiet_weekend = parsedWe;
         for (const t of targets) { const b = st.buckets.find((x) => x.key === t.b.key); if (b) b.target_hours = Number(t.inp.value); }
         engine.replanInto(st);
       });
@@ -3797,6 +3998,7 @@ async function openConnections() {
     h("option", { value: "icloud" }, "iCloud Mail"),
     h("option", { value: "yahoo" }, "Yahoo Mail"),
     h("option", { value: "custom" }, "Custom IMAP/SMTP"));
+  if (["gmail", "icloud", "yahoo", "custom"].includes(String(cfg.email_provider ?? ""))) prov.value = String(cfg.email_provider);
   const emailUser = h("input", { type: "email", value: String(cfg.imap_user ?? ""), placeholder: "you@gmail.com" });
   const emailPass = h("input", { type: "password", placeholder: savedHint(cfg.imap_configured, "16-char Google App Password"), autocomplete: "off" });
   const emailFilters = h("input", { value: String(cfg.imap_filters ?? ""), placeholder: "esuhsd.org,counselor,robotics" });
@@ -3920,6 +4122,8 @@ async function openConnections() {
             llmModel.value = preset.model;
             modelDrafts[currentProvider] = { url: llmUrl.value, model: preset.model, context: llmCtx.value };
             drawModelPresets();
+            drawModelPool();
+            drawFreeCatalog();
           },
         }, h("strong", null, preset.label), h("code", null, preset.model), h("small", null, preset.note))))] : []),
     );
@@ -3980,24 +4184,30 @@ async function openConnections() {
         context,
         intelligence,
       ].filter(Boolean).join(" · ");
-      return h("button", {
-        type: "button",
+      return h("div", {
         class: `free-model-choice${selected ? " on" : ""}`,
-        "aria-pressed": String(selected),
+        role: "group",
+        "aria-label": `${model.name || model.id} · ${capabilities}`,
         title: `${model.id} · ${capabilities}`,
-        onclick: () => {
-          llmModel.value = model.id;
-          modelDrafts[currentProvider] = { url: llmUrl.value, model: model.id, context: llmCtx.value };
-          drawModelPool();
-          drawModelPresets();
-          drawFreeCatalog();
-        },
       },
-        h("span", { class: "free-model-rank" }, `#${rank}`),
-        h("span", { class: "free-model-main" },
-          h("strong", null, model.name || model.id),
-          h("code", null, model.id),
-          h("small", null, capabilities)),
+        h("button", {
+          type: "button",
+          class: "free-model-select",
+          "aria-pressed": String(selected),
+          title: `${model.id} · ${capabilities}`,
+          onclick: () => {
+            llmModel.value = model.id;
+            modelDrafts[currentProvider] = { url: llmUrl.value, model: model.id, context: llmCtx.value };
+            drawModelPool();
+            drawModelPresets();
+            drawFreeCatalog();
+          },
+        },
+          h("span", { class: "free-model-rank" }, `#${rank}`),
+          h("span", { class: "free-model-main" },
+            h("strong", null, model.name || model.id),
+            h("code", null, model.id),
+            h("small", null, capabilities))),
         h("span", { class: "free-model-actions" },
           h("span", { class: `pill${model.planner_compatible ? " warm" : ""}` }, fit),
           !selected ? h("button", {
@@ -4134,8 +4344,6 @@ async function openConnections() {
     btn.disabled = true; btn.textContent = "Saving & testing…";
     try {
       const res = await api<{ status: Record<string, unknown> }>("/api/integrations/config", {
-        method: "POST",
-        body: JSON.stringify({
           email_provider: prov.value,
           email_user: emailUser.value.trim(),
           email_password: emailPass.value.trim(),
@@ -4155,7 +4363,6 @@ async function openConnections() {
           local_llm_api_key: llmKey.value.trim(),
           llm_provider: currentProvider,
           local_llm_ctx: Number(llmCtx.value) || 32768,
-        }),
       });
       integrations = res.status;
       render();
@@ -4252,7 +4459,7 @@ async function openSetupWizard() {
   }, "Test Connection");
 
   const body = h("div", { class: "stack" });
-  const close = sheet("Welcome to Study Flow", body);
+  const close = sheet("Welcome to Study Flow", body, { onClose: () => { try { localStorage.setItem("setup_done", "1"); } catch { /* noop */ } } });
   const draw = () => {
     if (step === 1) {
       body.replaceChildren(
@@ -4344,11 +4551,12 @@ document.addEventListener("keydown", (e) => {
   const sheetEl = document.querySelector<HTMLElement>(".sheet");
   if (sheetEl && sheetEl.offsetParent !== null) return;
   if (document.querySelector(".focus")) return;
+  if (document.querySelector(".voice")) return;
   e.preventDefault(); (document.getElementById("ask") as HTMLInputElement | null)?.focus();
 });
 
 (async () => {
-  await store.load();
+  try { await store.load(); } finally { bootPending = false; render(); }
   engine.cfc = CfCScheduler.fromJSON(store.state.cfc);
   // NEVER replan from an unsynced/empty local copy: on a 401/403 (or before the first
   // successful pull) afterSync would mutate defaultState() into a pending local edit

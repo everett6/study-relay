@@ -49,14 +49,14 @@ var mcpToolsV2 = []tool{
 	},
 	{
 		Name:        "batch_update_schedule",
-		Description: "One-shot atomic write tool: apply multiple mutations (complete, add, move, cancel, swap, schedule_block, set_recurring, update_rules) in a single MCP round-trip, replan once, and return updated blocks.",
+		Description: "One-shot atomic write tool: apply multiple mutations (complete, dismiss, add, move, cancel, swap, schedule_block, set_recurring, update_rules) in a single MCP round-trip, replan once, and return updated blocks.",
 		InputSchema: obj(map[string]any{
 			"actions": map[string]any{
 				"type": "array",
 				"items": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"op":                      map[string]any{"type": "string", "enum": []string{"complete", "add", "move", "cancel", "swap", "schedule_block", "set_recurring", "update_rules"}},
+						"op":                      map[string]any{"type": "string", "enum": []string{"complete", "dismiss", "add", "move", "cancel", "swap", "schedule_block", "set_recurring", "update_rules"}},
 						"task_id":                 str("for complete/schedule_block"),
 						"match":                   str("substring match for complete/move/cancel/swap"),
 						"block_id":                str("for move/cancel/swap"),
@@ -64,6 +64,8 @@ var mcpToolsV2 = []tool{
 						"course":                  str("for add"),
 						"bucket":                  str("for swap/schedule_block"),
 						"category":                str("homework|quiz|test|lab|project"),
+						"work_mode":               map[string]any{"type": "string", "enum": []string{"homework", "classwork"}},
+						"priority":                map[string]any{"type": "string", "enum": []string{"high", "normal", "low"}},
 						"due_at":                  str("YYYY-MM-DDTHH:MM"),
 						"date":                    str("YYYY-MM-DD"),
 						"start":                   str("HH:MM"),
@@ -161,7 +163,7 @@ var mcpToolsV2 = []tool{
 		InputSchema: obj(map[string]any{
 			"query":           str("substring match on title or description"),
 			"course":          str("course filter"),
-			"status":          map[string]any{"type": "string", "enum": []string{"open", "done", "all"}},
+			"status":          map[string]any{"type": "string", "enum": []string{"open", "done", "all", "dismissed"}},
 			"due_within_days": num("only tasks due within N days"),
 		}),
 	},
@@ -279,7 +281,9 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 		var a struct {
 			Date string `json:"date"`
 		}
-		_ = json.Unmarshal(raw, &a)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
 		res, err := s.toolReplanNow(a.Date)
 		return res, true, err
 	case "triage_canvas_opportunities":
@@ -287,7 +291,9 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 			AutoSlot bool `json:"auto_slot"`
 			MaxItems int  `json:"max_items"`
 		}
-		_ = json.Unmarshal(raw, &a)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
 		res, err := s.toolTriageCanvas(a.AutoSlot, a.MaxItems)
 		return res, true, err
 	case "log_problem_set":
@@ -308,7 +314,9 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 		var a struct {
 			Bucket string `json:"bucket"`
 		}
-		_ = json.Unmarshal(raw, &a)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
 		res, err := s.toolGetNextProblems(a.Bucket)
 		return res, true, err
 	case "swap_block_focus":
@@ -328,7 +336,9 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 		var a struct {
 			Date string `json:"date"`
 		}
-		_ = json.Unmarshal(raw, &a)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
 		res, err := s.toolDailyBriefing(a.Date)
 		return res, true, err
 	case "get_planning_context":
@@ -347,14 +357,18 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 			Days       int    `json:"days"`
 			MinMinutes int    `json:"min_minutes"`
 		}
-		_ = json.Unmarshal(raw, &a)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
 		res, err := s.toolFindFreeSlots(a.Date, a.Days, a.MinMinutes)
 		return res, true, err
 	case "reschedule_missed_blocks":
 		var a struct {
 			Date string `json:"date"`
 		}
-		_ = json.Unmarshal(raw, &a)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
 		res, err := s.toolRescheduleMissed(a.Date)
 		return res, true, err
 	case "search_tasks":
@@ -364,7 +378,9 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 			Status        string `json:"status"`
 			DueWithinDays int    `json:"due_within_days"`
 		}
-		_ = json.Unmarshal(raw, &a)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
 		res, err := s.toolSearchTasks(a.Query, a.Course, a.Status, a.DueWithinDays)
 		return res, true, err
 	case "delete_task_or_event":
@@ -383,7 +399,9 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 			TaskID string `json:"task_id"`
 			Match  string `json:"match"`
 		}
-		_ = json.Unmarshal(raw, &a)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
 		res, err := s.toolGetAssignmentDetails(a.TaskID, a.Match)
 		return res, true, err
 	case "approve_all":
@@ -505,6 +523,7 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 	now := s.now()
 	applied := []string{}
 	warnings := []string{}
+	itemErrors := []string{}
 	var snap map[string]any
 	_, st, err := s.store.Update(func(st *State) error {
 		warn := func(b Block) {
@@ -555,6 +574,7 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 					}
 				}
 				if t == nil {
+					itemErrors = append(itemErrors, fmt.Sprintf("%s: no matching open task (task_id=%q match=%q)", op.Op, op.TaskID, op.Match))
 					continue
 				}
 				if op.Op == "dismiss" {
@@ -565,20 +585,47 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				s.freeTaskBlocks(st, t.ID, now, op.Op == "complete")
 				applied = append(applied, op.Op+":"+t.Title)
 			case "add":
-				if op.Title == "" {
+				if strings.TrimSpace(op.Title) == "" {
+					itemErrors = append(itemErrors, "add: title is required")
 					continue
 				}
+				if op.EstMin != nil && (*op.EstMin < 5 || *op.EstMin > 1200) {
+					itemErrors = append(itemErrors, fmt.Sprintf("add %q: estimated_minutes must be 5..1200, got %v", op.Title, *op.EstMin))
+					continue
+				}
+				if op.Load != nil && (*op.Load < 1 || *op.Load > 5) {
+					itemErrors = append(itemErrors, fmt.Sprintf("add %q: cognitive_load must be 1..5, got %v", op.Title, *op.Load))
+					continue
+				}
+				if op.WorkMode != "" && op.WorkMode != "homework" && op.WorkMode != "classwork" {
+					itemErrors = append(itemErrors, fmt.Sprintf("add %q: work_mode must be homework or classwork, got %q", op.Title, op.WorkMode))
+					continue
+				}
+				if op.Priority != "" && op.Priority != "high" && op.Priority != "normal" && op.Priority != "low" {
+					itemErrors = append(itemErrors, fmt.Sprintf("add %q: priority must be high, normal, or low, got %q", op.Title, op.Priority))
+					continue
+				}
+				if op.DueAt != "" {
+					if _, err := parseLocal(op.DueAt, s.loc); err != nil {
+						itemErrors = append(itemErrors, fmt.Sprintf("add %q: due_at must be YYYY-MM-DDTHH:MM, got %q", op.Title, op.DueAt))
+						continue
+					}
+				}
 				est := 45
-				if op.EstMin != nil && *op.EstMin >= 5 {
+				if op.EstMin != nil {
 					est = int(*op.EstMin + 0.5)
 				}
 				load := 3
-				if op.Load != nil && *op.Load >= 1 && *op.Load <= 5 {
+				if op.Load != nil {
 					load = int(*op.Load + 0.5)
 				}
 				cat := op.Cat
 				if cat == "" {
 					cat = "homework"
+				}
+				if _, ok := baseMinutes[cat]; !ok {
+					itemErrors = append(itemErrors, fmt.Sprintf("add %q: unknown category %q (want homework|quiz|test|lab|project)", op.Title, cat))
+					continue
 				}
 				pri := op.Priority
 				if pri == "normal" {
@@ -593,17 +640,24 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				st.Tasks = append(st.Tasks, t)
 				applied = append(applied, "add:"+t.Title)
 			case "cancel":
+				matched := false
 				for i := range st.Blocks {
 					b := &st.Blocks[i]
 					if matchPlannedBlock(b, op.BlockID, op.Match) {
 						applied = append(applied, "cancel:"+s.cancelBlock(st, i).Title)
+						matched = true
 						break
 					}
 				}
+				if !matched {
+					itemErrors = append(itemErrors, fmt.Sprintf("cancel: no matching block (block_id=%q match=%q)", op.BlockID, op.Match))
+				}
 			case "move":
+				matched := false
 				for i := range st.Blocks {
 					b := &st.Blocks[i]
 					if matchPlannedBlock(b, op.BlockID, op.Match) {
+						matched = true
 						if op.Date != "" && op.Start != "" {
 							dur := 45 * time.Minute
 							if sT, e1 := time.ParseInLocation(localLayout, b.Start, s.loc); e1 == nil {
@@ -622,12 +676,20 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 								clearHiddenHoldsOver(st, b.Start, b.End, s.loc)
 								applied = append(applied, "move:"+b.Title)
 								warn(*b)
+							} else {
+								itemErrors = append(itemErrors, fmt.Sprintf("move %q: invalid date/start/end (%q %q %q)", b.Title, op.Date, op.Start, op.End))
 							}
+						} else {
+							itemErrors = append(itemErrors, fmt.Sprintf("move %q: date and start are required", b.Title))
 						}
 						break
 					}
 				}
+				if !matched {
+					itemErrors = append(itemErrors, fmt.Sprintf("move: no matching block (block_id=%q match=%q)", op.BlockID, op.Match))
+				}
 			case "swap":
+				matched := false
 				for i := range st.Blocks {
 					b := &st.Blocks[i]
 					if matchPlannedBlock(b, op.BlockID, op.Match) {
@@ -639,8 +701,12 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 						}
 						b.Locked = true
 						applied = append(applied, "swap:"+b.Title)
+						matched = true
 						break
 					}
+				}
+				if !matched {
+					itemErrors = append(itemErrors, fmt.Sprintf("swap: no matching block (block_id=%q match=%q)", op.BlockID, op.Match))
 				}
 			case "schedule_block":
 				if op.Date == "" || op.Start == "" || op.End == "" || op.Title == "" {
@@ -689,6 +755,8 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				if did {
 					applied = append(applied, "update_rules")
 				}
+			default:
+				itemErrors = append(itemErrors, fmt.Sprintf("unknown op %q", op.Op))
 			}
 		}
 		if replan {
@@ -703,6 +771,9 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 		return nil, err
 	}
 	snap["applied"] = applied
+	if len(itemErrors) > 0 {
+		snap["errors"] = itemErrors
+	}
 	if len(warnings) > 0 {
 		snap["warnings"] = warnings
 	}
@@ -804,6 +875,9 @@ func (s *Server) toolLogProblemSet(bucket, topic string, attempted, solved int, 
 	var reviewTask *Task
 	_, _, err := s.store.Update(func(st *State) error {
 		bKey := strings.ToUpper(strings.TrimSpace(bucket))
+		if bKey == "" || st.bucket(bKey) == nil {
+			return fmt.Errorf("unknown bucket %q", bucket)
+		}
 		st.Problems = append(st.Problems, ProblemLog{
 			ID: "prob-" + s.newID(), Bucket: bKey, Topic: topic, Attempted: attempted,
 			Solved: solved, ErrorType: errType, At: now.Format(localLayout),
@@ -884,6 +958,12 @@ func (s *Server) toolSwapBlockFocus(blockID, match, newTitle, bucket, taskID str
 	var swapped *Block
 	var snap map[string]any
 	_, _, err := s.store.Update(func(st *State) error {
+		if bucket != "" && st.bucket(strings.ToUpper(bucket)) == nil {
+			return fmt.Errorf("unknown bucket %q", bucket)
+		}
+		if taskID != "" && st.task(taskID) == nil {
+			return fmt.Errorf("no task %s", taskID)
+		}
 		for i := range st.Blocks {
 			b := &st.Blocks[i]
 			if matchPlannedBlock(b, blockID, match) {
@@ -1192,7 +1272,7 @@ func isQuietAt(r Rules, t time.Time) bool {
 	}
 	wins := r.QuietByDay[fmt.Sprintf("%d", wd)]
 	if len(wins) == 0 {
-		if wd <= 5 {
+		if isSchoolDay(r, t) {
 			wins = r.QuietWeekday
 		} else {
 			wins = r.QuietWeekend
@@ -1247,15 +1327,22 @@ func (s *Server) toolSearchTasks(query, course, status string, dueWithinDays int
 	if err != nil {
 		return nil, err
 	}
+	status = strings.ToLower(strings.TrimSpace(status))
 	if status == "" {
 		status = "open"
+	}
+	if status != "open" && status != "done" && status != "all" && status != "dismissed" {
+		return nil, fmt.Errorf("status must be open, done, all, or dismissed")
 	}
 	q := strings.ToLower(strings.TrimSpace(query))
 	cFilter := strings.ToLower(strings.TrimSpace(course))
 	now := s.now()
 	var cutoff time.Time
+	var lowerBound time.Time
 	if dueWithinDays > 0 {
 		cutoff = now.AddDate(0, 0, dueWithinDays)
+		// "due within N days" means upcoming, not overdue: exclude tasks already due.
+		lowerBound = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	}
 	matches := []Task{}
 	for _, t := range st.Tasks {
@@ -1273,7 +1360,7 @@ func (s *Server) toolSearchTasks(query, course, status string, dueWithinDays int
 				continue
 			}
 			dt, err := parseLocal(t.DueAt, s.loc)
-			if err != nil || dt.After(cutoff) {
+			if err != nil || dt.After(cutoff) || dt.Before(lowerBound) {
 				continue
 			}
 		}

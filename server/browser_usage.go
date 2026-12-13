@@ -741,8 +741,8 @@ func (s *Server) postBrowserUsageHTTP(w http.ResponseWriter, r *http.Request) {
 			trimDayDomains(&day, maxBrowserDomainsDay)
 			day.HourlyStudySec = mergeHourlySec(day.HourlyStudySec, body.HourlyStudySec)
 			day.HourlyDistSec = mergeHourlySec(day.HourlyDistSec, body.HourlyDistSec)
-			day.BlockedAttempts = clampInt(body.BlockedAttempts, 0, maxBrowserDailyDomSec)
-			day.Bypasses = clampInt(body.Bypasses, 0, maxBrowserDailyDomSec)
+			day.BlockedAttempts = clampInt(day.BlockedAttempts+clampInt(body.BlockedAttempts, 0, maxBrowserDailyDomSec), 0, maxBrowserDailyDomSec)
+			day.Bypasses = clampInt(day.Bypasses+clampInt(body.Bypasses, 0, maxBrowserDailyDomSec), 0, maxBrowserDailyDomSec)
 			for _, bl := range body.BypassLogs {
 				dom := sanitizeDomain(bl.Domain)
 				if dom == "" {
@@ -752,7 +752,7 @@ func (s *Server) postBrowserUsageHTTP(w http.ResponseWriter, r *http.Request) {
 				if at == "" {
 					at = now.Format(localLayout)
 				} else if len(at) > 32 {
-					at = at[:32]
+					at = truncateRunes(at, 32)
 				}
 				br := sanitizeBrowserName(bl.Browser)
 				if br == "" {

@@ -11,6 +11,13 @@ export function fmtLocal(d: Date): string {
 }
 
 export function parseLocal(s: string): Date {
+  // Strings carrying an explicit zone (trailing Z or ±HH:MM / ±HHMM offset) denote an
+  // absolute instant: let Date parse them instead of slicing the wall-clock fields,
+  // which would silently read a UTC/offset timestamp as local time.
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s.trim())) {
+    const d = new Date(s);
+    if (Number.isFinite(d.getTime())) return d;
+  }
   const [date, time = "00:00"] = s.split("T");
   const [y, m, d] = date.split("-").map(Number);
   const [hh, mm] = time.slice(0, 5).split(":").map(Number);
@@ -18,8 +25,9 @@ export function parseLocal(s: string): Date {
 }
 
 export function hm(s: string): number {
-  const [h, m] = s.split(":").map(Number);
-  return h * 60 + (m || 0);
+  const [h, m] = (s ?? "").split(":").map(Number);
+  if (!Number.isFinite(h)) return 0;
+  return h * 60 + (Number.isFinite(m) ? m : 0);
 }
 
 export function atMin(day: Date, minutes: number): Date {

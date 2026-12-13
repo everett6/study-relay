@@ -69,7 +69,7 @@ type LinkedAccount struct {
 	ID              string `json:"id"`
 	Name            string `json:"name"`
 	Role            string `json:"role,omitempty"`
-	TokenHash       string `json:"token_hash"` // persisted in state; stripped from every API response
+	TokenHash       string `json:"token_hash,omitempty"` // persisted in SQLite; stripped by sanitizeStateForClient from EVERY API-bound State copy (sync/409/export)
 	CanAddTasks     bool   `json:"can_add_tasks"`
 	CanAddEvents    bool   `json:"can_add_events"`
 	CanViewSchedule bool   `json:"can_view_schedule"`
@@ -401,6 +401,10 @@ type Task struct {
 	Steps []WorkStep `json:"steps,omitempty"`
 	// DoToday marks a task that must be scheduled today even if daily caps or soft buffers are full.
 	DoToday bool `json:"do_today,omitempty"`
+	// DoTodayDate is the YYYY-MM-DD the do_today pin was set for; once today
+	// passes it, the pin expires (mirrors web types.ts Task.do_today_date).
+	// Without it the browser's pin date is dropped on Go round-trip.
+	DoTodayDate string `json:"do_today_date,omitempty"`
 	// Priority: high pulls work forward, low yields to everything else; empty = normal.
 	Priority string `json:"priority,omitempty"`
 	// ReviewGap marks a spaced review: the planner keeps it off the days before it is due.
@@ -473,17 +477,18 @@ type Timer struct {
 }
 
 type Session struct {
-	ID         string     `json:"id"`
-	Bucket     string     `json:"bucket"`
-	TaskID     string     `json:"task_id,omitempty"`
-	PlannedMin int        `json:"planned_min"`
-	ActualMin  float64    `json:"actual_min"`
-	Energy     string     `json:"energy"`
-	Outcome    string     `json:"outcome"`
-	Confidence int        `json:"confidence,omitempty"`
-	Note       string     `json:"note,omitempty"`
-	Subtimers  []Subtimer `json:"subtimers,omitempty"`
-	EndedAt    string     `json:"ended_at"`
+	ID               string     `json:"id"`
+	Bucket           string     `json:"bucket"`
+	TaskID           string     `json:"task_id,omitempty"`
+	PlannedMin       int        `json:"planned_min"`
+	ActualMin        float64    `json:"actual_min"`
+	Energy           string     `json:"energy"`
+	Outcome          string     `json:"outcome"`
+	Confidence       int        `json:"confidence,omitempty"`
+	Note             string     `json:"note,omitempty"`
+	Subtimers        []Subtimer `json:"subtimers,omitempty"`
+	ActiveSubtimerID string     `json:"active_subtimer_id,omitempty"`
+	EndedAt          string     `json:"ended_at"`
 }
 
 type Feedback struct {
@@ -772,7 +777,53 @@ func (s *State) fillDefaults() {
 	if len(s.Sessions) > 500 { // keep the document small
 		s.Sessions = s.Sessions[len(s.Sessions)-500:]
 	}
+	// Required-array fields must never serialise as JSON null (web types.ts
+	// declares them required; schedule.ts/engine.ts call .map/.length on them).
+	if s.Meta.AtRisk == nil {
+		s.Meta.AtRisk = []AtRisk{}
+	}
+	if s.Rules.QuietWeekday == nil {
+		s.Rules.QuietWeekday = []string{}
+	}
+	if s.Rules.QuietWeekend == nil {
+		s.Rules.QuietWeekend = []string{}
+	}
+	if s.Rules.SchoolDays == nil {
+		s.Rules.SchoolDays = []int{}
+	}
+	for i := range s.Tasks {
+		if s.Tasks[i].Blocks == nil {
+			s.Tasks[i].Blocks = []int{}
+		}
+		if s.Tasks[i].Comments == nil {
+			s.Tasks[i].Comments = []string{}
+		}
+	}
+	for i := range s.Sessions {
+		if s.Sessions[i].Subtimers == nil {
+			s.Sessions[i].Subtimers = []Subtimer{}
+		}
+	}
 	if len(s.Feedback) > 200 {
 		s.Feedback = s.Feedback[len(s.Feedback)-200:]
 	}
+}
+
+// sanitizeStateForClient returns a copy of st that is safe to serialise to a
+// browser/API client: linked-account token hashes are always blanked. The
+// persisted document in SQLite (store.go) keeps the real hashes — this only
+// affects API-bound copies (GET /api/sync, postSync 409s, /api/export/json).
+// Every handler that serialises a full State to a client MUST pass it through
+// here first (grep: "state": sanitizeStateForClient).
+func sanitizeStateForClient(st State) State {
+	if len(st.LinkedAccounts) == 0 {
+		return st
+	}
+	out := st
+	out.LinkedAccounts = make([]LinkedAccount, len(st.LinkedAccounts))
+	for i, a := range st.LinkedAccounts {
+		a.TokenHash = ""
+		out.LinkedAccounts[i] = a
+	}
+	return out
 }

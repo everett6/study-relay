@@ -292,10 +292,22 @@ func htmlText(s string, limit int) string {
 		}
 		return " "
 	}))
-	if len(s) > limit {
-		s = s[:limit] + "…"
+	return truncateRunes(s, limit) + ellipsisIfTruncated(s, limit)
+}
+
+// ellipsisIfTruncated returns "…" when s has more than n runes.
+func ellipsisIfTruncated(s string, n int) string {
+	if n <= 0 {
+		return ""
 	}
-	return s
+	c := 0
+	for range s {
+		c++
+		if c > n {
+			return "…"
+		}
+	}
+	return ""
 }
 
 var courseCodeRe = regexp.MustCompile(`^[A-Z]{1,2}-([A-Z])`)
@@ -594,8 +606,28 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 		if list == nil {
 			list = []map[string]any{}
 		}
+		// Keep the soonest 60: sort by due_at ascending (nil/empty due last,
+		// ties keep discovery order), then take the first 60.
+		sort.SliceStable(list, func(i, j int) bool {
+			di, _ := list[i]["due_at"].(*string)
+			dj, _ := list[j]["due_at"].(*string)
+			si, sj := "", ""
+			if di != nil {
+				si = *di
+			}
+			if dj != nil {
+				sj = *dj
+			}
+			if si == "" && sj != "" {
+				return false
+			}
+			if sj == "" && si != "" {
+				return true
+			}
+			return si < sj
+		})
 		if len(list) > 60 {
-			list = list[len(list)-60:]
+			list = list[:60]
 		}
 		out["assignments"] = list
 	case "announcements":
@@ -1017,7 +1049,10 @@ func (s *Server) pollDiscord(ctx context.Context) ([]InboxItem, error) {
 	}
 	items := []InboxItem{}
 	for _, ch := range d.ChannelIDs {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, d.APIBase+"/channels/"+url.PathEscape(ch)+"/messages?limit=30", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, d.APIBase+"/channels/"+url.PathEscape(ch)+"/messages?limit=30", nil)
+		if err != nil {
+			return items, fmt.Errorf("discord request: %w", err)
+		}
 		req.Header.Set("Authorization", "Bot "+d.BotToken)
 		resp, err := s.client.Do(req)
 		if err != nil {
@@ -1042,8 +1077,8 @@ func (s *Server) pollDiscord(ctx context.Context) ([]InboxItem, error) {
 				continue
 			}
 			text := m.Content
-			if len(text) > 1500 {
-				text = text[:1500] + "…"
+			if len([]rune(text)) > 1500 {
+				text = truncateRunes(text, 1500) + "…"
 			}
 			items = append(items, InboxItem{Source: "discord", ExternalID: "discord:" + m.ID, From: m.Author.Username,
 				Subject: firstLine(text, 80), Text: text, ReceivedAt: m.Timestamp, Tags: []string{"club"},
@@ -1060,11 +1095,14 @@ func (s *Server) postDiscord(ctx context.Context, content string) error {
 	if err := checkPostableURL(s.integ().Discord.WebhookURL); err != nil {
 		return fmt.Errorf("DISCORD_WEBHOOK_URL: %w", err)
 	}
-	if len(content) > 1900 {
-		content = content[:1900] + "…"
+	if len([]rune(content)) > 1900 {
+		content = truncateRunes(content, 1900) + "…"
 	}
 	body, _ := json.Marshal(map[string]any{"content": content, "allowed_mentions": map[string]any{"parse": []string{}}})
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, s.integ().Discord.WebhookURL, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.integ().Discord.WebhookURL, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("discord webhook request: %w", err)
+	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := s.client.Do(req)
 	if err != nil {
@@ -1079,8 +1117,8 @@ func (s *Server) postDiscord(ctx context.Context, content string) error {
 
 func firstLine(s string, n int) string {
 	s = strings.TrimSpace(strings.SplitN(s, "\n", 2)[0])
-	if len(s) > n {
-		s = s[:n] + "…"
+	if len([]rune(s)) > n {
+		s = truncateRunes(s, n) + "…"
 	}
 	return s
 }
@@ -1245,8 +1283,8 @@ func parseEmail(raw []byte, cfg IMAPConfig) (InboxItem, bool) {
 		when = t.Format(time.RFC3339)
 	}
 	text := bodyText(msg.Header.Get("Content-Type"), msg.Header.Get("Content-Transfer-Encoding"), msg.Body)
-	if len(text) > 1500 {
-		text = text[:1500] + "…"
+	if len([]rune(text)) > 1500 {
+		text = truncateRunes(text, 1500) + "…"
 	}
 	return InboxItem{Source: "email", From: from, Subject: subj, Text: text, ReceivedAt: when, Tags: tags}, true
 }
@@ -1403,7 +1441,9 @@ func (s *Server) pollLoop(ctx context.Context) {
 		in := s.integ()
 		st := in.Status()
 		pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		if st["discord_read"].(bool) || st["email_read"].(bool) {
+		discordRead, _ := st["discord_read"].(bool)
+		emailRead, _ := st["email_read"].(bool)
+		if discordRead || emailRead {
 			_, _ = s.pollOnce(pctx)
 		}
 		if in.CanvasToken != "" {

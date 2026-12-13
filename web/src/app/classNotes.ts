@@ -416,7 +416,9 @@ export async function setClassNotesSaveAudio(enabled: boolean, apiFn: ApiFn = ap
 
 export interface FreeModelOption { id: string; name: string }
 
-/** Free (:free) model IDs from a GET /api/llm/models payload; falls back to every model listed. */
+/** Free (:free) model IDs from a GET /api/llm/models payload. NEVER falls back to paid models:
+ *  when the catalog has no :free model this returns [] and callers keep the
+ *  "Default free model" option (the relay then picks its own free default). */
 export function normalizeFreeModels(raw: unknown): FreeModelOption[] {
   const list = Array.isArray(raw) ? raw
     : Array.isArray((raw as { models?: unknown })?.models) ? (raw as { models: unknown[] }).models : [];
@@ -427,8 +429,12 @@ export function normalizeFreeModels(raw: unknown): FreeModelOption[] {
     const id = typeof r.id === "string" ? r.id : "";
     if (id) all.push({ id, name: typeof r.name === "string" && r.name ? r.name : id });
   }
-  const free = all.filter((m) => m.id.includes(":free"));
-  return free.length ? free : all;
+  return all.filter((m) => m.id.includes(":free"));
+}
+
+/** True when a model id is explicitly a :free variant (or empty = relay default). */
+export function isFreeModelId(model: string): boolean {
+  return !model || model.includes(":free");
 }
 
 export async function fetchFreeModels(apiFn: ApiFn = api): Promise<FreeModelOption[]> {
@@ -494,8 +500,11 @@ export function parseDistilledHomework(markdown: string, course = ""): Extracted
 export async function distillTranscriptWithModel(
   transcript: string, model: string, className = "", apiFn: ApiFn = api,
 ): Promise<string> {
+  // Enforce :free — a paid model id must never be sent from this picker; the
+  // empty model means "relay default" (which is itself a free model).
+  const safeModel = isFreeModelId(model) ? model : "";
   const resp = await apiFn<{ choices?: unknown }>("/api/llm/chat", {
-    ...(model ? { model } : {}),
+    ...(safeModel ? { model: safeModel } : {}),
     messages: [
       { role: "system", content: "You turn lecture transcripts into concise Markdown study notes." },
       { role: "user", content: buildDistillPrompt(transcript, className) },
@@ -622,9 +631,13 @@ export function voiceSignatureFromSamples(
   for (let f = 0; f < frameCount; f++) rmsList.push(rmsOf(f * size));
   const sorted = [...rmsList].sort((a, b) => a - b);
   const maxRms = sorted[sorted.length - 1] ?? 0;
-  // Noise floor from the quietest frames, but never above 60% of the loudest
-  // frame — a uniformly loud recording (every frame voiced) must still pass.
-  const noiseFloor = Math.max(0.005, Math.min(sorted[Math.floor(0.2 * (sorted.length - 1))] * 1.5, maxRms * 0.6));
+  // Noise floor: calibrated above quiet-room hum. The 20th-percentile frame is
+  // room tone in a real class; require voiced frames to clear it by 1.8x (and
+  // an absolute 0.008 RMS) so constant mic hiss/RMS ~0.005 is not "voiced" at
+  // 60fps. Capped at 60% of the loudest frame so a uniformly loud recording
+  // (every frame voiced) still passes.
+  const p20 = sorted[Math.floor(0.2 * (sorted.length - 1))] ?? 0;
+  const noiseFloor = Math.max(0.008, Math.min(p20 * 1.8, maxRms * 0.6));
   let centroidSum = 0;
   let zcrSum = 0;
   let energySum = 0;
@@ -666,11 +679,18 @@ export function voiceSignatureFromSamples(
  */
 export async function analyzeAudioBlobVoice(blob: Blob): Promise<VoiceSignature | null> {
   try {
-    const g = globalThis as unknown as { OfflineAudioContext?: typeof OfflineAudioContext; AudioContext?: typeof AudioContext };
-    const Ctor = g.OfflineAudioContext ?? g.AudioContext;
+    const g = globalThis as unknown as {
+      OfflineAudioContext?: typeof OfflineAudioContext;
+      webkitOfflineAudioContext?: typeof OfflineAudioContext;
+      AudioContext?: typeof AudioContext;
+      webkitAudioContext?: typeof AudioContext;
+    };
+    const Ctor = g.OfflineAudioContext ?? g.webkitOfflineAudioContext;
     if (!Ctor || !blob || typeof blob.arrayBuffer !== "function") return null;
     const buf = await blob.arrayBuffer();
     if (!buf.byteLength) return null;
+    // OfflineAudioContext(1, 16000, 16000) is the only valid construction;
+    // never fall back to `new AudioContext(1, 16000, 16000)` (invalid args throw).
     const ctx = new Ctor(1, 16000, 16000);
     const audio = await ctx.decodeAudioData(buf.slice(0));
     const channel = audio.getChannelData(0);
@@ -796,9 +816,15 @@ export function normalizeTeacherClassProfiles(raw: unknown): TeacherClassProfile
   return out;
 }
 
-function profileMatchKey(className: string, teacher = ""): string {
-  return `${className.trim().toLowerCase()}|${teacher.trim().toLowerCase()}`;
+/** Normalize a class name for dedupe/matching (case + whitespace insensitive). */
+export function normalizedClassKey(className: string): string {
+  return (className || "").trim().toLowerCase().replace(/\s+/g, " ");
 }
+
+function profileMatchKey(className: string, teacher = ""): string {
+  return `${normalizedClassKey(className)}|${teacher.trim().toLowerCase()}`;
+}
+void profileMatchKey;
 
 /** Index by class name (lowercased) for schedule matching; first profile wins per class. */
 function profilesByClass(profiles: TeacherClassProfile[]): Map<string, TeacherClassProfile> {
@@ -890,12 +916,17 @@ export function classifyTeacherClass(opts: ClassifyOpts): ClassificationResult {
   }
 
   // Candidate universe: learned profiles first, then calendar/context/class names.
+  // DEDUPLICATED BY NORMALIZED CLASS NAME (not class|teacher): the same class
+  // arriving via profiles/classes/contexts/events must be ONE candidate, with
+  // teacher hints merged — otherwise duplicates split/double-count evidence.
   const universe = new Map<string, { className: string; teacher: string }>();
   const addCandidate = (className: string, teacher = "") => {
     const cn = (className || "").trim();
     if (!cn) return;
-    const k = profileMatchKey(cn, teacher);
-    if (!universe.has(k)) universe.set(k, { className: cn, teacher: teacher.trim() });
+    const k = cn.toLowerCase().replace(/\s+/g, " ");
+    const existing = universe.get(k);
+    if (!existing) universe.set(k, { className: cn, teacher: teacher.trim() });
+    else if (!existing.teacher && teacher.trim()) existing.teacher = teacher.trim();
   };
   for (const p of profiles) addCandidate(p.class_name, p.teacher ?? "");
   for (const c of opts.classes ?? []) addCandidate(c);
@@ -911,7 +942,7 @@ export function classifyTeacherClass(opts: ClassifyOpts): ClassificationResult {
   const reasonsByKey = new Map<string, string[]>();
 
   for (const cand of universe.values()) {
-    const key = profileMatchKey(cand.className, cand.teacher);
+    const key = cand.className.trim().toLowerCase().replace(/\s+/g, " ");
     const profile = byClass.get(cand.className.trim().toLowerCase());
     const ctx = ctxByCourse.get(cand.className.trim().toLowerCase());
     const teacher = cand.teacher || profile?.teacher || ctx?.teacher || "";
@@ -930,6 +961,10 @@ export function classifyTeacherClass(opts: ClassifyOpts): ClassificationResult {
       }
     }
     if (lexMax > 0) lex /= lexMax;
+    // Saturating lexical score: lexMax (sum of up to 60 keyword weights) dilutes
+    // a short chunk to ~0 even on a perfect match. Use lex / (lex + 1.5) instead
+    // so a few strong hits already score meaningfully, capped at 1.
+    const lexSat = profile && lexMax > 0 ? Math.min(1, lex / (lex + 1.5)) : 0;
     let nodeScore = 0;
     const classNodes = (opts.nodes ?? []).filter((n) => (n.class_name || "").toLowerCase() === cand.className.trim().toLowerCase());
     if (classNodes.length) {
@@ -951,7 +986,7 @@ export function classifyTeacherClass(opts: ClassifyOpts): ClassificationResult {
       ctxScore = Math.min(1, hits / 8);
     }
     const lexParts: Array<[number, number]> = [];
-    if (profile && lexMax > 0) lexParts.push([0.55, lex]);
+    if (profile && lexMax > 0) lexParts.push([0.55, lexSat]);
     if (classNodes.length) lexParts.push([0.2, nodeScore]);
     if (teacherName) lexParts.push([0.15, teacherScore]);
     if (kwSet) lexParts.push([0.1, ctxScore]);
@@ -1007,7 +1042,17 @@ export function classifyTeacherClass(opts: ClassifyOpts): ClassificationResult {
       if (voiceScore >= 0.6) reasons.push(`voice sounds like ${teacher || cand.className}`);
     }
 
-    const score = weightTotal > 0 ? weighted / weightTotal : 0;
+    // Cold-start prior: a candidate known ONLY from a bare classes[]/events[]
+    // name (no profile, no context) has no lexical/voice/schedule evidence of
+    // its own. Its renormalized score would be 0/0 -> 0, but a context-only or
+    // event-only rival can still win on a single weak signal. Give bare
+    // candidates a small floor prior ONLY when nothing learned exists at all;
+    // when learned profiles/contexts exist, bare entries get no prior so they
+    // cannot outrank a learned profile on short text.
+    const hasLearned = profiles.length > 0 || contexts.length > 0;
+    const isBare = !profile && !ctx;
+    const prior = isBare && !hasLearned ? 0.05 : 0;
+    const score = weightTotal > 0 ? weighted / weightTotal : prior;
     scored.push({ className: cand.className, teacher, score });
     reasonsByKey.set(key, reasons);
   }
@@ -1015,13 +1060,21 @@ export function classifyTeacherClass(opts: ClassifyOpts): ClassificationResult {
   scored.sort((a, b) => b.score - a.score || a.className.localeCompare(b.className));
   const top = scored[0];
   if (!top) return { className: "", teacher: "", confidence: 0, reasons: [], candidates: [] };
-  const evidence = profiles.reduce((s, p) => s + Math.max(1, p.note_count || 0), 0) + (opts.nodes?.length ?? 0);  const evidenceCap = Math.min(0.95, 0.35 + 0.6 * (1 - Math.exp(-evidence / 6)));
+  // Per-class evidence (NOT a global sum across unrelated classes): only the
+  // winning class's own profile note_count + its nodes + a context/event hit
+  // count toward its confidence cap. A mature unrelated profile must not
+  // inflate confidence for a bare cold-start winner.
+  const topProfile = byClass.get(top.className.trim().toLowerCase());
+  const topNodes = (opts.nodes ?? []).filter((n) => (n.class_name || "").toLowerCase() === top.className.trim().toLowerCase()).length;
+  const topCtx = ctxByCourse.has(top.className.trim().toLowerCase());
+  const evidence = (topProfile ? Math.max(1, topProfile.note_count || 0) : 0) + topNodes + (topCtx ? 1 : 0);
+  const evidenceCap = Math.min(0.95, 0.35 + 0.6 * (1 - Math.exp(-evidence / 6)));
   const confidence = Math.round(Math.min(1, Math.max(0, top.score)) * evidenceCap * 1000) / 1000;
   return {
     className: top.className,
     teacher: top.teacher,
     confidence,
-    reasons: reasonsByKey.get(profileMatchKey(top.className, top.teacher)) ?? [],
+    reasons: reasonsByKey.get(top.className.trim().toLowerCase().replace(/\s+/g, " ")) ?? [],
     candidates: scored.slice(0, 5),
   };
 }
@@ -1345,23 +1398,29 @@ export async function retryPendingClassNotes(
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
 ): Promise<number> {
   let sent = 0;
-  for (const payload of loadPendingClassNotes(storage)) {
+  // Work on a mutable copy tracked BY INDEX: legacy payloads have no
+  // client_id, and `p === payload` is always false after JSON.parse, so the
+  // old reference-equality update never incremented their attempts (infinite
+  // retry loop). Index tracking makes legacy entries respect the cap too.
+  const working = loadPendingClassNotes(storage);
+  let i = 0;
+  while (i < working.length) {
+    const payload = working[i];
     try {
       await apiFn("/api/class-notes", payload);
-      discardPendingClassNote(payload.client_id, storage);
+      working.splice(i, 1);
       sent++;
+      // do not advance i: the next payload shifted into this slot
     } catch {
       const attempts = (payload.attempts ?? 0) + 1;
       if (attempts >= MAX_PENDING_SEND_ATTEMPTS) {
-        discardPendingClassNote(payload.client_id, storage);
+        working.splice(i, 1);
       } else {
-        const list = loadPendingClassNotes(storage).map((p) =>
-          (payload.client_id && p.client_id === payload.client_id) || (!payload.client_id && p === payload)
-            ? { ...p, attempts }
-            : p);
-        writePendingClassNotes(list, storage);
+        working[i] = { ...payload, attempts };
+        i++;
       }
     }
+    writePendingClassNotes(working, storage);
   }
   return sent;
 }
@@ -1387,7 +1446,6 @@ export async function retryPendingClassNote(
   discardPendingClassNote(payload.client_id, storage);
   return true;
 }
-
 /**
  * End-of-class pipeline: classify (when the class is blank), distill with the
  * free cloud model (offline node summary on failure), learn into profiles +
@@ -1488,6 +1546,36 @@ export async function finishClassAndSendToCloud(input: EndOfClassInput): Promise
   }
 }
 
+/** Cap on reservoir-retained voiced frames across a whole class (not just the last second). */
+export const MAX_VOICED_FRAMES = 2000;
+
+/**
+ * Reservoir-sample one voiced frame into `reservoir` (Algorithm R): keeps a
+ * uniform sample of up to `cap` frames over the ENTIRE stream instead of only
+ * the most recent frames. `seen` is the running count of voiced frames.
+ * `rand` is injectable for tests. Returns the new seen count.
+ */
+export function reservoirAddFrame(
+  reservoir: VoiceSignature[], seen: number, frame: VoiceSignature,
+  cap = MAX_VOICED_FRAMES, rand: () => number = Math.random,
+): number {
+  const n = seen + 1;
+  const c = Math.max(1, Math.floor(cap));
+  if (reservoir.length < c) reservoir.push(frame);
+  else {
+    const j = Math.floor(rand() * n);
+    if (j < c) reservoir[j] = frame;
+  }
+  return n;
+}
+
+/** Decimated running average over reservoir frames (sample-weighted merge). */
+export function reservoirVoiceSignature(frames: VoiceSignature[]): VoiceSignature | null {
+  let acc: VoiceSignature | undefined;
+  for (const f of frames) acc = mergeVoiceSignatures(acc, f);
+  return acc ?? null;
+}
+
 /** Live mic level via AudioContext + AnalyserNode; silently inert where unsupported (tests, old browsers). */
 export class AudioLevelMeter {
   private ctx: AudioContext | null = null;
@@ -1498,6 +1586,7 @@ export class AudioLevelMeter {
   private running = false;
   private generation = 0;
   private voiceFrames: VoiceSignature[] = [];
+  private voiceFramesSeen = 0;
 
   async attach(stream: MediaStream): Promise<boolean> {
     if (typeof window === "undefined") return false;
@@ -1520,7 +1609,9 @@ export class AudioLevelMeter {
       if (gen !== this.generation) { this.stop(); return false; }
       this.source = ctx.createMediaStreamSource(stream);
       this.analyser = ctx.createAnalyser();
-      this.analyser.fftSize = 256;
+      // 1024 (not 256): ~21ms frames at 48kHz give a usable spectrum/ZCR and
+      // don't pass constant mic noise as voiced at 60fps.
+      this.analyser.fftSize = 1024;
       this.source.connect(this.analyser);
       return true;
     } catch {
@@ -1548,8 +1639,9 @@ export class AudioLevelMeter {
       this.analyser.getFloatTimeDomainData(time);
       const sig = voiceSignatureFromSamples(time, this.ctx.sampleRate, this.analyser.fftSize);
       if (sig) {
-        this.voiceFrames.push(sig);
-        if (this.voiceFrames.length > 60) this.voiceFrames.shift();
+        // Reservoir-sample across the ENTIRE class (cap 2000), not just the
+        // last ~1s (60 frames) which is usually silence/rustling before Stop.
+        this.voiceFramesSeen = reservoirAddFrame(this.voiceFrames, this.voiceFramesSeen, sig);
       }
       return sig;
     } catch {
@@ -1559,10 +1651,11 @@ export class AudioLevelMeter {
 
   /** Average of the live voice samples gathered so far this session. */
   voiceSignature(): VoiceSignature | null {
-    let acc: VoiceSignature | undefined;
-    for (const f of this.voiceFrames) acc = mergeVoiceSignatures(acc, f);
-    return acc ?? null;
+    return reservoirVoiceSignature(this.voiceFrames);
   }
+
+  /** Number of reservoir-retained voiced frames (diagnostics/tests). */
+  get voicedFrameCount(): number { return this.voiceFrames.length; }
 
   start(onLevel: (level: number) => void): void {
     this.stopLoop();
@@ -1589,6 +1682,7 @@ export class AudioLevelMeter {
   stop(): void {
     this.generation++;
     this.voiceFrames = [];
+    this.voiceFramesSeen = 0;
     this.stopLoop();
     try { this.source?.disconnect(); } catch { /* already gone */ }
     this.source = null;
@@ -1601,51 +1695,193 @@ export class AudioLevelMeter {
 
 // ------------------------------------------------------------------ recorders
 
+/** MIME candidates in preference order; Safari only supports audio/mp4, Chrome prefers webm/opus. */
+export const RECORDER_MIME_CANDIDATES = ["audio/mp4", "audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/ogg"] as const;
+
+/** First candidate the browser's MediaRecorder actually supports (isTypeSupported), or "" for "no options". */
+export function pickRecorderMimeType(
+  isSupported: ((mime: string) => boolean) | undefined,
+  userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "",
+): string {
+  if (isSupported) {
+    for (const m of RECORDER_MIME_CANDIDATES) { try { if (isSupported(m)) return m; } catch { /* keep probing */ } }
+    return "";
+  }
+  // No isTypeSupported (very old Safari): guess from UA — Safari records MP4.
+  return /Safari/.test(userAgent) && !/Chrome|Chromium|CriOS|FxiOS/.test(userAgent) ? "audio/mp4" : "";
+}
+
+/**
+ * Infer a chunk's real container from its MIME type (blob.type || recorder
+ * mimeType). Safari often reports "" — then fall back to UA (Safari => mp4).
+ * Returns the extension + canonical type so Whisper gets a correctly-named file.
+ */
+export function inferAudioFileInfo(
+  mimeType: string,
+  userAgent = typeof navigator !== "undefined" ? navigator.userAgent : "",
+): { ext: string; type: string } {
+  const t = (mimeType || "").toLowerCase();
+  if (t.includes("mp4") || t.includes("aac") || t.includes("m4a") || t.includes("x-m4a")) return { ext: "m4a", type: "audio/mp4" };
+  if (t.includes("ogg")) return { ext: "ogg", type: "audio/ogg" };
+  if (t.includes("wav")) return { ext: "wav", type: "audio/wav" };
+  if (t.includes("mpeg") || t.includes("mp3")) return { ext: "mp3", type: "audio/mpeg" };
+  if (t.includes("webm")) return { ext: "webm", type: "audio/webm" };
+  if (t.includes("flac")) return { ext: "flac", type: "audio/flac" };
+  // Empty/unknown (Safari): Safari's MediaRecorder produces MP4/AAC.
+  if (/Safari/.test(userAgent) && !/Chrome|Chromium|CriOS|FxiOS/.test(userAgent)) return { ext: "m4a", type: "audio/mp4" };
+  return { ext: "webm", type: "audio/webm" };
+}
+
+/** Wrap raw recorder parts in a Blob whose type reflects the recorder's actual mimeType (never ""). */
+export function chunkBlobFromParts(parts: Blob[], recorderMimeType: string, userAgent?: string): Blob {
+  const info = inferAudioFileInfo(recorderMimeType || parts[0]?.type || "", userAgent);
+  return new Blob(parts, { type: info.type });
+}
+
+/** Filename for a chunk/upload blob, inferred from blob.type when it has no File name. */
+export function audioBlobFilename(b: Blob, base: string): string {
+  const named = b as File;
+  if (typeof named.name === "string" && named.name) return named.name;
+  return `${base}.${inferAudioFileInfo(b.type || "").ext}`;
+}
+
 /** Keeps listening until stopped: browsers end a session after silence, so it restarts itself. */
 export class Dictation {
   private rec: Rec | null = null;
   private on = false;
   private starting = false;
+  /** Latched fatal error: Safari fires onend after onerror; don't fire onStop twice / auto-finish. */
+  private fatalError = "";
+  private stopNotified = false;
+  private restartCount = 0;
+  private restartTimer: ReturnType<typeof setTimeout> | null = null;
+  private stoppedPromise: Promise<void> | null = null;
+  private resolveStopped: (() => void) | null = null;
+  private stoppedTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Bumped on every start/stop cycle; stale recognizer callbacks check it. */
+  private generation = 0;
   constructor(private onFinal: (t: string) => void, private onInterim: (t: string) => void, private onStop: (err?: string) => void) {}
+
+  private notifyStop(err?: string): void {
+    if (this.stopNotified) return;
+    this.stopNotified = true;
+    if (err) this.fatalError = err;
+    if (this.stoppedTimer) { clearTimeout(this.stoppedTimer); this.stoppedTimer = null; }
+    try { this.onStop(err); } finally { this.resolveStopped?.(); this.resolveStopped = null; this.stoppedPromise = null; }
+  }
 
   start(): void {
     if (this.on || this.starting) return;
     this.starting = true;
+    const gen = ++this.generation;
+    this.fatalError = "";
+    this.stopNotified = false;
+    this.restartCount = 0;
+    this.stoppedPromise = null;
+    this.resolveStopped = null;
+    if (this.stoppedTimer) { clearTimeout(this.stoppedTimer); this.stoppedTimer = null; }
     const w = window as unknown as Record<string, new () => Rec>;
     const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-    if (!Ctor) { this.starting = false; this.onStop("Speech recognition needs Chrome, Edge or Safari."); return; }
+    if (!Ctor) { this.starting = false; this.notifyStop("Speech recognition needs Chrome, Edge or Safari."); return; }
     this.on = true;
-    const rec = new Ctor();
-    rec.lang = navigator.language || "en-US";
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.onresult = (e) => {
-      let interim = "";
-      for (let i = e.resultIndex; i < e.results.length; i++) {
-        const r = e.results[i];
-        if (r.isFinal) this.onFinal(r[0].transcript.trim()); else interim += r[0].transcript;
-      }
-      this.onInterim(interim.trim());
+    const makeRec = (): Rec => {
+      const rec = new Ctor();
+      rec.lang = navigator.language || "en-US";
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.onresult = (e) => {
+        if (gen !== this.generation) return; // stale recognizer from a prior session
+        this.restartCount = 0;
+        let interim = "";
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const r = e.results[i];
+          if (r.isFinal) this.onFinal(r[0].transcript.trim()); else interim += r[0].transcript;
+        }
+        this.onInterim(interim.trim());
+      };
+      rec.onerror = (e) => {
+        if (gen !== this.generation) return; // stale recognizer from a prior session
+        if (e.error === "no-speech" || e.error === "aborted") return; // onend restarts (with backoff)
+        if (!this.on || this.fatalError) return; // already stopped cleanly; ignore trailing events
+        this.on = false; this.starting = false;
+        if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null; }
+        // Latch BEFORE notifying so Safari's following onend cannot re-fire onStop/finishClass.
+        this.notifyStop(e.error === "not-allowed" || e.error === "service-not-allowed"
+          ? "Microphone permission was denied."
+          : `Voice error: ${e.error}`);
+      };
+      rec.onend = () => {
+        if (gen !== this.generation) return; // stale recognizer: must not restart/notify the new session
+        this.onInterim("");
+        this.starting = false;
+        if (this.fatalError || this.stopNotified) return; // latched: no second onStop
+        if (!this.on) { this.notifyStop(); return; }
+        // Restart with exponential backoff on a FRESH recognizer (Safari tight-loops otherwise).
+        this.restartCount++;
+        const delay = Math.min(2000, 150 * 2 ** Math.min(4, this.restartCount - 1));
+        if (this.restartTimer) clearTimeout(this.restartTimer);
+        this.restartTimer = setTimeout(() => {
+          this.restartTimer = null;
+          if (gen !== this.generation || !this.on || this.fatalError) return;
+          try {
+            const fresh = makeRec();
+            this.rec = fresh;
+            fresh.start();
+            this.starting = false;
+          } catch {
+            this.on = false;
+            this.notifyStop("Voice error: could not start recognition.");
+          }
+        }, delay);
+      };
+      return rec;
     };
-    rec.onerror = (e) => {
-      if (e.error === "no-speech" || e.error === "aborted") return; // onend restarts
-      if (!this.on) return; // already stopped cleanly; ignore trailing events
-      this.on = false; this.starting = false;
-      this.onStop(e.error === "not-allowed" ? "Microphone permission was denied." : `Voice error: ${e.error}`);
-    };
-    rec.onend = () => {
-      this.onInterim("");
-      this.starting = false;
-      if (this.on) { try { rec.start(); this.starting = true; return; } catch { this.on = false; } }
-      this.onStop();
-    };
+    const rec = makeRec();
     this.rec = rec;
-    try { rec.start(); this.starting = false; } catch { this.starting = false; this.on = false; this.onStop("Voice error: could not start recognition."); }
+    try { rec.start(); this.starting = false; } catch { this.starting = false; this.on = false; this.notifyStop("Voice error: could not start recognition."); }
   }
 
-  stop(): void { this.on = false; this.starting = false; this.rec?.stop(); }
+  stop(): void {
+    // NOTE: generation is bumped in start() (not here) so this session's own
+    // trailing onend can still settle via notifyStop, while a late onend from
+    // a PREVIOUS session (gen mismatch after a new start) is ignored.
+    this.on = false;
+    this.starting = false;
+    if (this.restartTimer) { clearTimeout(this.restartTimer); this.restartTimer = null; }
+    try { this.rec?.stop(); } catch { /* already stopped */ }
+    // No recognizer / already notified: settle any stopAndFlush waiter now.
+    if (!this.rec || this.stopNotified) this.notifyStop();
+  }
+
+  /** Resolves once onend/onStop has settled (or immediately if not listening). */
+  stopAndFlush(): Promise<void> {
+    if (!this.on && !this.rec) return Promise.resolve();
+    if (!this.stoppedPromise) {
+      this.stoppedPromise = new Promise<void>((resolve) => { this.resolveStopped = resolve; });
+      // Safety: never hang Save/Finish forever if onend never fires. On expiry
+      // latch stopNotified (via notifyStop) so a late onend cannot restart or
+      // re-notify; the generation guard in onend/onerror covers a new session.
+      const p = this.stoppedPromise;
+      this.stoppedTimer = setTimeout(() => {
+        this.stoppedTimer = null;
+        if (this.stoppedPromise === p) {
+          this.on = false;
+          this.notifyStop();
+        }
+      }, 3000);
+    }
+    this.stop();
+    // If notifyStop already fired (fatal latch), resolve right away.
+    if (this.stopNotified) {
+      if (this.stoppedTimer) { clearTimeout(this.stoppedTimer); this.stoppedTimer = null; }
+      this.resolveStopped?.(); this.resolveStopped = null; this.stoppedPromise = null;
+    }
+    return this.stoppedPromise ?? Promise.resolve();
+  }
+
   get listening(): boolean { return this.on; }
   get isStarting(): boolean { return this.starting; }
+  get error(): string { return this.fatalError; }
 }
 
 /** Records the mic in standalone pieces (a new MediaRecorder per piece, so each file plays on its own). */
@@ -1656,6 +1892,12 @@ export class ChunkRecorder {
   private starting = false;
   private generation = 0;
   private timer = 0;
+  /** Serializes stop: resolves after the final chunk's onstop has been delivered. */
+  private stoppingPromise: Promise<void> | null = null;
+  private resolveStopping: (() => void) | null = null;
+  private stoppingTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopNotified = false;
+  private startPromise: Promise<void> | null = null;
   constructor(
     private onChunk: (b: Blob) => void,
     private onStop: (err?: string) => void,
@@ -1667,44 +1909,115 @@ export class ChunkRecorder {
   setChunkMs(ms: number): void { this.chunkMs = normalizeChunkMs(ms); }
   get chunkMsValue(): number { return this.chunkMs; }
 
+  private notifyStop(err?: string): void {
+    if (this.stopNotified) return;
+    this.stopNotified = true;
+    if (this.stoppingTimer) { clearTimeout(this.stoppingTimer); this.stoppingTimer = null; }
+    try { this.onStop(err); } finally { this.resolveStopping?.(); this.resolveStopping = null; this.stoppingPromise = null; }
+  }
+
+  private cleanupStream(): void {
+    clearTimeout(this.timer);
+    try { this.stream?.getTracks().forEach((t) => t.stop()); } catch { /* already gone */ }
+    this.stream = null;
+    this.rec = null;
+  }
+
   async start(): Promise<void> {
-    if (this.on || this.starting) return;
+    // Serialize against an in-flight stop: a quick Pause->Resume must never
+    // spawn a 2nd concurrent recorder/stream before r.onstop finishes.
+    if (this.stoppingPromise) { try { await this.stoppingPromise; } catch { /* settled below */ } }
+    if (this.on || this.starting) return this.startPromise ?? Promise.resolve();
     this.starting = true;
+    this.stopNotified = false;
+    this.stoppingPromise = null;
+    this.resolveStopping = null;
     const gen = ++this.generation;
-    let stream: MediaStream;
-    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-    catch {
-      if (gen === this.generation) { this.starting = false; this.onStop("Microphone permission was denied."); }
-      return;
+    const run = (async () => {
+      let stream: MediaStream;
+      try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+      catch {
+        if (gen === this.generation) { this.starting = false; this.notifyStop("Microphone permission was denied."); }
+        return;
+      }
+      // stop() (or a newer start) during the permission prompt cancels this start:
+      // release the mic immediately instead of orphaning a live recorder.
+      if (gen !== this.generation) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.starting = false;
+      this.stream = stream;
+      this.on = true;
+      try { this.onStream?.(stream); } catch { /* meter attach is best-effort */ }
+      this.next();
+    })();
+    this.startPromise = run;
+    try { await run; } finally { if (this.startPromise === run) this.startPromise = null; }
+  }
+
+  private makeRecorder(): MediaRecorder | null {
+    if (!this.stream) return null;
+    const MR = (globalThis as unknown as { MediaRecorder?: typeof MediaRecorder }).MediaRecorder;
+    if (!MR) return null;
+    const isSupported = typeof MR.isTypeSupported === "function"
+      ? (m: string) => MR.isTypeSupported(m) : undefined;
+    const mime = pickRecorderMimeType(isSupported);
+    const attempts: Array<() => MediaRecorder> = [];
+    if (mime) attempts.push(() => new MR(this.stream!, { mimeType: mime, audioBitsPerSecond: 24000 }));
+    attempts.push(() => new MR(this.stream!, { audioBitsPerSecond: 24000 }));
+    attempts.push(() => new MR(this.stream!)); // bare: Safari rejects bitrate/mimeType options
+    let lastErr: unknown = null;
+    for (const attempt of attempts) {
+      try { return attempt(); } catch (e) { lastErr = e; }
     }
-    // stop() (or a newer start) during the permission prompt cancels this start:
-    // release the mic immediately instead of orphaning a live recorder.
-    if (gen !== this.generation) {
-      stream.getTracks().forEach((t) => t.stop());
-      return;
-    }
-    this.starting = false;
-    this.stream = stream;
-    this.on = true;
-    this.onStream?.(stream);
-    this.next();
+    void lastErr;
+    return null;
   }
 
   private next(): void {
-    if (!this.stream) return;
-    const r = new MediaRecorder(this.stream, { audioBitsPerSecond: 24000 });
+    if (!this.stream || !this.on) return;
+    const r = this.makeRecorder();
+    if (!r) {
+      // Total failure: stop tracks & report cleanly instead of leaking the mic.
+      this.on = false;
+      this.cleanupStream();
+      this.notifyStop("Recording isn't supported in this browser (try Chrome, Edge or Safari with microphone access).");
+      return;
+    }
     const parts: Blob[] = [];
-    r.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
-    r.onstop = () => {
-      if (parts.length) this.onChunk(new Blob(parts, { type: r.mimeType }));
-      if (this.on) { this.next(); return; }
-      this.stream?.getTracks().forEach((t) => t.stop());
-      this.stream = null;
-      this.onStop();
+    const gen = this.generation;
+    r.ondataavailable = (e) => { if (e.data?.size) parts.push(e.data); };
+    r.onerror = () => {
+      if (parts.length) { try { this.onChunk(chunkBlobFromParts(parts, r.mimeType || "")); } catch { /* ignore */ } }
+      // Superseded by a newer start cycle: don't tear down the new stream.
+      if (gen !== this.generation && this.on) return;
+      this.on = false;
+      clearTimeout(this.timer);
+      this.cleanupStream();
+      this.notifyStop("Recording failed (microphone error).");
     };
-    r.start();
+    r.onstop = () => {
+      if (parts.length) this.onChunk(chunkBlobFromParts(parts, r.mimeType || ""));
+      // Continue recording only if this cycle is still current and wanted.
+      if (this.on && gen === this.generation) { this.next(); return; }
+      // Superseded by a newer start (on=true, gen changed): leave its stream alone.
+      if (this.on && gen !== this.generation) return;
+      // Stopping (stop() bumped generation, so gen mismatch is expected here):
+      // tear down and settle any stopAndFlush() waiter.
+      this.cleanupStream();
+      this.notifyStop();
+    };
     this.rec = r;
-    this.timer = window.setTimeout(() => r.state === "recording" && r.stop(), this.chunkMs);
+    try { r.start(); } catch {
+      this.on = false;
+      this.cleanupStream();
+      this.notifyStop("Recording failed to start (try Chrome, Edge or Safari).");
+      return;
+    }
+    const timerTarget = r;
+    const setT = typeof window !== "undefined" ? window.setTimeout.bind(window) : setTimeout;
+    this.timer = setT(() => { try { if (timerTarget.state === "recording") timerTarget.stop(); } catch { /* already stopped */ } }, this.chunkMs) as unknown as number;
   }
 
   stop(): void {
@@ -1712,8 +2025,33 @@ export class ChunkRecorder {
     this.on = false;
     this.starting = false;
     clearTimeout(this.timer);
-    if (this.rec?.state === "recording") this.rec.stop();
+    try { if (this.rec?.state === "recording") this.rec.stop(); } catch { /* already stopped */ }
+    // If nothing was recording, settle immediately.
+    if (!this.rec) this.notifyStop();
   }
+
+  /**
+   * Stop and resolve only AFTER the final chunk's onstop has pushed its blob
+   * via onChunk — so Save/Finish can drain knowing the tail chunk is queued.
+   */
+  stopAndFlush(): Promise<void> {
+    if (this.stoppingPromise) return this.stoppingPromise;
+    if (!this.on && !this.rec && !this.starting) return Promise.resolve();
+    this.stoppingPromise = new Promise<void>((resolve) => { this.resolveStopping = resolve; });
+    const p = this.stoppingPromise;
+    this.stop();
+    if (this.stopNotified) { this.resolveStopping?.(); this.resolveStopping = null; this.stoppingPromise = null; if (this.stoppingTimer) { clearTimeout(this.stoppingTimer); this.stoppingTimer = null; } return Promise.resolve(); }
+    // Safety timeout: a wedged recorder must not deadlock Save/Finish.
+    this.stoppingTimer = setTimeout(() => {
+      this.stoppingTimer = null;
+      if (this.stoppingPromise === p) {
+        this.cleanupStream();
+        this.notifyStop();
+      }
+    }, 5000);
+    return p;
+  }
+
   get listening(): boolean { return this.on; }
   get isStarting(): boolean { return this.starting; }
 }
@@ -1731,9 +2069,7 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 90_0
 
 export async function transcribeAudioBlob(b: Blob, prompt: string): Promise<string> {
   const fd = new FormData();
-  const named = b as File;
-  const name = typeof named.name === "string" && named.name ? named.name
-    : b.type.includes("mp4") ? "chunk.m4a" : "chunk.webm";
+  const name = audioBlobFilename(b, "chunk");
   fd.append("file", b, name);
   fd.append("prompt", prompt);
   const t = typeof localStorage !== "undefined" ? localStorage.getItem("relay_token") : null;
@@ -1750,12 +2086,7 @@ export async function uploadClassAudioBlob(
   folderId = "",
 ): Promise<{ name: string; url: string }> {
   const fd = new FormData();
-  const named = b as File;
-  const name = typeof named.name === "string" && named.name ? named.name
-    : b.type.includes("mp4") ? "recording.m4a"
-    : b.type.includes("ogg") ? "recording.ogg"
-    : b.type.includes("mpeg") || b.type.includes("mp3") ? "recording.mp3"
-    : "recording.webm";
+  const name = audioBlobFilename(b, "recording");
   fd.append("file", b, name);
   fd.append("class", className || "Class");
   if (folderId) fd.append("folder_id", folderId);
@@ -1981,31 +2312,39 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   let stoppedError = "";
   let drainPromise: Promise<void> | null = null;
   const MAX_CHUNK_ATTEMPTS = 3;
-  const drain = (): Promise<void> => {
+  const drain = (maxAttempts: number = MAX_CHUNK_ATTEMPTS): Promise<void> => {
     if (drainPromise) return drainPromise;
     drainPromise = (async () => {
       while (pending.length) {
         live.textContent = `Transcribing ${pending.length} piece${pending.length > 1 ? "s" : ""}…`;
         const head = pending[0];
-        try {
-          // Node-primed prompt (rebuilt per attempt, so retries benefit from fresher context).
-          const txt = await transcribeAudioBlob(head.blob, whisperPrompt());
-          add(txt);
-          learnFromText(txt);
-          recordedChunks.push(head.blob);
-          pending.shift();
-        } catch (e) {
-          head.attempts++;
-          if (head.attempts >= MAX_CHUNK_ATTEMPTS) {
-            pending.shift();
-            const msg = `Dropped a recording piece that failed to transcribe after ${MAX_CHUNK_ATTEMPTS} tries (${(e as Error).message}). The rest of the lecture is unaffected.`;
-            live.textContent = msg;
-            toast(msg, "warn");
-            continue;
+        let lastErr: Error | null = null;
+        let done = false;
+        // Retry transient failures with backoff up to maxAttempts (3) IN THIS
+        // drain — never abort on attempt 1 and leave Save/Finish to force-drop.
+        while (head.attempts < maxAttempts) {
+          try {
+            // Node-primed prompt (rebuilt per attempt, so retries benefit from fresher context).
+            const txt = await transcribeAudioBlob(head.blob, whisperPrompt());
+            add(txt);
+            learnFromText(txt);
+            recordedChunks.push(head.blob);
+            done = true;
+            break;
+          } catch (e) {
+            lastErr = e as Error;
+            head.attempts++;
+            if (head.attempts >= maxAttempts) break;
+            const backoff = Math.min(4000, 500 * 2 ** (head.attempts - 1));
+            live.textContent = `Couldn't transcribe yet (${lastErr.message}); retrying…`;
+            await new Promise((r) => setTimeout(r, backoff));
           }
-          live.textContent = `Couldn't transcribe yet (${(e as Error).message}); trying again with the next piece.`;
-          break;
         }
+        if (done) { pending.shift(); continue; }
+        pending.shift();
+        const msg = `Dropped a recording piece that failed to transcribe after ${maxAttempts} tries (${lastErr?.message ?? "unknown error"}). The rest of the lecture is unaffected.`;
+        live.textContent = msg;
+        toast(msg, "warn");
       }
     })();
     void drainPromise.finally(() => { drainPromise = null; });
@@ -2023,7 +2362,15 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   chunkSelect.onchange = () => { recorder?.setChunkMs(normalizeChunkMs(chunkSelect.value)); };
 
   startBtn.onclick = async () => {
-    if (dict.listening) { autoSuppressed = true; dict.stop(); return; }
+    if (dict.listening) {
+      autoSuppressed = true;
+      // Serialize Pause: wait for the recorder flush so Resume (next click)
+      // can never spawn a 2nd concurrent stream before r.onstop finishes.
+      try { await (dict as ChunkRecorder).stopAndFlush?.(); } catch { /* best-effort */ }
+      try { await (dict as Dictation).stopAndFlush?.(); } catch { /* best-effort */ }
+      dict.stop();
+      return;
+    }
     autoSuppressed = false;
     stoppedError = "";
     if (dict.isStarting || startBtn.disabled) return;
@@ -2128,8 +2475,13 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   const modelSelect = h("select", { class: "class-notes-model-select", "aria-label": "Free distillation model" },
     h("option", { value: "" }, "Default free model")) as HTMLSelectElement;
   void fetchFreeModels(apiFn).then((models) => {
-    if (!models.length) return;
-    modelSelect.replaceChildren(...models.map((m) => h("option", { value: m.id }, m.name)));
+    // Keep "Default free model" as the first option; append only :free models.
+    // (normalizeFreeModels never returns paid models, so an empty list simply
+    // leaves the default option in place for the relay to resolve.)
+    modelSelect.replaceChildren(
+      h("option", { value: "" }, "Default free model"),
+      ...models.map((m) => h("option", { value: m.id }, m.name)),
+    );
   }).catch(() => { /* keep the default-model option */ });
   const distilled = h("textarea", {
     class: "class-notes-distilled", rows: "8", readonly: true,
@@ -2180,10 +2532,13 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     if (sending || finishing) { toast("A send is already in progress — wait for it to finish.", "warn"); return; }
     sending = true;
     autoSuppressed = true;
-    dict.stop();
+    // Flush the recorder FIRST: await r.onstop so the final chunk is pushed
+    // (and then transcribed by drain) before we snapshot the transcript.
+    try { await (dict as ChunkRecorder).stopAndFlush?.(); } catch { /* Dictation has its own */ }
+    try { await (dict as Dictation).stopAndFlush?.(); } catch { /* best-effort */ }
     try {
     if (pending.length) {
-      await drain();
+      await drain(MAX_CHUNK_ATTEMPTS);
       // drain() drops chunks after 3 attempts; force-drop any remainder so Save never deadlocks.
       if (pending.length) {
         const dropped = pending.length;
@@ -2229,7 +2584,26 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       if (r.url) live.replaceChildren(h("a", { href: r.url, target: "_blank", rel: "noopener" }, "Open it in Drive"));
       void refreshHistory();
     } catch (e) {
-      toast(`Not saved (your notes are kept here): ${(e as Error).message}`, "warn");
+      // Queue for one-click retry (same PENDING_SEND_KEY path as finishClass)
+      // so a failed Save is never lost — the transcript draft also survives.
+      try {
+        const folderId2 = extractDriveFolderId(folderInput.value);
+        const totalSeconds2 = Math.round((elapsedBaseMs + (startedAt ? Date.now() - startedAt : 0)) / 1000);
+        queuePendingClassNote({
+          class: cls.value.trim(),
+          ...(teacherInput.value.trim() ? { teacher: teacherInput.value.trim() } : {}),
+          auto_sent: true,
+          text: text.value,
+          ...(distilled.value.trim() ? { summary: distilled.value.trim() } : {}),
+          ...(sessionNodes.length ? { nodes: sessionNodes } : {}),
+          ...(totalSeconds2 > 0 ? { seconds: totalSeconds2 } : {}),
+          ...(folderId2 ? { folder_id: folderId2 } : {}),
+          queued_at: new Date().toISOString(),
+          client_id: finishClientId || `cn-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        });
+        refreshRetryBtn();
+      } catch { /* best-effort queueing */ }
+      toast(`Not saved (queued for retry — your notes are kept here): ${(e as Error).message}`, "warn");
     } finally { sending = false; saveBtn.disabled = false; saveBtn.textContent = "Save to Drive"; }
     } catch (e) {
       sending = false;
@@ -2279,11 +2653,13 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     finishBtn.disabled = true;
     autoSuppressed = true;
     try {
-      dict.stop();
+      // Flush recorder/dictation FIRST so the final chunk/result lands before draining.
+      try { await (dict as ChunkRecorder).stopAndFlush?.(); } catch { /* best-effort */ }
+      try { await (dict as Dictation).stopAndFlush?.(); } catch { /* best-effort */ }
       // Await the in-flight drain to completion (drain() returns the running
       // promise) so the tail chunk's text lands BEFORE the payload snapshot;
       // only then force-drop anything still stuck after 3 attempts.
-      await drain();
+      await drain(MAX_CHUNK_ATTEMPTS);
       if (pending.length) {
         const dropped = pending.length;
         pending.length = 0;
@@ -2369,7 +2745,11 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       finishing = false;
       sending = false;
       if (!finishDoneForText || finishDoneForText !== text.value) finishBtn.disabled = false;
-      autoSuppressed = false;
+      // Only clear autoSuppressed after finishClass has settled AND the text
+      // is non-empty/sent. If text stayed empty after an error/abort, keep it
+      // latched so a trailing Dictation onend can't re-trigger finishClass
+      // mid-lecture with an empty transcript.
+      if (text.value.trim()) autoSuppressed = false;
     }
   };
   finishBtn.onclick = () => { void finishClass(); };

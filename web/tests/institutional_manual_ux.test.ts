@@ -134,3 +134,35 @@ describe("schedule quality (cognitive-load pacing)", () => {
     }
   });
 });
+
+describe("main.ts shell regression guards (source scan)", () => {
+  // main.ts is a DOM shell; these guards pin the audit fixes without a browser.
+  const src = (() => {
+    const fs = require("fs") as typeof import("fs");
+    const path = require("path") as typeof import("path");
+    return fs.readFileSync(path.join(process.cwd(), "src/main.ts"), "utf8") as string;
+  })();
+  it("never double-stringifies api() payloads", () => {
+    expect(src).not.toContain('api("/api/worksheets/seed", { method: "POST"');
+    expect(src).not.toContain('api("/api/worksheets/folders", {\n      method: "POST"');
+    expect(src).not.toContain('body: JSON.stringify({\n          email_provider');
+    expect(src).toContain('api("/api/worksheets/seed", seed)');
+    expect(src).toContain("if (ok) close()");
+  });
+  it("gates first render on boot and keeps live filters alive", () => {
+    expect(src).toContain("let bootPending = true");
+    expect(src).toContain("bootPending = false");
+    expect(src).toContain("mx-search-input");
+    expect(src).toContain("data-preserve-focus");
+    expect(src).toContain("setSelectionRange");
+  });
+  it("keeps overlays modal and connections free of nested buttons", () => {
+    expect(src).toContain('"aria-modal": "true"');
+    expect(src).toContain('class: `free-model-choice');
+    expect(src).not.toContain('h("button", {\n        type: "button",\n        class: `free-model-choice');
+    expect(src).toContain("cfg.email_provider");
+    expect(src).toContain("bcol-add-btn");
+    expect(src).toContain("clearLocalSession");
+    expect(src).toContain("mergeTasks(st.tasks, incoming, submitted, fetchedCourses)");
+  });
+});

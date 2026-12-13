@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,7 +26,31 @@ import (
 type oauthCode struct {
 	RedirectURI string
 	Challenge   string
+	ClientID    string
 	ExpiresAt   time.Time
+}
+
+// validForwardedHost reports whether xf is a single host[:port] token (no
+// comma list, path, scheme or whitespace) safe to use as the issuer host.
+func validForwardedHost(xf string) bool {
+	if xf == "" {
+		return false
+	}
+	for _, r := range xf {
+		switch r {
+		case ' ', '\t', '\r', '\n', ',', '/', '?', '#', '@', '\\':
+			return false
+		}
+	}
+	host, port, err := net.SplitHostPort(xf)
+	if err != nil {
+		return !strings.Contains(xf, ":")
+	}
+	if host == "" || port == "" {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
 }
 
 type oauthStore struct {
@@ -52,7 +77,7 @@ func externalBaseURL(r *http.Request) string {
 		if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 			scheme = "https"
 		}
-		if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xf != "" {
+		if xf := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xf != "" && validForwardedHost(xf) {
 			host = xf
 		}
 	}
@@ -259,6 +284,7 @@ func (s *Server) oauthAuthorizeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.oauth.codes[code] = oauthCode{
 		RedirectURI: redirectURI,
 		Challenge:   challenge,
+		ClientID:    clientID,
 		ExpiresAt:   time.Now().Add(5 * time.Minute),
 	}
 	s.oauth.mu.Unlock()
@@ -273,7 +299,7 @@ func (s *Server) oauthAuthorizeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) oauthTokenHTTP(w http.ResponseWriter, r *http.Request) {
-	var grant, code, redirectURI, verifier, rt string
+	var grant, code, redirectURI, verifier, rt, clientID string
 	if strings.Contains(r.Header.Get("Content-Type"), "application/json") {
 		var in struct {
 			GrantType    string `json:"grant_type"`
@@ -281,12 +307,13 @@ func (s *Server) oauthTokenHTTP(w http.ResponseWriter, r *http.Request) {
 			RedirectURI  string `json:"redirect_uri"`
 			CodeVerifier string `json:"code_verifier"`
 			RefreshToken string `json:"refresh_token"`
+			ClientID     string `json:"client_id"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in); err != nil {
 			httpError(w, http.StatusBadRequest, "bad json")
 			return
 		}
-		grant, code, redirectURI, verifier, rt = in.GrantType, in.Code, in.RedirectURI, in.CodeVerifier, in.RefreshToken
+		grant, code, redirectURI, verifier, rt, clientID = in.GrantType, in.Code, in.RedirectURI, in.CodeVerifier, in.RefreshToken, in.ClientID
 	} else {
 		if err := r.ParseForm(); err != nil {
 			httpError(w, http.StatusBadRequest, "bad form")
@@ -297,15 +324,15 @@ func (s *Server) oauthTokenHTTP(w http.ResponseWriter, r *http.Request) {
 		redirectURI = r.FormValue("redirect_uri")
 		verifier = r.FormValue("code_verifier")
 		rt = r.FormValue("refresh_token")
+		clientID = r.FormValue("client_id")
 	}
 	switch grant {
 	case "authorization_code":
 
+		// Peek first: the code is deleted only after redirect, client and
+		// PKCE checks all pass, so a failed exchange does not burn a legit code.
 		s.oauth.mu.Lock()
 		c, ok := s.oauth.codes[code]
-		if ok {
-			delete(s.oauth.codes, code)
-		}
 		s.oauth.mu.Unlock()
 
 		if !ok || time.Now().After(c.ExpiresAt) {
@@ -316,12 +343,19 @@ func (s *Server) oauthTokenHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
 		}
+		if c.ClientID != "" && clientID != "" && c.ClientID != clientID {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			return
+		}
 		sum := sha256.Sum256([]byte(verifier))
 		got := base64.RawURLEncoding.EncodeToString(sum[:])
 		if subtle.ConstantTimeCompare([]byte(got), []byte(c.Challenge)) != 1 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
 		}
+		s.oauth.mu.Lock()
+		delete(s.oauth.codes, code)
+		s.oauth.mu.Unlock()
 	case "refresh_token":
 		if !s.verifyOAuthToken(rt, "ort") {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})

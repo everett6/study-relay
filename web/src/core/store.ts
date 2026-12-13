@@ -24,6 +24,8 @@ function idb(): Promise<IDBDatabase | null> {
         res(db);
       };
       req.onerror = () => { dbPromise = null; res(null); };
+      // Another tab holds an older connection open: don't hang forever waiting for the upgrade.
+      req.onblocked = () => { dbPromise = null; res(null); };
     });
   }
   return dbPromise;
@@ -32,10 +34,14 @@ function idb(): Promise<IDBDatabase | null> {
 export async function kvGet<T>(key: string): Promise<T | undefined> {
   const db = await idb();
   if (!db) return undefined;
-  return new Promise((res) => {
-    const r = db.transaction(STORE).objectStore(STORE).get(key);
+  return new Promise((res, rej) => {
+    let r: IDBRequest;
+    try { r = db.transaction(STORE).objectStore(STORE).get(key); }
+    catch (e) { rej(e instanceof Error ? e : new Error(String(e))); return; }
     r.onsuccess = () => res(r.result as T);
-    r.onerror = () => res(undefined);
+    // A read error is not "missing": surface it so callers don't mistake a broken
+    // local copy for an empty one and overwrite the server document.
+    r.onerror = () => rej(r.error ?? new Error("IndexedDB read failed"));
   });
 }
 
@@ -272,8 +278,12 @@ export function normalize(s: Partial<State> | null | undefined): State {
   st.rules = { ...d.rules, ...(s?.rules ?? {}) };
   for (const k of ["buckets", "tasks", "events", "blocks", "sessions", "feedback", "inbox", "drafts"] as const)
     if (!Array.isArray(st[k])) (st as unknown as Record<string, unknown>)[k] = k === "buckets" ? d.buckets : [];
-  // older browsers saved session ends in UTC ("...Z"), which put evening sessions on the next day
-  st.sessions = st.sessions.map((x) => typeof x?.ended_at === "string" && x.ended_at.endsWith("Z") ? { ...x, ended_at: fmtLocal(new Date(x.ended_at)) } : x);
+  // older browsers saved session ends in UTC ("...Z"), which put evening sessions on the next day.
+  // Offset timestamps ("...+02:00") are absolute instants too: normalize both to local wall-clock.
+  const asLocal = (v: unknown): string | undefined =>
+    typeof v === "string" && /(?:Z|[+-]\d{2}:?\d{2})$/i.test(v.trim()) && Number.isFinite(new Date(v).getTime())
+      ? fmtLocal(new Date(v)) : undefined;
+  st.sessions = st.sessions.map((x) => { const v = asLocal(x?.ended_at); return v ? { ...x, ended_at: v } : x; });
   if (s?.ai_memory != null) {
     st.ai_memory = (Array.isArray(s.ai_memory) ? s.ai_memory : [])
       .filter((m): m is NonNullable<typeof m> => !!m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
@@ -393,6 +403,12 @@ export class Store {
   private pending: Mutation[] = [];
   /** Saves with no reply: put_id -> how many pending edits it held. The relay may have stored it. */
   private tried = new Map<string, number>();
+  /** How many of `pending` are edits restored from IDB (already baked into `state`, not replayable
+   *  functions). Tracked separately from `put_sent` so a lost-response rebase slices only what the
+   *  relay actually stored — an edit made while a put() was in flight is never dropped. */
+  private restoredCount = 0;
+  /** How many pending edits the in-flight/last put() actually sent (persisted as `put_sent`). */
+  private putSent = 0;
   /** `state` holds edits from an earlier visit that are no longer in `pending`. */
   private unsent = false;
   private listeners = new Set<(s: State) => void>();
@@ -400,6 +416,14 @@ export class Store {
   private timer: ReturnType<typeof setInterval> | null = null;
   private onVisibility = () => { if (typeof document !== "undefined" && !document.hidden) void this.pull(); };
   private persistError = "";
+  /** Best-effort cross-tab guard: other tabs announce IDB writes so this tab pulls instead of
+   *  blindly overwriting newer IDB state. Unsupported environments simply skip it. */
+  private channel: BroadcastChannel | null = null;
+  private onChannelMessage = () => {
+    // Another tab saved: pull its version — but never while this tab has edits in flight
+    // or queued (a pull then could replay stale pending edits over the newer copy).
+    if (!this.pending.length && !this.flushing) void this.pull();
+  };
   /** True once a server document has been pulled or pushed successfully (or the
    *  caller vouches for the loaded state via markSystemSynced). Until then the
    *  local state may just be the blank defaultState() of a fresh/unauthenticated
@@ -436,22 +460,43 @@ export class Store {
 
   async load(): Promise<void> {
     if (this.persist) {
-      const saved = await kvGet<{ version: number; state: State; unsent?: boolean; pendingCount?: number }>("doc");
+      const saved = await kvGet<{ version: number; state: State; unsent?: boolean; pendingCount?: number; put_sent?: number; put_id?: string }>("doc")
+        .catch(() => undefined);
       if (saved) { this.state = normalize(saved.state); this.version = saved.version; this.revision++; if (saved.version > 0) this.syncedOnce = true; }
-      const kept = await kvGet<State | null>("unsent");
+      const kept = await kvGet<State | null>("unsent").catch(() => null);
       if (kept) this.offline = normalize(kept);
       if (saved?.unsent) {
         this.unsent = true;
         // The whole document is already in `state`; the placeholder mutation only makes flush send it.
         // Record how many pending edits that document already holds so a later rebase onto a copy
         // carrying our put_id does not replay them (lost-response retry must not duplicate pushes).
+        // `put_sent` (what the in-flight put actually carried) is tracked separately from
+        // `pendingCount` (all edits in the doc): an edit made while that put was in flight is
+        // NOT in the relay's copy, so a rebase must slice only `put_sent` of them.
         const held = Math.max(1, saved.pendingCount ?? 1);
         for (let i = 0; i < held; i++) this.pending.push(() => {});
-        if (this.state.meta.put_id) this.tried.set(this.state.meta.put_id, held);
+        this.restoredCount = held;
+        const sent = Math.max(0, Math.min(held, saved.put_sent ?? held));
+        this.putSent = sent;
+        const putId = saved.put_id ?? this.state.meta.put_id;
+        if (putId) this.tried.set(putId, sent);
       }
     }
+    this.openChannel();
     this.emit();
     await this.pull();
+  }
+
+  private openChannel(): void {
+    if (this.channel || typeof BroadcastChannel === "undefined") return;
+    try {
+      this.channel = new BroadcastChannel("study-relay-sync");
+      this.channel.onmessage = this.onChannelMessage;
+    } catch { this.channel = null; }
+  }
+
+  private notifyTabs(): void {
+    try { this.channel?.postMessage({ type: "doc-saved", version: this.version, at: Date.now() }); } catch { /* best-effort */ }
   }
 
   /** Runs after every local edit (and again when the edit is replayed on a newer relay copy).
@@ -506,7 +551,33 @@ export class Store {
   }
 
   private save() {
-    this.persistKv("doc", { version: this.version, state: this.state, unsent: this.pending.length > 0, pendingCount: this.pending.length });
+    this.persistKv("doc", { version: this.version, state: this.state, unsent: this.pending.length > 0, pendingCount: this.pending.length, put_sent: this.putSent, put_id: this.state.meta.put_id });
+    this.notifyTabs();
+  }
+
+  /** Clear every trace of the signed-in user locally: back to the blank default document,
+   *  IDB "doc"/"unsent" wiped, pending edits dropped, listeners notified. Sign-out calls this
+   *  (optionally: `(store as any).clearLocalSession?.()`) so the next user on this browser
+   *  never inherits the previous user's schedule. Does not touch the relay token itself. */
+  async clearLocalSession(): Promise<void> {
+    this.pending = [];
+    this.tried.clear();
+    this.restoredCount = 0;
+    this.putSent = 0;
+    this.unsent = false;
+    this.offline = null;
+    this.version = 0;
+    this.syncedOnce = false;
+    this.status = "offline";
+    this.lastError = "";
+    this.state = defaultState();
+    this.revision++;
+    if (this.persist) {
+      await kvSet("doc", null).catch(() => {});
+      await kvSet("unsent", null).catch(() => {});
+    }
+    this.notifyTabs();
+    this.emit();
   }
 
   /** The student chose what to do with the edits made offline. */
@@ -524,9 +595,13 @@ export class Store {
     if (held !== undefined) {
       // This copy already contains the first `held` pending edits (our own save whose
       // response was lost, or a 409 echoing it): never replay them, or non-idempotent
-      // pushes (events.push, logged_minutes += ...) would land twice.
+      // pushes (events.push, logged_minutes += ...) would land twice. `held` is the count
+      // the put actually sent (`put_sent`), so edits queued while it was in flight survive.
       this.tried.delete(putId);
-      this.pending = this.pending.slice(Math.min(held, this.pending.length));
+      const drop = Math.min(held, this.pending.length);
+      this.pending = this.pending.slice(drop);
+      this.restoredCount = Math.max(0, this.restoredCount - drop);
+      if (!this.pending.length) this.unsent = false;
     }
     const preAuth = !this.syncedOnce && this.version === 0;
     if (preAuth) {
@@ -535,16 +610,36 @@ export class Store {
       // offline edit, and drop whole-document replace()s authored against it.
       // Plain field edits still replay onto the server document below.
       this.pending = this.pending.filter((m) => !(m as Mutation & { __storeReplace?: boolean }).__storeReplace);
-      if (this.unsent && !this.isCleanDefaultState()) {
-        this.offline = structuredClone(this.state);
-        this.persistKv("unsent", this.offline);
+      // A restored unsent document that is just the blank default carries no real edits:
+      // drop its placeholders so they can't trigger a spurious push of the default.
+      if (this.unsent && this.restoredCount > 0 && this.isCleanDefaultState()) {
+        this.pending = this.pending.slice(this.restoredCount);
+        this.restoredCount = 0;
       }
       this.unsent = false;
     }
     if (held === undefined || r.version !== this.version + 1) { // else: our own save, nothing newer on top of it
-      if (this.unsent) {
-        this.offline = structuredClone(this.state);
-        this.persistKv("unsent", this.offline);
+      if (this.unsent && this.pending.length) {
+        // Edits restored from IDB are already baked into `state` but have no replayable
+        // function: snapshot them as the offline conflict (unless pre-auth, handled above).
+        // Live pending edits replay below and need no snapshot. Restored placeholders are
+        // no-ops, so replaying them onto the server copy would lose the restored edits —
+        // keep the local document (with its edits) as the base instead, and let flush()
+        // push it: the offline snapshot above is how the student settles the conflict.
+        if (this.restoredCount > 0) {
+          this.offline = structuredClone(this.state);
+          this.persistKv("unsent", this.offline);
+          // Park the restored placeholders: the student settles via settleOffline(), and
+          // until then pull() must not flush the local doc over the newer server copy.
+          // The doc itself stays in IDB ("doc") so a reload re-offers the same choice.
+          this.pending = [];
+          this.restoredCount = 0;
+          this.unsent = false;
+          this.version = r.version;
+          this.syncedOnce = true;
+          this.save();
+          return;
+        }
         this.unsent = false;
       }
       const next = normalize(r.state);
@@ -580,9 +675,16 @@ export class Store {
         return false;
       }
       if (r.state && r.version !== this.version) this.rebase({ version: r.version, state: r.state });
-      this.status = "synced";
-      this.emit();
+      else if (r.version === this.version && !this.pending.length) {
+        // Nothing newer and nothing to push: restore the pre-pull status (pull set
+        // "syncing" above) so a poll never leaves the UI stuck on "syncing".
+        this.status = prevStatus === "syncing" ? "synced" : prevStatus;
+        if (prevStatus !== this.status || prevError !== this.lastError) this.emit();
+        return false;
+      }
       if (this.pending.length) await this.flush();
+      if (!this.pending.length) this.status = "synced"; // a failed flush already set offline/error
+      this.emit();
       return true;
     } catch (e) {
       this.status = e instanceof RelayError ? "error" : "offline";
@@ -599,6 +701,7 @@ export class Store {
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 4 && this.pending.length; attempt++) {
         const sent = this.pending.length;
+        this.putSent = sent;
         const id = Math.random().toString(36).slice(2, 12);
         try {
           this.status = "syncing";
@@ -610,7 +713,9 @@ export class Store {
             this.version = r.version;
             this.syncedOnce = true;
             this.pending = this.pending.slice(sent);
+            this.restoredCount = Math.max(0, this.restoredCount - sent);
             this.tried.delete(id);
+            this.putSent = 0;
             this.unsent = false;
             this.status = "synced";
             this.save();
@@ -618,7 +723,7 @@ export class Store {
           if (!this.pending.length) this.status = "synced";
         } catch (e) {
           lastErr = e;
-          if (e instanceof RelayError) this.tried.delete(id); // refused, so it is not stored
+          if (e instanceof RelayError) { this.tried.delete(id); this.putSent = 0; } // refused, so it is not stored
           this.status = e instanceof RelayError ? "error" : "offline";
           this.lastError = String(e);
           break;

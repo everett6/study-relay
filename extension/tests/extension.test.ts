@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerBackgroundListeners } from "../src/background/index";
 import {
   buildDnrRules,
@@ -9,7 +9,7 @@ import {
   MAX_DYNAMIC_DNR_RULES,
 } from "../src/shared/blocker";
 import { detectBrowser, type DnrRule, type ExtensionApi, type ExtensionMessageSender, type ExtensionTab } from "../src/shared/browserApi";
-import { formatRelayTimerText, getLiveTimerSeconds } from "../src/shared/dom";
+import { formatRelayTimerText, getLiveTimerSeconds, parseSafeRelayUrl } from "../src/shared/dom";
 import {
   classifyDomain,
   domainMatches,
@@ -27,6 +27,7 @@ import {
   pushBrowserUsage,
   sanitizeRelayUrl,
   sanitizeSourceUrl,
+  timeoutSignal,
 } from "../src/shared/relayClient";
 import {
   addLocalDays,
@@ -38,6 +39,7 @@ import {
   recordDomainBlocked,
   recordDomainBypass,
   recordDomainVisit,
+  splitFlushSegments,
 } from "../src/shared/tracker";
 import {
   type ActiveBypass,
@@ -290,7 +292,7 @@ describe("blocker & DNR rules", () => {
     expect(subAllow?.priority).toBe(2);
 
     for (const r of rulesA) {
-      expect(r.condition.resourceTypes).toEqual(["main_frame"]);
+      expect(r.condition.resourceTypes).toEqual(["main_frame", "sub_frame"]);
       expect(r.condition.urlFilter).toMatch(/^\|\|[^^]+\^$/);
     }
   });
@@ -342,6 +344,40 @@ describe("blocker & DNR rules", () => {
     expect(subAllow?.action.type).toBe("allow");
     expect(subAllow?.priority).toBe(2);
   });
+
+  it("reuses evaluateBlock semantics in isDomainCoveredByDnr and classifyDomain (ignored + relay host)", () => {
+    const settings = makeSettings({
+      mode: "always",
+      customBlocklist: ["bank.example.org", "reddit.com"],
+      ignoredDomains: ["bank.example.org"],
+      relayUrl: "https://studyflow.example.ts.net",
+    });
+
+    // Ignored domain: never classified as distraction, never blocked, never DNR-covered.
+    expect(classifyDomain("bank.example.org", settings)).toBe("neutral");
+    expect(classifyDomain("portal.bank.example.org", settings)).toBe("neutral");
+    expect(evaluateBlock("https://portal.bank.example.org/login", settings, null, [], nowMs).blocked).toBe(false);
+    expect(isDomainCoveredByDnr("bank.example.org", settings, null, [], nowMs)).toBe(false);
+    expect(isDomainCoveredByDnr("portal.bank.example.org", settings, null, [], nowMs)).toBe(false);
+
+    // Relay host: study + never blocked/DNR-covered even if blocklisted.
+    const relaySettings = makeSettings({
+      mode: "strict_study",
+      customBlocklist: ["studyflow.example.ts.net"],
+      relayUrl: "https://studyflow.example.ts.net",
+    });
+    expect(classifyDomain("studyflow.example.ts.net", relaySettings)).toBe("study");
+    expect(isDomainCoveredByDnr("studyflow.example.ts.net", relaySettings, null, [], nowMs)).toBe(false);
+
+    // Active bypass / inactive focus also agree with evaluateBlock.
+    const bypasses: ActiveBypass[] = [
+      { domain: "reddit.com", expiresAtMs: nowMs + 60_000, reason: "research" },
+    ];
+    expect(isDomainCoveredByDnr("reddit.com", settings, null, bypasses, nowMs)).toBe(false);
+    expect(isDomainCoveredByDnr("reddit.com", settings, null, [], nowMs)).toBe(true);
+    const off = makeSettings({ mode: "off" });
+    expect(isDomainCoveredByDnr("reddit.com", off, null, [], nowMs)).toBe(false);
+  });
 });
 
 describe("tracker & analytics", () => {
@@ -392,6 +428,41 @@ describe("tracker & analytics", () => {
     );
     expect(res2.flushedSec).toBe(0);
     expect(res2.localDays[todayKey].by_domain["app.slack.com"]).toBeUndefined();
+  });
+
+  it("splits flushed seconds at midnight instead of crediting all to nowMs", () => {
+    const settings = makeSettings();
+    // Session last ticked 23:58 on Dec 6; flushed at 00:02 on Dec 7 (240s).
+    const lastTickMs = new Date(2026, 11, 6, 23, 58, 0).getTime();
+    const nowMs = new Date(2026, 11, 7, 0, 2, 0).getTime();
+    const session: ActiveSession = {
+      tabId: 1,
+      domain: "khanacademy.org",
+      category: "study",
+      startedAtMs: lastTickMs,
+      lastTickMs,
+    };
+
+    // 120s belong to Dec 6 hour 23, 120s to Dec 7 hour 0.
+    expect(splitFlushSegments(nowMs, 240)).toEqual([
+      { dateKey: "2026-12-06", hourKey: "23", seconds: 120 },
+      { dateKey: "2026-12-07", hourKey: "0", seconds: 120 },
+    ]);
+
+    const res = flushSessionSeconds({}, {}, session, nowMs, settings);
+    expect(res.flushedSec).toBe(240);
+    expect(res.localDays["2026-12-06"].by_domain["khanacademy.org"].seconds).toBe(120);
+    expect(res.localDays["2026-12-06"].hourly_study_sec?.["23"]).toBe(120);
+    expect(res.localDays["2026-12-07"].by_domain["khanacademy.org"].seconds).toBe(120);
+    expect(res.localDays["2026-12-07"].hourly_study_sec?.["0"]).toBe(120);
+    expect(res.pendingDeltas["2026-12-06"].deltas["khanacademy.org"].seconds).toBe(120);
+    expect(res.pendingDeltas["2026-12-07"].deltas["khanacademy.org"].seconds).toBe(120);
+
+    // Flush ending exactly at midnight credits the prior day's last hour.
+    const midnightMs = new Date(2026, 11, 7, 0, 0, 0).getTime();
+    expect(splitFlushSegments(midnightMs, 60)).toEqual([
+      { dateKey: "2026-12-06", hourKey: "23", seconds: 60 },
+    ]);
   });
 
   it("tracks blocked attempts and bypass logs with bounded length and respects ignoredDomains", () => {
@@ -716,6 +787,31 @@ describe("relayClient & browserApi", () => {
     expect(calls.length).toBe(before);
   });
 
+  it("falls back to AbortController timeout when AbortSignal.timeout is unavailable", async () => {
+    const originalTimeout = (AbortSignal as { timeout?: unknown }).timeout;
+    try {
+      (AbortSignal as { timeout?: unknown }).timeout = undefined;
+      vi.useFakeTimers();
+      const signal = timeoutSignal(5_000);
+      expect(signal).toBeDefined();
+      expect(signal?.aborted).toBe(false);
+      vi.advanceTimersByTime(5_000);
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      (AbortSignal as { timeout?: unknown }).timeout = originalTimeout;
+      vi.useRealTimers();
+    }
+    expect(timeoutSignal(1_000)).toBeDefined();
+  });
+
+  it("rejects public http relay URLs via parseSafeRelayUrl (no cleartext token leak)", () => {
+    expect(parseSafeRelayUrl("http://example.com")).toBeNull();
+    expect(parseSafeRelayUrl("http://localhost:8000")).toBe("http://localhost:8000");
+    expect(parseSafeRelayUrl("https://studyflow.example.ts.net/")).toBe(
+      "https://studyflow.example.ts.net"
+    );
+  });
+
   it("sanitizes captured source URLs (no credentials, fragments, or secret params)", () => {
     expect(sanitizeSourceUrl("https://example.com/page?token=abc123&q=math#frag")).toBe(
       "https://example.com/page?token=redacted&q=math"
@@ -728,8 +824,9 @@ describe("relayClient & browserApi", () => {
   });
 });
 
-function createMockExtensionHarness(initialTabs: ExtensionTab[] = []) {
+function createMockExtensionHarness(initialTabs: ExtensionTab[] = [], options: { withSessionStorage?: boolean } = {}) {
   const store = new Map<string, unknown>();
+  const sessionStore = new Map<string, unknown>();
   let dnrRules: DnrRule[] = [];
   let badgeText = "";
   let badgeColor = "";
@@ -784,6 +881,29 @@ function createMockExtensionHarness(initialTabs: ExtensionTab[] = []) {
           for (const k of list) store.delete(k);
         },
       },
+      ...(options.withSessionStorage
+        ? {
+            session: {
+              get: async (keys?: string | string[] | Record<string, unknown> | null) => {
+                const out: Record<string, unknown> = {};
+                const list = Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : [];
+                for (const k of list) {
+                  if (sessionStore.has(k)) out[k] = sessionStore.get(k);
+                }
+                return out;
+              },
+              set: async (items: Record<string, unknown>) => {
+                for (const [k, v] of Object.entries(items)) {
+                  sessionStore.set(k, structuredClone(v));
+                }
+              },
+              remove: async (keys: string | string[]) => {
+                const list = Array.isArray(keys) ? keys : [keys];
+                for (const k of list) sessionStore.delete(k);
+              },
+            },
+          }
+        : {}),
     },
     tabs: {
       query: async () => Array.from(tabs.values()).filter((t) => t.active),
@@ -856,6 +976,7 @@ function createMockExtensionHarness(initialTabs: ExtensionTab[] = []) {
   return {
     api,
     store,
+    sessionStore,
     tabs,
     alarms,
     getDnrRules: () => dnrRules,
@@ -1363,6 +1484,90 @@ describe("background worker message & tab lifecycle", () => {
     const remainingJson = JSON.stringify(remainingPending ?? {});
     expect(remainingJson).not.toContain("reddit.com");
     expect(remainingJson).toContain("discord.com");
+  });
+
+  it("does not mint GRANT_BYPASS while focus guard is inactive", async () => {
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch;
+    const harness = createMockExtensionHarness([
+      { id: 50, active: true, url: "https://khanacademy.org", incognito: false },
+    ]);
+    // Default mode is study_blocks with no relay status -> focus inactive.
+    const { response } = await harness.dispatchMessage<{ ok: boolean; error?: string }>({
+      type: "GRANT_BYPASS",
+      domain: "reddit.com",
+      minutes: 5,
+      reason: "should not be minted while inactive",
+    });
+    expect(response.ok).toBe(false);
+    expect(response.error).toContain("not active");
+    expect(harness.store.get("sf_active_bypasses") ?? []).toEqual([]);
+  });
+
+  it("persists incognito bypasses in storage.session so they survive a SW restart", async () => {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/extension/status")) {
+        return new Response(JSON.stringify(makeRelay(true)), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const harness = createMockExtensionHarness(
+      [{ id: 60, active: true, url: "https://khanacademy.org", incognito: false }],
+      { withSessionStorage: true }
+    );
+    await harness.dispatchMessage({
+      type: "UPDATE_SETTINGS",
+      patch: { mode: "strict_study" },
+    });
+
+    const incogTab: ExtensionTab = {
+      id: 61,
+      active: false,
+      url: "https://nytimes.com/science",
+      incognito: true,
+    };
+    harness.tabs.set(61, incogTab);
+    harness.triggerTabUpdate(61, { url: incogTab.url }, incogTab);
+    await harness.dispatchMessage({ type: "GET_STATE" });
+    expect(harness.tabs.get(61)?.url).toContain("blocked/blocked.html");
+
+    const { response: granted } = await harness.dispatchMessage<{ ok: boolean }>(
+      {
+        type: "GRANT_BYPASS",
+        domain: "nytimes.com",
+        minutes: 5,
+        reason: "incognito study article",
+      },
+      { tab: incogTab }
+    );
+    expect(granted.ok).toBe(true);
+    // Persisted to session storage only — never local storage / pending sync.
+    const persisted = harness.sessionStore.get("sf_incognito_bypasses") as
+      | Record<string, number>
+      | undefined;
+    expect(persisted).toBeDefined();
+    expect(Object.keys(persisted ?? {})).toContain("61:nytimes.com");
+    expect(harness.store.get("sf_active_bypasses")).toEqual([]);
+    expect(JSON.stringify(harness.store.get("sf_pending_deltas") ?? {})).not.toContain(
+      "nytimes.com"
+    );
+
+    // Simulate SW restart: fresh API object sharing the same session store,
+    // then navigation on the incognito tab must still be allowed.
+    const restarted = createMockExtensionHarness([], { withSessionStorage: true });
+    restarted.sessionStore.set(
+      "sf_incognito_bypasses",
+      structuredClone(harness.sessionStore.get("sf_incognito_bypasses"))
+    );
+    restarted.store.set("sf_settings", {
+      ...(harness.store.get("sf_settings") as Record<string, unknown>),
+    });
+    restarted.tabs.set(61, { ...incogTab });
+    restarted.triggerTabUpdate(61, { url: incogTab.url }, incogTab);
+    await restarted.dispatchMessage({ type: "GET_STATE" });
+    expect(restarted.tabs.get(61)?.url).toBe("https://nytimes.com/science");
   });
 
   it("adopts server focus_config despite browser clock skew and surfaces SYNC_NOW error", async () => {

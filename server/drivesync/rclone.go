@@ -1,6 +1,7 @@
 package drivesync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -107,7 +108,7 @@ func (c *Config) ListFolderRclone(ctx context.Context, folderID string) ([]Remot
 	}
 
 	cmd := exec.CommandContext(ctx, bin, args...)
-	output, err := cmd.Output()
+	output, err := cappedCmdOutput(cmd)
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return nil, fmt.Errorf("rclone lsjson failed: %s: %s", exitErr, string(exitErr.Stderr))
@@ -255,7 +256,7 @@ func (c *Config) UploadFileRclone(ctx context.Context, folderID, filename string
 	args = append(args, "--config", conf, fmt.Sprintf("%s:%s", remote, filename))
 
 	cmd = exec.CommandContext(ctx, bin, args...)
-	output, err := cmd.Output()
+	output, err := cappedCmdOutput(cmd)
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			return nil, fmt.Errorf("rclone lsjson after upload failed: %s: %s", exitErr, string(exitErr.Stderr))
@@ -289,7 +290,7 @@ func (c *Config) UploadFileRclone(ctx context.Context, folderID, filename string
 	}
 	args = append(args, "--config", conf, remote+":")
 	cmd = exec.CommandContext(ctx, bin, args...)
-	output, err = cmd.Output()
+	output, err = cappedCmdOutput(cmd)
 	if err != nil {
 		return nil, err
 	}
@@ -322,4 +323,51 @@ func (c *Config) rcloneBin() string {
 		return c.RcloneBin
 	}
 	return "rclone"
+}
+
+// cappedWriter collects at most limit bytes; beyond that it discards and
+// records overflow, so memory stays bounded no matter what rclone emits.
+type cappedWriter struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	if w.overflow {
+		return len(p), nil // discard: never buffer past the cap
+	}
+	room := w.limit - w.buf.Len()
+	if len(p) > room {
+		if room > 0 {
+			w.buf.Write(p[:room])
+		}
+		w.overflow = true
+		return len(p), nil
+	}
+	return w.buf.Write(p)
+}
+
+// cappedCmdOutput runs cmd capturing stdout/stderr with hard caps enforced
+// DURING the run (bounded writer discards past the cap), so a runaway rclone
+// cannot OOM the relay before any post-hoc length check. Stdout overflow is
+// an error; stderr overflow keeps only the first cap bytes for diagnostics.
+func cappedCmdOutput(cmd *exec.Cmd) ([]byte, error) {
+	const maxOut = 16 << 20
+	const maxErr = 1 << 20
+	stdout := &cappedWriter{limit: maxOut}
+	stderr := &cappedWriter{limit: maxErr}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			exitErr.Stderr = stderr.buf.Bytes()
+			return nil, exitErr
+		}
+		return nil, err
+	}
+	if stdout.overflow {
+		return nil, fmt.Errorf("rclone output too large (>%d bytes)", maxOut)
+	}
+	return stdout.buf.Bytes(), nil
 }

@@ -78,7 +78,7 @@ func TestCanvasExplore(t *testing.T) {
 	}
 	out, _ = callTool(t, h, "canvas_explore", map[string]any{"what": "assignments", "course": "bio"})
 	as := out["assignments"].([]any)
-	if len(as) != 2 || as[0].(map[string]any)["details"] != "Draw 6 panels" || as[1].(map[string]any)["missing"] != true {
+	if len(as) != 2 || as[1].(map[string]any)["details"] != "Draw 6 panels" || as[0].(map[string]any)["missing"] != true { // soonest-due first (audit round-2)
 		t.Fatalf("assignments %v", as)
 	}
 	out, _ = callTool(t, h, "canvas_explore", map[string]any{"what": "announcements", "course": "biology"})

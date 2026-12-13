@@ -116,15 +116,20 @@ func (s *Server) errf(st *syncStats, format string, args ...any) {
 	s.integ().setErr("drive", fmt.Errorf(format, args...))
 }
 
-// renderWorksheetLocked fills the vault with the rendered formats for w and flags them.
-// It returns the vault plus the primary extension.
-func (s *Server) renderWorksheetLocked(w *Worksheet) (*drivevault.Vault, string, error) {
-	v, err := s.worksheetVault()
-	if err != nil {
-		return nil, "", err
-	}
-	if w.MimeType != "" { // an uploaded or pulled file: the vault copy is the original, never redraw it
-		return v, worksheetExt(w.LocalExt), nil
+// renderedFile is one rendered worksheet format, computed purely (no I/O).
+type renderedFile struct {
+	ext  string
+	data []byte
+}
+
+// renderWorksheetFiles computes the rendered formats for w WITHOUT any I/O
+// (pure CPU), returning the files to write plus the flag/primary updates to
+// apply to the stored worksheet. Callers holding no lock should compute here,
+// write via writeWorksheetFiles, then apply the flags inside a short
+// store.Update — so PDF rendering never blocks Get/Put under store.mu.
+func renderWorksheetFiles(w *Worksheet) (files []renderedFile, primary string, hasPDF, hasMD, hasHTML bool) {
+	if w.MimeType != "" { // an uploaded or pulled file: never redraw
+		return nil, worksheetExt(w.LocalExt), w.HasPDF, w.HasMD, w.HasHTML
 	}
 	problems := w.Problems
 	content := w.Content
@@ -145,46 +150,75 @@ func (s *Server) renderWorksheetLocked(w *Worksheet) (*drivevault.Vault, string,
 	if w.LocalExt != "" {
 		ext = worksheetExt(w.LocalExt)
 	}
-	primary := ext
-	sizes := map[string]int64{}
-	write := func(e string, data []byte) error {
-		_, sz, err := v.WriteFile(w.ID, e, data)
-		if err == nil {
-			sizes[e] = sz
-		}
-		return err
-	}
+	primary = ext
+	hasPDF, hasMD, hasHTML = w.HasPDF, w.HasMD, w.HasHTML
 	if ext == ".pdf" {
-		if err := write(".pdf", drivepdf.RenderPDF(w.Title, w.Course, w.Subtitle, content, problems)); err != nil {
-			return nil, "", err
-		}
-		w.HasPDF = true
+		files = append(files, renderedFile{".pdf", drivepdf.RenderPDF(w.Title, w.Course, w.Subtitle, content, problems)})
+		hasPDF = true
 	}
 	if w.HasMD || ext == ".md" {
-		if err := write(".md", []byte(drivepdf.RenderMarkdown(w.Title, w.Course, w.Subtitle, content, problems))); err != nil {
-			return nil, "", err
-		}
-		w.HasMD = true
+		files = append(files, renderedFile{".md", []byte(drivepdf.RenderMarkdown(w.Title, w.Course, w.Subtitle, content, problems))})
+		hasMD = true
 	}
 	if w.HasHTML || ext == ".html" {
-		if err := write(".html", []byte(drivepdf.RenderHTML(w.Title, w.Course, w.Subtitle, content, problems))); err != nil {
-			return nil, "", err
-		}
-		w.HasHTML = true
+		files = append(files, renderedFile{".html", []byte(drivepdf.RenderHTML(w.Title, w.Course, w.Subtitle, content, problems))})
+		hasHTML = true
 	}
-	if !w.HasPDF && !w.HasMD && !w.HasHTML {
+	if !hasPDF && !hasMD && !hasHTML {
 		// Rendered nothing yet: default to PDF so downloads always work.
-		if err := write(".pdf", drivepdf.RenderPDF(w.Title, w.Course, w.Subtitle, content, problems)); err != nil {
-			return nil, "", err
-		}
-		w.HasPDF = true
+		files = append(files, renderedFile{".pdf", drivepdf.RenderPDF(w.Title, w.Course, w.Subtitle, content, problems)})
+		hasPDF = true
 		primary = ".pdf"
 	}
+	return files, primary, hasPDF, hasMD, hasHTML
+}
+
+// writeWorksheetFiles writes rendered files to the vault (disk I/O — call
+// WITHOUT holding store.mu) and returns per-ext sizes.
+func (s *Server) writeWorksheetFiles(id string, files []renderedFile) (map[string]int64, error) {
+	v, err := s.worksheetVault()
+	if err != nil {
+		return nil, err
+	}
+	sizes := map[string]int64{}
+	for _, f := range files {
+		_, sz, err := v.WriteFile(id, f.ext, f.data)
+		if err != nil {
+			return sizes, err
+		}
+		sizes[f.ext] = sz
+	}
+	return sizes, nil
+}
+
+// applyRenderedFlags stamps render results onto a stored worksheet.
+func applyRenderedFlags(w *Worksheet, primary string, hasPDF, hasMD, hasHTML bool, sizes map[string]int64) {
+	w.HasPDF, w.HasMD, w.HasHTML = hasPDF, hasMD, hasHTML
 	w.LocalExt = primary
 	w.DownloadURL = "/api/worksheets/" + w.ID + "/download?format=" + strings.TrimPrefix(primary, ".")
 	if sz := sizes[primary]; sz > 0 {
 		w.SizeBytes = sz
 	}
+}
+
+// renderWorksheetLocked fills the vault with the rendered formats for w and flags them.
+// Kept for callers that already hold a worksheet pointer; new callers should
+// prefer renderWorksheetFiles + writeWorksheetFiles + applyRenderedFlags so
+// rendering/writing happens outside store.mu.
+func (s *Server) renderWorksheetLocked(w *Worksheet) (*drivevault.Vault, string, error) {
+	v, err := s.worksheetVault()
+	if err != nil {
+		return nil, "", err
+	}
+	if w.MimeType != "" { // an uploaded or pulled file: the vault copy is the original, never redraw it
+		return v, worksheetExt(w.LocalExt), nil
+	}
+	files, primary, hasPDF, hasMD, hasHTML := renderWorksheetFiles(w)
+	sizes, err := s.writeWorksheetFiles(w.ID, files)
+	if err != nil {
+		return nil, "", err
+	}
+	applyRenderedFlags(w, primary, hasPDF, hasMD, hasHTML, sizes)
 	return v, primary, nil
 }
 
@@ -390,19 +424,34 @@ func (s *Server) syncDriveAll(ctx context.Context) (map[string]any, error) {
 }
 
 // renderAndPush re-renders a written worksheet (stored files are kept as-is) and pushes it.
+// Rendering + vault writes happen outside store.mu (on a snapshot copy);
+// only the flag stamp takes the lock.
 func (s *Server) renderAndPush(ctx context.Context, id string) error {
-	_, _, err := s.store.Update(func(st *State) error {
-		w := worksheetByID(st, id)
-		if w == nil {
+	_, st, err := s.store.Get()
+	if err != nil {
+		return err
+	}
+	w := worksheetByID(st, id)
+	if w == nil {
+		return fmt.Errorf("worksheet %s not found", id)
+	}
+	if w.MimeType != "" {
+		return s.pushWorksheet(ctx, id)
+	}
+	snapshot := *w
+	files, primary, hasPDF, hasMD, hasHTML := renderWorksheetFiles(&snapshot)
+	sizes, err := s.writeWorksheetFiles(id, files)
+	if err != nil {
+		return err
+	}
+	if _, _, err := s.store.Update(func(st *State) error {
+		cur := worksheetByID(st, id)
+		if cur == nil {
 			return fmt.Errorf("worksheet %s not found", id)
 		}
-		if w.MimeType != "" {
-			return errNoChange
-		}
-		_, _, err := s.renderWorksheetLocked(w)
-		return err
-	})
-	if err != nil && err != errNoChange {
+		applyRenderedFlags(cur, primary, hasPDF, hasMD, hasHTML, sizes)
+		return nil
+	}); err != nil {
 		return err
 	}
 	return s.pushWorksheet(ctx, id)
@@ -503,11 +552,18 @@ func (s *Server) reconcileRemote(ctx context.Context, f DriveFolder, rf drivesyn
 
 // addPulledLocked records a Drive-only file as a new local worksheet.
 func (s *Server) addPulledLocked(f DriveFolder, rf drivesync.RemoteFile, data []byte, ext string) error {
+	// Vault write BEFORE the store lock (disk I/O must not block Get/Put);
+	// the id is minted here and the dedupe rechecked inside Update.
+	id := "ws-" + s.newID()
+	if v, verr := s.worksheetVault(); verr != nil {
+		return verr
+	} else if _, _, verr := v.WriteFile(id, ext, data); verr != nil {
+		return verr
+	}
 	_, _, err := s.store.Update(func(st *State) error {
 		if worksheetByDriveFile(st, rf.ID) != nil {
 			return nil
 		}
-		id := "ws-" + s.newID()
 		w := Worksheet{
 			ID: id, Title: titleFromName(rf.Name), Track: f.Key, Format: strings.TrimPrefix(ext, "."),
 			MimeType: fileMime(rf.MimeType), LocalExt: ext, SizeBytes: int64(len(data)),
@@ -517,13 +573,6 @@ func (s *Server) addPulledLocked(f DriveFolder, rf drivesync.RemoteFile, data []
 		}
 		w.RemoteMD5 = rf.MD5
 		setFormatFlags(&w, ext)
-		v, err := s.worksheetVault()
-		if err != nil {
-			return err
-		}
-		if _, _, err := v.WriteFile(id, ext, data); err != nil {
-			return err
-		}
 		w.DownloadURL = "/api/worksheets/" + id + "/download?format=" + strings.TrimPrefix(ext, ".")
 		st.Worksheets = append(st.Worksheets, w)
 		return nil
@@ -533,8 +582,43 @@ func (s *Server) addPulledLocked(f DriveFolder, rf drivesync.RemoteFile, data []
 
 // addDriveCopyLocked keeps the local item and adds the Drive version as a copy.
 func (s *Server) addDriveCopyLocked(f DriveFolder, rf drivesync.RemoteFile, data []byte, ext string) error {
+	// Fast-path dedupe before writing a vault file (avoids orphan files on
+	// the every-3-minutes conflict path); rechecked again inside Update.
+	if _, cur, gerr := s.store.Get(); gerr == nil && rf.ID != "" {
+		for i := range cur.Worksheets {
+			w := &cur.Worksheets[i]
+			if w.DriveFileID == rf.ID && strings.HasSuffix(w.Title, "(Drive copy)") && (rf.MD5 == "" || w.RemoteMD5 == rf.MD5) {
+				return nil
+			}
+		}
+	}
+	// Vault write BEFORE the store lock; id minted here.
+	id := "ws-" + s.newID()
+	if v, verr := s.worksheetVault(); verr != nil {
+		return verr
+	} else if _, _, verr := v.WriteFile(id, ext, data); verr != nil {
+		return verr
+	}
 	_, _, err := s.store.Update(func(st *State) error {
-		id := "ws-" + s.newID()
+		// Dedupe on (DriveFileID, MD5): while a conflict persists this runs
+		// every sync pass (3 min) and would otherwise add a new "(Drive copy)"
+		// worksheet + vault file each time, growing without bound.
+		if rf.ID != "" && rf.MD5 != "" {
+			for i := range st.Worksheets {
+				w := &st.Worksheets[i]
+				if w.DriveFileID == rf.ID && w.RemoteMD5 == rf.MD5 && strings.HasSuffix(w.Title, "(Drive copy)") {
+					return nil
+				}
+			}
+		} else if rf.ID != "" {
+			// No MD5 to key on: dedupe on DriveFileID alone for copy variants.
+			for i := range st.Worksheets {
+				w := &st.Worksheets[i]
+				if w.DriveFileID == rf.ID && strings.HasSuffix(w.Title, "(Drive copy)") {
+					return nil
+				}
+			}
+		}
 		w := Worksheet{
 			ID: id, Title: titleFromName(rf.Name) + " (Drive copy)", Track: f.Key,
 			Format: strings.TrimPrefix(ext, "."), MimeType: fileMime(rf.MimeType), LocalExt: ext,
@@ -544,13 +628,6 @@ func (s *Server) addDriveCopyLocked(f DriveFolder, rf drivesync.RemoteFile, data
 		}
 		w.RemoteMD5 = rf.MD5
 		setFormatFlags(&w, ext)
-		v, err := s.worksheetVault()
-		if err != nil {
-			return err
-		}
-		if _, _, err := v.WriteFile(id, ext, data); err != nil {
-			return err
-		}
 		w.DownloadURL = "/api/worksheets/" + id + "/download?format=" + strings.TrimPrefix(ext, ".")
 		st.Worksheets = append(st.Worksheets, w)
 		return nil

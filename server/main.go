@@ -71,6 +71,7 @@ type Server struct {
 	oauth       *oauthStore
 	login       loginLimiter
 	parentLogin loginLimiter
+	linkedLogin loginLimiter // separate from parentLogin so linked polls never reset the parent brute-force counter
 	// Swapped while requests run when the user saves settings.
 	integPtr  atomic.Pointer[Integrations]
 	canvasURL atomic.Value // string; overrides cfg.CanvasBase
@@ -363,7 +364,7 @@ func (s *Server) getSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st.normalizeWeek(s.now())
-	writeJSON(w, http.StatusOK, map[string]any{"version": v, "state": st, "server_time": s.now().Format(localLayout)})
+	writeJSON(w, http.StatusOK, map[string]any{"version": v, "state": sanitizeStateForClient(*st), "server_time": s.now().Format(localLayout)})
 }
 
 func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
@@ -387,7 +388,7 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if v != body.BaseVersion {
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "version conflict", "version": v, "state": cur})
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "version conflict", "version": v, "state": sanitizeStateForClient(*cur)})
 		return
 	}
 	body.State.BrowserUsage = mergeBrowserUsage(body.State.BrowserUsage, cur.BrowserUsage)
@@ -426,17 +427,17 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 	}
 	body.State.Meta.UpdatedBy = "browser"
 	body.State.Meta.UpdatedAt = s.now().Format(localLayout)
-	nv, err := s.store.Put(body.BaseVersion, body.State)
+	nv, trimmed, err := s.store.PutWithTrimmed(body.BaseVersion, body.State)
 	if errors.Is(err, ErrConflict) {
 		v, cur, _ := s.store.Get()
-		writeJSON(w, http.StatusConflict, map[string]any{"error": "version conflict", "version": v, "state": cur})
+		writeJSON(w, http.StatusConflict, map[string]any{"error": "version conflict", "version": v, "state": sanitizeStateForClient(*cur)})
 		return
 	}
 	if err != nil {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"version": nv})
+	writeJSON(w, http.StatusOK, map[string]any{"version": nv, "trimmed": trimmed})
 }
 
 const tooManyTries = "too many wrong tries, wait 30 seconds"

@@ -103,6 +103,8 @@ export interface Task {
   steps?: { title: string; minutes: number; load: number; done?: boolean }[];
   /** true when the student marked or phrased this task as needing to be finished today */
   do_today?: boolean;
+  /** YYYY-MM-DD the do_today pin was set for; once today passes it, the pin expires (undated tasks) */
+  do_today_date?: string;
   /** high = pull work forward, low = yield to everything else; absent = normal */
   priority?: "high" | "normal" | "low";
   /** a spaced review: days it waits; the planner keeps it off earlier days */
@@ -212,10 +214,43 @@ export interface Meta {
   /** fingerprint of the planner inputs the current plan was built from */
   plan_key?: string;
   last_canvas_sync?: string;
+  /** timestamp of the last successful Drive sync (mirrors server/state.go Meta.LastDriveSync) */
+  last_drive_sync?: string;
   /** id of the browser's last save (see Store.flush) */
   put_id?: string;
   updated_by: string;
   updated_at: string;
+}
+
+/** One problem-log entry (mirrors server/state.go ProblemLog). */
+export interface ProblemLog {
+  id: string;
+  bucket: string;
+  topic: string;
+  attempted: number;
+  solved: number;
+  error_type?: string;
+  at: string;
+}
+
+/**
+ * One named contributor link (mirrors server/state.go LinkedAccount).
+ * `token_hash` is persisted server-side and stripped from API responses;
+ * the browser only ever sees it inside a synced state document.
+ */
+export interface LinkedAccount {
+  id: string;
+  name: string;
+  role?: string;
+  token_hash?: string;
+  can_add_tasks: boolean;
+  can_add_events: boolean;
+  can_view_schedule: boolean;
+  auto_schedule: boolean;
+  default_course?: string;
+  created_at: string;
+  last_used_at?: string;
+  revoked?: boolean;
 }
 
 export interface CfCStep {
@@ -490,6 +525,10 @@ export interface State {
   course_contexts?: CourseContext[];
   /** Slowly learned teacher/class profiles (keywords, hours, voice) for classifying class audio. */
   teacher_profiles?: TeacherClassProfile[];
+  /** Problem-log entries (attempted/solved by bucket+topic; mirrors server/state.go Problems). */
+  problems?: ProblemLog[];
+  /** Named contributor links (mirrors server/state.go LinkedAccounts). */
+  linked_accounts?: LinkedAccount[];
 }
 
 export const SCHOOL = "SCHOOL";

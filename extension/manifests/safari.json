@@ -27,6 +27,7 @@
     "storage",
     "tabs",
     "alarms",
+    "idle",
     "declarativeNetRequest"
   ],
   "host_permissions": [

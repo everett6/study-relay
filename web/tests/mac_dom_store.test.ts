@@ -339,6 +339,63 @@ describe("sheet inert handling with #overlay inside #app (Mac click bug)", () =>
     close();
     expect(overlayEl.hasAttribute("inert")).toBe(false);
   });
+
+  it("scrim drag-close guard: click closes only when the press started on the scrim", async () => {
+    const { sheet } = await importDom();
+    sheet("Title", asNode(makeBody("x")));
+    const scrim = overlayEl.children[0];
+    const card = scrim.children[0];
+    // Press began inside the card (e.g. text-selection drag), released on scrim: no close.
+    const pressInCard = new FakeEvent("pointerdown");
+    pressInCard.target = card;
+    scrim.dispatch("pointerdown", pressInCard);
+    scrim.dispatch("click");
+    expect(scrim.classList.contains("out")).toBe(false);
+    // Press on the scrim itself, then click: closes.
+    scrim.dispatch("pointerdown");
+    scrim.dispatch("click");
+    expect(scrim.classList.contains("out")).toBe(true);
+  });
+
+  it("scrim click without a preceding scrim press does not close", async () => {
+    const { sheet } = await importDom();
+    const close = sheet("Title", asNode(makeBody("x")));
+    const scrim = overlayEl.children[0];
+    scrim.dispatch("click");
+    expect(scrim.classList.contains("out")).toBe(false);
+    close();
+  });
+
+  it("falls back to focusing the card when no focusSelector matches", async () => {
+    const { sheet } = await importDom();
+    const body = fakeDocument.createElement("div");
+    const plainBtn = fakeDocument.createElement("button");
+    plainBtn.text = "not primary, not an input";
+    body.appendChild(plainBtn);
+    const close = sheet("Title", asNode(body), { locked: true, focusSelector: ".does-not-exist" });
+    const card = overlayEl.children[0].children[0];
+    vi.advanceTimersByTime(50);
+    expect((fakeDocument.activeElement as FakeEl) === card).toBe(true);
+    close();
+  });
+
+  it("focus trap includes <summary> elements", async () => {
+    const { sheet } = await importDom();
+    const summary = fakeDocument.createElement("summary");
+    summary.offsetParent = summary as unknown as FakeEl;
+    const body = fakeDocument.createElement("div");
+    body.appendChild(summary);
+    const close = sheet("Title", asNode(body));
+    const card = overlayEl.children[0].children[0];
+    const closeBtn = card.querySelectorAll("button")[0];
+    closeBtn.offsetParent = closeBtn as unknown as FakeEl;
+    closeBtn.focus();
+    const ev = new FakeEvent("keydown", { key: "Tab", shiftKey: true });
+    fakeDocument.dispatchDoc("keydown", ev);
+    // Shift+Tab from the first focusable wraps to the last — the <summary>.
+    expect(fakeDocument.activeElement).toBe(summary);
+    close();
+  });
 });
 
 // ---------------------------------------------------------------------------

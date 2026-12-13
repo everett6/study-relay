@@ -130,7 +130,7 @@ func (s *Store) Reset() error {
 	if err != nil {
 		return err
 	}
-	_, err = s.putLocked(v, DefaultState())
+	_, _, err = s.putLocked(v, DefaultState())
 	return err
 }
 
@@ -167,13 +167,13 @@ func (s *Store) getLocked() (int64, *State, error) {
 	return v, st, nil
 }
 
-func (s *Store) putLocked(base int64, st *State) (int64, error) {
+func (s *Store) putLocked(base int64, st *State) (int64, bool, error) {
 	st.fillDefaults()
+	trimmed := false
 	doc, err := json.Marshal(st)
 	if err != nil {
-		return 0, err
+		return 0, trimmed, err
 	}
-	trimmed := false
 	if len(doc) > maxStateBytes {
 		log.Printf("state is %d bytes (cap %d): trimming old sessions and inbox items", len(doc), maxStateBytes)
 		// NOTE: trimming below mutates st in place (legacy behaviour relied on
@@ -188,10 +188,11 @@ func (s *Store) putLocked(base int64, st *State) (int64, error) {
 		}
 		doc, err = json.Marshal(st)
 		if err != nil {
-			return 0, err
+			return 0, trimmed, err
 		}
 	}
 	if len(doc) > maxStateBytes {
+		trimmed = true
 		// Second trim pass: prune oldest completed Tasks and cap Blocks/Events
 		var nonDone []Task
 		var done []Task
@@ -220,11 +221,11 @@ func (s *Store) putLocked(base int64, st *State) (int64, error) {
 
 		doc, err = json.Marshal(st)
 		if err != nil {
-			return 0, err
+			return 0, trimmed, err
 		}
 	}
 	if len(doc) > maxStateBytes {
-		return 0, fmt.Errorf("state too large (%d bytes > %d)", len(doc), maxStateBytes)
+		return 0, trimmed, fmt.Errorf("state too large (%d bytes > %d)", len(doc), maxStateBytes)
 	}
 	if trimmed {
 		log.Printf("state trimmed to fit %d byte cap (caller document was trimmed in place)", maxStateBytes)
@@ -235,26 +236,34 @@ func (s *Store) putLocked(base int64, st *State) (int64, error) {
 		res, err := s.db.Exec("INSERT OR IGNORE INTO state (id, version, doc, updated_at) VALUES (1, 1, ?, ?)",
 			string(doc), now)
 		if err != nil {
-			return 0, err
+			return 0, trimmed, err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
-			return 0, ErrConflict
+			return 0, trimmed, ErrConflict
 		}
-		return 1, nil
+		return 1, trimmed, nil
 	}
 	res, err := s.db.Exec("UPDATE state SET version = ?, doc = ?, updated_at = ? WHERE id = 1 AND version = ?",
 		next, string(doc), now, base)
 	if err != nil {
-		return 0, err
+		return 0, trimmed, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return 0, ErrConflict
+		return 0, trimmed, ErrConflict
 	}
-	return next, nil
+	return next, trimmed, nil
 }
 
 // Put stores a client document if base matches the stored version (optimistic concurrency).
 func (s *Store) Put(base int64, st *State) (int64, error) {
+	nv, _, err := s.PutWithTrimmed(base, st)
+	return nv, err
+}
+
+// PutWithTrimmed is Put plus a flag reporting whether the document was
+// trimmed in place to fit the size cap (silent-data-loss guard: callers
+// surface it, e.g. postSync's "trimmed" response field).
+func (s *Store) PutWithTrimmed(base int64, st *State) (int64, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.putLocked(base, st)
@@ -271,7 +280,7 @@ func (s *Store) Update(fn func(*State) error) (int64, *State, error) {
 	if err := fn(st); err != nil {
 		return v, nil, err
 	}
-	nv, err := s.putLocked(v, st)
+	nv, _, err := s.putLocked(v, st)
 	return nv, st, err
 }
 

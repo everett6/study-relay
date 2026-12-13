@@ -5,6 +5,8 @@ import {
   domainMatches,
   domainMatchesAny,
   extractDomain,
+  isIgnoredDomain,
+  isRelayHostDomain,
   isYouTubeShorts,
   normalizeDomainList,
   normalizeDomainPattern,
@@ -78,12 +80,11 @@ export function evaluateBlock(
 
   const category = classifyDomain(domain, settings);
 
-  if (domainMatchesAny(domain, settings.ignoredDomains)) {
+  if (isIgnoredDomain(domain, settings)) {
     return { blocked: false, domain, category, reason: "" };
   }
 
-  const relayHost = extractDomain(settings.relayUrl);
-  if (relayHost && domainMatches(domain, relayHost)) {
+  if (isRelayHostDomain(domain, settings)) {
     return { blocked: false, domain, category: "study", reason: "" };
   }
 
@@ -254,7 +255,7 @@ export function buildDnrRules(
       },
       condition: {
         urlFilter: `||${domain}^`,
-        resourceTypes: ["main_frame"],
+        resourceTypes: ["main_frame", "sub_frame"],
       },
     });
   }
@@ -268,7 +269,7 @@ export function buildDnrRules(
       },
       condition: {
         urlFilter: `||${domain}^`,
-        resourceTypes: ["main_frame"],
+        resourceTypes: ["main_frame", "sub_frame"],
       },
     });
   }
@@ -293,6 +294,13 @@ export function isDomainCoveredByDnr(
 ): boolean {
   const clean = domain ? normalizeDomainPattern(domain) : null;
   if (!clean) return false;
+  // Reuse evaluateBlock semantics so DNR coverage cannot diverge from the
+  // tab-blocking decision: ignored domains and the relay host are never
+  // blocked, and neither are domains with an active bypass or when focus
+  // guard is inactive. (evaluateBlock needs a URL; a synthetic https URL
+  // for the bare domain carries no YouTube-Shorts path.)
+  const decision = evaluateBlock(`https://${clean}/`, settings, relay, bypasses, nowMs);
+  if (!decision.blocked) return false;
   const rules = buildDnrRules(settings, relay, bypasses, nowMs);
   if (rules.length === 0) return false;
   for (const rule of rules) {

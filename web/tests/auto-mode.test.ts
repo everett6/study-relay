@@ -122,7 +122,7 @@ describe("auto mode memory", () => {
       const body = JSON.parse(String(init?.body)) as { model?: string };
       sent.push(body.model);
       return Response.json({ content: JSON.stringify({ calls: [], reply: "ok" }), model: "free/model:free",
-        notice: body.model ? `${body.model} needs OpenRouter credit and a key spending limit above $0, so free/model:free answered.` : undefined });
+        notice: body.model && !/\/free$|:free$/i.test(body.model) ? `${body.model} needs OpenRouter credit and a key spending limit above $0, so free/model:free answered.` : undefined });
     }));
     const client = new LLMClient();
     await client.load("relay:auto");
@@ -130,7 +130,7 @@ describe("auto mode memory", () => {
     expect(client.paidPausedUntil).toBeGreaterThan(Date.now());
     expect(client.lastNotice).toMatch(/Auto uses the free model until/);
     await client.command("help me plan for AIME this semester", defaultState(), NOW);
-    expect(sent).toEqual(["openai/gpt-6-luna", undefined]);
+    expect(sent).toEqual(["openai/gpt-6-luna", "openrouter/free"]);
     expect(client.lastNotice).toMatch(/tries them again after/);
   });
   it("does not distrust an on-device answer when the relay answered first", async () => {

@@ -5,9 +5,9 @@ import type { Block, CalEvent, Draft, InboxItem, Session, State, Subtimer, Subti
 import { classify, type FlagIn } from "../core/canvas";
 import { TASK_TYPE } from "../ai/heuristics";
 import { SCHOOL } from "../core/types";
-import { addDays, fmtDate, fmtLocal, hm, hm12, isoWeek, mondayOf, parseLocal, startOfDay } from "../core/time";
+import { addDays, atMin, fmtDate, fmtLocal, hm, hm12, isoDow, isoWeek, mondayOf, parseLocal, startOfDay } from "../core/time";
 import { focusFor, matchCourse, recordGrades, subjectFocus } from "../core/grades";
-import { customTitle, fixedSpans, freeIntervals, isDoTodayTask, isHiddenHold, isPianoItem, nextReviewGap, plan, splitChunks, studyWindow, validateBlock, type PaceFn, studyCap } from "../core/schedule";
+import { aimeGapOk, customTitle, fixedSpans, freeIntervals, isDoTodayTask, isHiddenHold, isPianoItem, isThinkAcademyOrAIME, nextReviewGap, plan, splitChunks, studyWindow, validateBlock, type PaceFn, studyCap } from "../core/schedule";
 import { Store, api } from "../core/store";
 import { CfCScheduler, features } from "../ai/cfcScheduler";
 import { applyEstimate, heuristicEstimate, matchTasks, parseDate, resolveBucket, resolveTarget, validateSchedulePatch, type ToolCall } from "../ai/heuristics";
@@ -37,7 +37,7 @@ function slashCommand(text: string, now: Date): { calls: ToolCall[]; reply: stri
   if (cmd === "undo") return { calls: [{ tool: "undo_last", args: {} }], reply: "", thinking: "", via: "rules" };
   return { help: SLASH_HELP };
 }
-import { recordDecision, classNotesLines, studyGraphLines } from "../ai/context";
+import { moduleText, recordDecision, classNotesLines, studyGraphLines } from "../ai/context";
 import { lookMine } from "./myData";
 import { addNote, autoLesson, expandSlang, isCorrection, removeNote, ungroundedClaims } from "../ai/memory";
 import { ADJUST, checkIn, emptyMomentum, reconcile, recordSession } from "../ai/momentum";
@@ -112,7 +112,7 @@ export function planKey(st: State): string {
     st.buckets.map((b) => [b.key, b.target_hours, b.logged_minutes, b.load]),
     st.rules,
     st.blocks.filter((b) => !isPianoItem(b) && !(b.task_id && pianoTaskIds.has(b.task_id))
-      && (b.locked || b.status !== "planned")).map((b) => [b.id, b.start, b.end, b.status, b.locked]),
+      && (b.locked || b.status !== "planned")).map((b) => [b.id, b.start, b.end, b.status, b.locked, b.title, b.bucket, b.task_id]),
     st.momentum?.mode,
     (st.grades ?? []).filter((g) => !/\bpiano\b/i.test(g.course))
       .map((g) => [g.course, g.score, g.target, g.ignore, g.history[0]?.date, g.history[g.history.length - 1]?.date]),
@@ -484,7 +484,7 @@ export class Engine {
     if (!f) return null;
     const what = `I didn't turn in “${f.title}”`;
     return this.addDraft({ to: `${f.course} teacher`, subject: `${f.course}: ${f.title}`, reason: `missing work in ${f.course}`,
-      body: `Hi,\n\n${what}${f.due_at ? ` (due ${new Date(f.due_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })})` : ""}. Could I still turn it in for partial credit? If so, when would you need it by?\n\nThank you,\n` });
+      body: `Hi,\n\n${what}${f.due_at ? ` (due ${parseLocal(f.due_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })})` : ""}. Could I still turn it in for partial credit? If so, when would you need it by?\n\nThank you,\n` });
   }
 
   /** Set (or clear) the goal for one class; below-goal classes get more time and weekly review. */
@@ -632,12 +632,8 @@ export class Engine {
               observed = true;
             }
           } else {
-            // Preserve the human estimate untouched; only learn from the ratio.
-            const ai = tk.llm_minutes || tk.estimated_minutes;
-            if (ai > 0) {
-              this.cfc.observe(now, features(now, tk.task_type, ai, this.cfc.paceFor(tk.course), this.energyNow(st), false), mins / ai, tk.course);
-              observed = true;
-            }
+            // Preserve the human estimate untouched, and never train CfC on a guessed
+            // est_minutes here: the human number is ground truth, the guess is not.
             tk.est_source = "human";
           }
         }
@@ -673,7 +669,7 @@ export class Engine {
         } else {
           tk.est_source = "human";
         }
-        if (ai > 0) {
+        if (tk.human_minutes == null && ai > 0) {
           this.cfc.observe(now, features(now, tk.task_type, ai, this.cfc.paceFor(tk.course), this.energyNow(st), false), mins / ai, tk.course);
           st.cfc = this.cfc.toJSON();
         }
@@ -779,7 +775,14 @@ export class Engine {
   /** Manual drag/drop or edit of a block; locked so the planner respects it. */
   moveBlock(id: string, date: string, startHM: string, opts?: { durationMin?: number }): string | null {
     const b = this.state.blocks.find((x) => x.id === id);
-    if (!b) return "block not found";
+    if (!b || b.deleted_at || b.status === "done") return "block not found";
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(startHM)) return "Pick a valid date and time.";
+    const probeS = parseLocal(`${date}T${startHM}`);
+    const probeDur = opts?.durationMin && opts.durationMin > 0 ? opts.durationMin
+      : (parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000;
+    if (!Number.isFinite(probeS.getTime()) || !(probeDur > 0)) return "Pick a valid date and time.";
+    const probeErr = validateBlock(this.state.rules, this.state.events, fmtLocal(probeS), fmtLocal(new Date(probeS.getTime() + probeDur * 60000)));
+    if (probeErr) return probeErr;
     const dur = opts?.durationMin && opts.durationMin > 0
       ? opts.durationMin
       : (parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000;
@@ -914,16 +917,28 @@ export class Engine {
     const ranges: Record<string, [number, number]> = { morning: [360, 720], afternoon: [720, 1110], evening: [1110, 1439] };
     const [lo, hi] = window ? ranges[window] ?? [0, 1439] : [0, 1439];
     const day = parseLocal(`${date}T00:00`);
+    // Respect the goal restrictions the planner itself obeys: an AIME/Think Academy task
+    // counts toward AIME, so goal_days/goal_windows bind it here too.
+    const goalKey = isThinkAcademyOrAIME(t) ? "AIME" : null;
+    const allowedDays = goalKey ? r.goal_days?.[goalKey] : undefined;
+    if (allowedDays?.length && !allowedDays.includes(isoDow(day))) return { placed: 0, short: Math.round(need) };
+    const allowedWindows = goalKey ? r.goal_windows?.[goalKey] : undefined;
+    const winLo = allowedWindows?.length ? Math.min(...allowedWindows.map((w) => ranges[w]?.[0] ?? 0)) : lo;
+    const winHi = allowedWindows?.length ? Math.max(...allowedWindows.map((w) => ranges[w]?.[1] ?? 1439)) : hi;
+    const effLo = Math.max(lo, winLo), effHi = Math.min(hi, winHi);
+    if (effHi - effLo < r.min_block_min) return { placed: 0, short: Math.round(need) };
+    const usedDays = new Set(st.blocks.filter((b) => b.task_id === t.id && b.date !== date && b.status === "planned").map((b) => b.date));
+    if (goalKey === "AIME" && !aimeGapOk(date, usedDays, 1)) return { placed: 0, short: Math.round(need) };
     const busy: [Date, Date][] = st.blocks.filter((b) => b.date === date && b.task_id !== taskId && (b.locked || b.status === "done"))
       .map((b) => [parseLocal(b.start), parseLocal(b.end)]);
     const placed: Block[] = [];
     for (const len of chunks) {
       const iv = freeIntervals(r, day, st.events, busy, now).find((x) => {
-        const s0 = Math.max(x.s.getHours() * 60 + x.s.getMinutes(), lo), e0 = Math.min(x.e.getHours() * 60 + x.e.getMinutes(), hi);
+        const s0 = Math.max(x.s.getHours() * 60 + x.s.getMinutes(), effLo), e0 = Math.min(x.e.getHours() * 60 + x.e.getMinutes(), effHi);
         return e0 - s0 >= len;
       });
       if (!iv) break;
-      const s = new Date(day.getTime() + Math.max(iv.s.getHours() * 60 + iv.s.getMinutes(), lo) * 60000);
+      const s = atMin(day, Math.max(iv.s.getHours() * 60 + iv.s.getMinutes(), effLo));
       const e = new Date(s.getTime() + len * 60000);
       busy.push([s, new Date(e.getTime() + r.break_min * 60000)]);
       placed.push({ id: uid(), date, start: fmtLocal(s), end: fmtLocal(e), kind: "task", task_id: t.id, bucket: SCHOOL,
@@ -1366,7 +1381,7 @@ export class Engine {
         }
       } else if (planned > 0 && fb.outcome !== "partial") { // bucket session: planned vs. how long a block's worth really took
         this.cfc.observe(now, features(now, "Goal", planned, this.cfc.paceFor("__buckets__"), fb.energy, false),
-          Math.max(0.5, Math.min(2, planned / actual)), "__buckets__");
+          Math.max(0.5, Math.min(2, actual / planned)), "__buckets__");
       }
       if (task?.review_gap) { if (fb.outcome === "done") this.queueReview(st, task, fb.confidence === 1); }
       else if (fb.confidence === 1 && note) this.queueReview(st, { id: uid(), course: task?.course || (t.bucket ?? "Review"), title: note.slice(0, 80) }, true);
@@ -1476,7 +1491,7 @@ export class Engine {
           task.logged_minutes / est, task.course);
       } else if (planned > 0) {
         this.cfc.observe(now, features(now, "Goal", planned, this.cfc.paceFor("__buckets__"), "med", false),
-          Math.max(0.5, Math.min(2, planned / actual)), "__buckets__");
+          Math.max(0.5, Math.min(2, actual / planned)), "__buckets__");
       }
       if (task?.review_gap) this.queueReview(st, task, false);
       st.sessions.push({
@@ -1659,6 +1674,7 @@ export class Engine {
       return [{ tone: "info", text: "Cancelled. Nothing changed." }];
     }
     const confirmed = waiting && /^(apply|yes|yep|yeah|yup|ok|okay|sure|do it|go ahead|confirm|apply it)$/.test(word) ? waiting : null;
+    if (waiting && !confirmed) this.pendingAsk = null; // a non-apply reply ends the preview: don't leak "Apply this?" into the next prompt
     if (confirmed) {
       this.pendingAsk = null;
       text = confirmed.text;
@@ -1758,8 +1774,10 @@ export class Engine {
         reply = again.reply;
         notes.push(`Knowledge follow-up round ${round + 1}: fed ${observations.length} real tool observation(s) back to the AI.`);
         if (!freshReads.length) break;
-        // loop once more only for genuinely new reads the model asked for
-        calls = freshReads;
+        // Loop once more only for genuinely new reads — but keep this round's action calls:
+        // replacing `calls` with only the reads dropped planned actions when round 2 returned null.
+        const keepActions = calls.filter((c) => !READONLY_KNOWLEDGE_TOOLS.has(c.tool));
+        calls = [...freshReads, ...keepActions];
       }
       // Whatever actions the final follow-up produced are what runs below; the reads
       // themselves already ran above and their facts are shown to the student.
@@ -1859,7 +1877,10 @@ export class Engine {
       this.lastTrace.push(`Action: ${TRACE_ACTIONS.undo_last}`);
       out.push(label ? { tone: "ok", text: `Undid: ${label}.` }
         : { tone: "warn", text: "There's nothing to undo. The last 10 changes can be undone, until the page reloads." });
-      if (!todo.length) return out;
+      if (!todo.length) {
+        this.noteOutcome(`${reply ? `${reply}\n` : ""}[What actually happened: ${label ? `undid ${label}` : "nothing to undo"}]`);
+        return out;
+      }
     }
     // Snapshot before the first change so the whole AI turn can be undone as one step.
     const before = structuredClone(this.state);
@@ -1894,8 +1915,8 @@ export class Engine {
     const unbacked = reply && via === "llm" ? ungroundedClaims(reply, worked) : [];
     const invented = reply && via === "llm" && !unbacked.length ? inventedTimes(reply, results, text, this.state, now) : [];
     if (invented.length) this.lastTrace.push(`The AI's reply named ${invented.join(" and ")}, which nothing is set to; its reply was hidden.`);
-    const looked = todo.some((c) => c.tool === "look_up" || c.tool === "inspect_knowledge");
-    const showReply = reply && via === "llm" && !looked && !unbacked.length && !invented.length && (out.some((o) => o.tone !== "warn") || !CLAIMS_CHANGE.test(reply));
+    const lookedOnly = todo.length > 0 && todo.every((c) => c.tool === "look_up" || c.tool === "inspect_knowledge" || c.tool === "ask_canvas");
+    const showReply = reply && via === "llm" && !lookedOnly && !unbacked.length && !invented.length && (out.some((o) => o.tone !== "warn") || !CLAIMS_CHANGE.test(reply));
     if (unbacked.length) {
       this.lastTrace.push(`The AI's reply said it ${unbacked.join(" and ")}, but nothing did that; its reply was hidden.`);
       out.push({ tone: "warn", text: `Not done: the AI said it ${unbacked.join(" and ")}, but it didn't. Say that part again and I'll do it.` });
@@ -1966,7 +1987,7 @@ export class Engine {
     const made = fresh.map((d) => ({ id: uid(), ...spanOf(d, start, end), updated_at: Date.now() }));
     this.store.update((s) => {
       for (const { date, ...when } of made) {
-        if (kind === "study") s.blocks.push({ ...when, date, quiet: false, locked: true, status: "planned", ...work });
+        if (kind === "study") { s.events = clearHiddenHolds(s.events, parseLocal(when.start), parseLocal(when.end)); s.blocks.push({ ...when, date, quiet: false, locked: true, status: "planned", ...work }); }
         else s.events.push({ ...when, title, kind: kind === "event" ? "event" : "blackout" });
       }
       this.replanInto(s, now);
@@ -2044,11 +2065,16 @@ export class Engine {
     const name = hit.type === "event" ? hit.event.title : hit.run[0].title;
     if (cur.start.slice(0, 10) !== cur.end.slice(0, 10)) return { tone: "warn", text: `${name} lasts more than a day. Edit it from the Week page.` };
     const edit = { date: str(a.to_date), start: str(a.start), end: str(a.end), minutes: num(a.minutes), addMinutes: num(a.add_minutes), shiftMinutes: num(a.shift_minutes) };
+    // Only the start changed (end echoes the old end): this is a move, so the end follows —
+    // don't silently shrink the block to the old end time.
+    if (edit.start && edit.end && edit.end === cur.end.slice(11) && !edit.minutes && !edit.addMinutes) edit.end = null;
     const when = applyTimeEdit(cur, edit);
     if ("error" in when) return { tone: "warn", text: `${when.error} Nothing was changed.` };
     if (parseLocal(`${when.date}T${when.end}`) <= now) return { tone: "warn", text: "That time has already passed, so nothing was changed." };
     const title = str(a.title)?.slice(0, 80) ?? null;
-    const goal = str(a.goal) ? st.buckets.find((b) => b.key === resolveBucket(String(a.goal), st.buckets)) : undefined;
+    const goalRaw = str(a.goal);
+    const goal = goalRaw ? st.buckets.find((b) => b.key === resolveBucket(goalRaw, st.buckets))
+      ?? (/^school$/i.test(goalRaw) ? st.buckets.find((b) => b.key === SCHOOL) : undefined) : undefined;
     if (title && isPianoItem({ title })) return { tone: "info", text: "Piano isn't planned here, so nothing was changed." };
     const ids = new Set(hit.type === "event" ? [hit.event.id] : hit.run.map((b) => b.id));
     const check = checkRange(st, when.date, when.start, when.end, ids);
@@ -2153,6 +2179,7 @@ export class Engine {
       }
       case "cancel_study": {
         const after = a.after ?? (a.date === fmtDate(now) ? fmtLocal(now).slice(11) : "00:00");
+        if (after >= st.rules.sleep_cutoff) return { tone: "warn", text: `Study already ends at your sleep cutoff (${st.rules.sleep_cutoff}), so nothing to cancel after ${after}.` };
         this.store.update((s) => {
           s.events.push({ id: uid(), title: "Night off", kind: "blackout", start: `${a.date}T${after}`, end: `${a.date}T${s.rules.sleep_cutoff}` });
           s.blocks = s.blocks.filter((b) => !(b.date === a.date && b.status === "planned" && b.end.slice(11) > after));
@@ -2421,7 +2448,9 @@ export class Engine {
         }
         const minutes = Math.round(Number(c.args.minutes));
         const days = (c.args.days as number[] | null) ?? [];
-        const bucket = typeof a.bucket === "string" && a.bucket.trim() ? a.bucket.trim().toUpperCase()
+        const bucketRaw = typeof a.bucket === "string" && a.bucket.trim() ? a.bucket.trim().toUpperCase() : null;
+        const bucket = bucketRaw && st.buckets.some((b) => b.key === bucketRaw) ? bucketRaw
+          : bucketRaw ? undefined
           : /\b(act|vocab|sat)\b/i.test(title) ? "ACT" : /\baime|amc\b/i.test(title) ? "AIME" : undefined;
         const start = typeof a.start === "string" && /^\d{2}:\d{2}$/.test(a.start) ? a.start : undefined;
         const habit = { id: old?.id ?? `habit-${uid()}`, title: old && title.length < old.title.length ? old.title : title, minutes, ...(days.length ? { days } : {}), ...(bucket ? { bucket } : {}), ...(start ? { start } : {}) };
@@ -2565,15 +2594,23 @@ export class Engine {
         const course = String(a.course).trim();
         const date = String(a.date);
         const start = typeof a.start === "string" && a.start ? a.start : "08:00";
-        const end = fmtLocal(new Date(parseLocal(`${date}T${start}`).getTime() + 2 * 3600000)).slice(11);
+        const endDate = new Date(parseLocal(`${date}T${start}`).getTime() + 2 * 3600000);
+        const endDay = fmtDate(endDate);
+        const end = endDay === date ? fmtLocal(endDate).slice(11) : "23:59";
         const weight = a.weight == null ? null : Number(a.weight);
         const units = Array.isArray(a.units) ? a.units.map((u) => String(u)).filter(Boolean) : [];
         const title = weight != null ? `${course} exam (${weight}% of grade)` : `${course} exam`;
         this.store.update((s) => {
           s.events.push({ id: uid(), title, kind: "event", start: `${date}T${start}`, end: `${date}T${end}` });
           // An exam is a hard deadline: pull any open work in that course ahead of it.
+          // Fuzzy course match: "bio" should pull Biology work, "calc" Calculus, etc.
+          const courseHit = (tc: string) => {
+            const a = tc.toLowerCase(), b = course.toLowerCase();
+            return a === b || a.includes(b) || b.includes(a)
+              || (b.length >= 3 && a.startsWith(b)) || (a.length >= 3 && b.startsWith(a));
+          };
           for (const t of s.tasks) {
-            if (t.status !== "open" || t.course.toLowerCase() !== course.toLowerCase()) continue;
+            if (t.status !== "open" || !courseHit(t.course)) continue;
             if (t.due_at && parseLocal(t.due_at) > parseLocal(`${date}T${start}`)) t.preclear_by = `${date}T${start}`;
           }
           this.replanInto(s, now);
@@ -2605,14 +2642,18 @@ export class Engine {
       }
       case "clear_day": {
         const date = String(a.date);
-        const doomed = st.blocks.filter((b) => b.date === date && b.status === "planned");
-        if (!doomed.length) return { tone: "warn", text: `There's nothing planned on ${date} to clear.` };
+        const doomed = st.blocks.filter((b) => b.date === date && b.status === "planned" && !isPianoItem(b));
+        const pianoIds = new Set(st.blocks.filter((b) => b.date === date && b.status === "planned" && isPianoItem(b)).map((b) => b.id));
         this.store.update((s) => {
-          s.blocks = s.blocks.filter((b) => !(b.date === date && b.status === "planned"));
-          s.events.push({ id: uid(), title: "Day cleared", kind: "blackout", start: `${date}T00:00`, end: `${date}T23:59` });
+          s.blocks = s.blocks.filter((b) => !(b.date === date && b.status === "planned" && !pianoIds.has(b.id)));
+          // Always leave the blackout, even with 0 blocks, or the planner refills the day.
+          if (!s.events.some((e) => !e.deleted_at && e.kind === "blackout" && e.title === "Day cleared" && e.start === `${date}T00:00`))
+            s.events.push({ id: uid(), title: "Day cleared", kind: "blackout", start: `${date}T00:00`, end: `${date}T23:59` });
           this.replanInto(s, now);
         });
-        return { tone: "ok", text: `Cleared ${doomed.length} block${doomed.length > 1 ? "s" : ""} on ${date}. The day is free.` };
+        return doomed.length
+          ? { tone: "ok", text: `Cleared ${doomed.length} block${doomed.length > 1 ? "s" : ""} on ${date}. The day is free.` }
+          : { tone: "ok", text: `Nothing was planned on ${date}; I blocked the day so it stays free.` };
       }
       case "set_priority": {
         const t = findTask(String(a.task_query));
@@ -2929,7 +2970,7 @@ export function summarizeCanvas(what: string, data: Record<string, unknown>): st
       const desc = String(x.description ?? x.directions ?? "").replace(/\s+/g, " ").trim();
       const comments = Array.isArray(x.comments) ? (x.comments as unknown[]).map(String).join("; ") : "";
       const ws = x.worksheet ? ` worksheet: ${String(x.worksheet)}` : x.drive_url ? ` worksheet: ${String(x.drive_url)}` : "";
-      return `${x.missing ? "⚠️ " : ""}${x.title}${x.course ? ` [${x.course}]` : ""}${x.due_at ? ` (due ${new Date(String(x.due_at)).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" })})` : ""}` +
+      return `${x.missing ? "⚠️ " : ""}${x.title}${x.course ? ` [${x.course}]` : ""}${x.due_at ? ` (due ${parseLocal(String(x.due_at)).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" })})` : ""}` +
         `${desc ? ` — directions: ${desc.slice(0, 300)}` : ""}${comments ? ` — comments: ${comments.slice(0, 200)}` : ""}${ws}`;
     }).join("\n");
   if (what === "announcements") return list.slice(0, 3).map((x) => `${x.course ? `${x.course}: ` : ""}${x.title}: ${String(x.text ?? "").slice(0, 200)}`).join("\n");
@@ -3002,7 +3043,7 @@ export function inspectKnowledge(state: State, topicArg: string | null | undefin
         const who = [c.teacher, c.period].filter(Boolean).join(", ");
         const bits: string[] = [];
         if (c.current_unit) bits.push(`now: ${c.current_unit}`);
-        if (c.modules?.length) bits.push(`modules: ${c.modules.slice(-8).join(", ")}`);
+        if (c.modules?.length) bits.push(`modules: ${c.modules.slice(-8).map(moduleText).filter(Boolean).join(", ")}`);
         if (c.announcements?.length) bits.push(`announcement: ${clip(c.announcements[0], 160)}`);
         if (topic !== "classes" && c.syllabus) bits.push(`syllabus: ${clip(c.syllabus, topic === "syllabus" ? 1800 : 400)}`);
         sections.classes.push(`${c.course}${who ? ` (${who})` : ""}${bits.length ? ` — ${bits.join("; ")}` : ""}`);

@@ -6,6 +6,9 @@ import {
   type ExtensionTab,
   getActiveFocusedTab,
   getExtensionApi,
+  getSessionStorage,
+  sessionStorageGet,
+  sessionStorageSet,
   storageGet,
   storageSet,
 } from "../shared/browserApi";
@@ -104,8 +107,42 @@ const VALID_MODES = new Set<FocusMode>(["study_blocks", "strict_study", "always"
 let queueTail: Promise<void> = Promise.resolve();
 let syncQueueTail: Promise<void> = Promise.resolve();
 
-// Ephemeral incognito tab bypasses live only in memory and are NEVER written to storage.local or synced.
+// Ephemeral incognito tab bypasses are NEVER written to storage.local or
+// synced. They are mirrored to storage.session (when available) so an MV3
+// service-worker restart doesn't drop a live pass; on browsers without
+// storage.session they remain in-memory only (previous behavior).
 const incognitoBypasses = new Map<string, number>();
+const INCOGNITO_BYPASS_SESSION_KEY = "sf_incognito_bypasses";
+const incognitoBypassesLoadedFor = new WeakSet<object>();
+
+function serializeIncognitoBypasses(nowMs: number): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, exp] of incognitoBypasses.entries()) {
+    if (exp > nowMs) out[k] = exp;
+  }
+  return out;
+}
+
+async function persistIncognitoBypasses(api: ExtensionApi, nowMs: number): Promise<void> {
+  if (!getSessionStorage(api)) return;
+  await sessionStorageSet(
+    { [INCOGNITO_BYPASS_SESSION_KEY]: serializeIncognitoBypasses(nowMs) },
+    api
+  );
+}
+
+async function loadIncognitoBypasses(api: ExtensionApi, nowMs: number): Promise<void> {
+  if (incognitoBypassesLoadedFor.has(api)) return;
+  incognitoBypassesLoadedFor.add(api);
+  const raw = await sessionStorageGet<unknown>(INCOGNITO_BYPASS_SESSION_KEY, api);
+  const stored = raw[INCOGNITO_BYPASS_SESSION_KEY];
+  if (!stored || typeof stored !== "object" || Array.isArray(stored)) return;
+  for (const [k, exp] of Object.entries(stored as Record<string, unknown>)) {
+    if (typeof exp === "number" && Number.isFinite(exp) && exp > nowMs && k.includes(":")) {
+      if (!incognitoBypasses.has(k)) incognitoBypasses.set(k, exp);
+    }
+  }
+}
 
 function grantEphemeralIncognitoBypass(tabId: number | undefined, domain: string, expiresAtMs: number): void {
   if (typeof tabId !== "number" || tabId < 0) return;
@@ -186,6 +223,7 @@ async function loadRuntimeState(
   api: ExtensionApi,
   nowMs: number
 ): Promise<StoredRuntimeState> {
+  await loadIncognitoBypasses(api, nowMs);
   const raw = await storageGet<unknown>(Object.values(STORAGE_KEYS), api);
   const settings = normalizeSettings(
     raw[STORAGE_KEYS.settings] as Partial<ExtensionSettings> | undefined
@@ -1148,6 +1186,16 @@ async function handleMessage(
         const minutes = Math.min(60, Math.max(1, Math.round(Number(msg.minutes) || 5)));
         const expiresAtMs = nowMs + minutes * 60_000;
 
+        // A bypass only makes sense while focus guard is actually blocking
+        // something. Minting one while inactive would silently pre-authorize
+        // access the next time guard turns on, so require live enforcement.
+        if (!isFocusActiveNow(state.settings, state.relayStatus, nowMs)) {
+          return {
+            ok: false,
+            error: "Focus Guard is not active right now, so no temporary pass is needed",
+          };
+        }
+
         if (fromIncognito) {
           // Popup/options senders carry no tab to key an ephemeral pass to:
           // deny by default rather than granting a pass that cannot be scoped.
@@ -1177,6 +1225,7 @@ async function handleMessage(
             };
           }
           grantEphemeralIncognitoBypass(sender?.tab?.id, domain, expiresAtMs);
+          await persistIncognitoBypasses(api, nowMs);
           return await buildPopupState(api, state, nowMs, undefined, true);
         }
 
@@ -1414,6 +1463,8 @@ export function registerBackgroundListeners(api: ExtensionApi): void {
   });
 
   if (api.idle?.onStateChanged) {
+    // Guarded: Safari builds without the "idle" permission simply skip
+    // idle detection (queryState/onStateChanged may also be absent).
     api.idle.setDetectionInterval?.(60);
     api.idle.onStateChanged.addListener((newState) => {
       void withLock(async () => {

@@ -112,9 +112,18 @@ func (s *Server) canvasProxy(w http.ResponseWriter, r *http.Request) {
 	if m := linkNext.FindStringSubmatch(resp.Header.Get("Link")); m != nil {
 		w.Header().Set("X-Canvas-Next", m[1])
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProxyBody+1))
+	if err != nil {
+		httpError(w, http.StatusBadGateway, "canvas response unreadable")
+		return
+	}
+	if len(body) > maxProxyBody {
+		httpError(w, http.StatusBadGateway, "canvas response too large")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, io.LimitReader(resp.Body, maxProxyBody))
+	_, _ = w.Write(body)
 }
 
 type proxyErr string

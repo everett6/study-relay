@@ -23,7 +23,7 @@ export class Voice {
     if (this.listenPromise) return this.listenPromise;
     const w = window as unknown as Record<string, new () => Rec>;
     const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-    if (!Ctor) return Promise.reject(new Error("Speech recognition isn't available in this browser (try Chrome or Edge)."));
+    if (!Ctor) return Promise.reject(new Error("Speech recognition isn't available in this browser (try Chrome, Edge or Safari)."));
     this.stopSpeaking();
     const p = new Promise<string>((resolve, reject) => {
       const rec = new Ctor();
@@ -38,7 +38,9 @@ export class Voice {
         interim = "";
         for (let i = e.resultIndex; i < e.results.length; i++) {
           const r = e.results[i];
-          if (r.isFinal) finalText += r[0].transcript; else interim += r[0].transcript;
+          const t = r[0].transcript.trim();
+          if (r.isFinal) finalText = [finalText, t].filter(Boolean).join(" ");
+          else interim = [interim, t].filter(Boolean).join(" ");
         }
         onPartial((finalText + " " + interim).trim());
       };
@@ -56,7 +58,7 @@ export class Voice {
     return p;
   }
 
-  stop(): void { this.rec?.stop(); }
+  stop(): void { try { this.rec?.stop(); } catch { /* already stopped */ } }
   abort(): void { try { this.rec?.abort(); } catch { /* noop */ } this.listening = false; this.listenPromise = null; }
 
   speak(text: string): Promise<void> {

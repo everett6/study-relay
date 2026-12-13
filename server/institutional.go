@@ -148,9 +148,27 @@ func (s *Server) toolApplyPreset(id string) (map[string]any, error) {
 	if found == nil {
 		return nil, fmt.Errorf("unknown preset %q", id)
 	}
-	if found.CanvasBaseURL != "" && s.canvasBase() == "https://instructure.com" {
-		if err := validateExternalURL(found.CanvasBaseURL); err == nil {
-			s.canvasURL.Store(found.CanvasBaseURL)
+	// Clone the preset so the shared embedded SchoolEndByDay map can never be
+	// mutated through State.Rules.
+	preset := *found
+	if found.SchoolEndByDay != nil {
+		m := make(map[string]string, len(found.SchoolEndByDay))
+		for k, v := range found.SchoolEndByDay {
+			m[k] = v
+		}
+		preset.SchoolEndByDay = m
+	}
+	found = &preset
+	canvasNote := ""
+	if found.CanvasBaseURL != "" {
+		if s.canvasBase() == "https://instructure.com" {
+			if err := validateExternalURL(found.CanvasBaseURL); err == nil {
+				s.canvasURL.Store(found.CanvasBaseURL)
+			} else {
+				canvasNote = "preset CanvasBaseURL was invalid and was not applied: " + err.Error()
+			}
+		} else {
+			canvasNote = "preset CanvasBaseURL not applied: a Canvas base URL is already configured"
 		}
 	}
 	var out Rules
@@ -169,11 +187,23 @@ func (s *Server) toolApplyPreset(id string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"preset": found, "rules": out}, nil
+	res := map[string]any{"preset": found, "rules": out}
+	if canvasNote != "" {
+		res["canvas_base_url_note"] = canvasNote
+	}
+	return res, nil
 }
 
 func (s *Server) auditHTTP(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	limit := 0
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			httpError(w, http.StatusBadRequest, "limit must be a non-negative integer")
+			return
+		}
+		limit = n
+	}
 	entries, err := s.store.ListAudit(limit)
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())
@@ -191,7 +221,7 @@ func (s *Server) exportJSONHTTP(w http.ResponseWriter, _ *http.Request) {
 	entries, _ := s.store.ListAudit(200)
 	s.store.LogAudit("http", "export_json", fmt.Sprintf("version=%d", v))
 	w.Header().Set("Content-Disposition", `attachment; filename="study-export.json"`)
-	writeJSON(w, http.StatusOK, map[string]any{"version": v, "state": st, "audit": entries})
+	writeJSON(w, http.StatusOK, map[string]any{"version": v, "state": sanitizeStateForClient(*st), "audit": entries})
 }
 
 func (s *Server) exportCSVHTTP(w http.ResponseWriter, _ *http.Request) {

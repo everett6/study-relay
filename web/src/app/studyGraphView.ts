@@ -102,6 +102,18 @@ const RELATION_LABELS: Record<StudyEdge["relation"], string> = {
   linked_worksheet: "linked worksheet",
 };
 
+/** Uniform SVG px->viewBox-unit scale. Prefer getScreenCTM() (accounts for
+ *  preserveAspectRatio letterboxing + viewBox pan/zoom); fall back to uniform
+ *  meet scale max(viewW/rect.w, viewH/rect.h) so drag/pan never drift. */
+export function svgUniformScale(svgEl: SVGSVGElement, viewW: number, viewH: number): number {
+  try {
+    const ctm = typeof svgEl.getScreenCTM === "function" ? svgEl.getScreenCTM() : null;
+    if (ctm && Number.isFinite(ctm.a) && ctm.a > 0) return 1 / ctm.a;
+  } catch { /* fall through */ }
+  const rect = svgEl.getBoundingClientRect();
+  return Math.max(viewW / Math.max(1, rect.width), viewH / Math.max(1, rect.height));
+}
+
 function svgEl<K extends keyof SVGElementTagNameMap>(
   tag: K,
   attrs: Record<string, string | number> = {},
@@ -477,8 +489,8 @@ function renderBridgeCard(
 export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
   let graph = buildStudyGraph(deps.state, deps.now());
   let nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
-  const clusters = buildClusterSummaries(graph);
-  const bottlenecks = computeBottlenecks(graph, 6);
+  let clusters = buildClusterSummaries(graph);
+  let bottlenecks = computeBottlenecks(graph, 6);
 
   // Interactive visual map state
   let activeSubject = ""; // "" = all subjects
@@ -748,6 +760,11 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
             deps.onMarkTaskDone?.(taskRawId);
             graph = buildStudyGraph(deps.state, deps.now());
             nodeMap = new Map(graph.nodes.map((x) => [x.id, x]));
+            clusters = buildClusterSummaries(graph);
+            bottlenecks = computeBottlenecks(graph, 6);
+            hoveredNodeId = null;
+            if (selectedNodeId && !nodeMap.has(selectedNodeId)) selectedNodeId = graph.nodes[0]?.id ?? null;
+            renderBottlenecksSection();
             refreshAll();
           },
         }, svg(ICON.check), "Mark Done"),
@@ -816,6 +833,8 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
   };
 
   const renderSvgCanvas = (subNodes: StudyNode[], subEdges: StudyEdge[], anchorIds: Set<string>) => {
+    // DOM is about to be replaced: a stale hover id would dim/highlight ghosts.
+    hoveredNodeId = null;
     if (!subNodes.length) {
       canvasWrap.replaceChildren(
         h("div", { class: "sg-empty-inline muted small" }, "No nodes match the current query & filters. Reset filters or clear the query."),
@@ -933,9 +952,9 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
         const startClientX = ev.clientX;
         const startClientY = ev.clientY;
         const startPos = { ...p };
-        const rect = svgRoot.getBoundingClientRect();
-        const scaleX = (CANVAS_W / zoom) / Math.max(1, rect.width);
-        const scaleY = (CANVAS_H / zoom) / Math.max(1, rect.height);
+        const scale = svgUniformScale(svgRoot, CANVAS_W / zoom, CANVAS_H / zoom);
+        const scaleX = scale;
+        const scaleY = scale;
         let moved = false;
 
         const onMove = (mv: PointerEvent) => {
@@ -1030,9 +1049,9 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
       const sy = ev.clientY;
       const spx = panX;
       const spy = panY;
-      const rect = svgRoot.getBoundingClientRect();
-      const scaleX = (CANVAS_W / zoom) / Math.max(1, rect.width);
-      const scaleY = (CANVAS_H / zoom) / Math.max(1, rect.height);
+      const scale = svgUniformScale(svgRoot, CANVAS_W / zoom, CANVAS_H / zoom);
+      const scaleX = scale;
+      const scaleY = scale;
       const onMove = (mv: PointerEvent) => {
         panX = spx + (mv.clientX - sx) * scaleX;
         panY = spy + (mv.clientY - sy) * scaleY;
@@ -1050,6 +1069,8 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
       window.addEventListener("pointercancel", onCancel);
     });
     svgRoot.addEventListener("wheel", (ev: WheelEvent) => {
+      // Only ctrl/meta wheel zooms; plain wheel scrolls the sheet normally.
+      if (!ev.ctrlKey && !ev.metaKey) return;
       ev.preventDefault();
       zoom = Math.max(0.55, Math.min(2.4, zoom * (ev.deltaY < 0 ? 1.12 : 0.9)));
       applyViewBox(svgRoot);
@@ -1062,7 +1083,7 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
           KIND_LABELS[k],
         ),
       ),
-      h("span", { class: "sg-legend-hint" }, "Drag nodes to arrange · Drag background to pan · Scroll to zoom"),
+      h("span", { class: "sg-legend-hint" }, "Drag nodes to arrange · Drag background to pan · Ctrl/⌘+Scroll to zoom"),
     );
 
     canvasWrap.replaceChildren(svgRoot, legend);
@@ -1228,8 +1249,11 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
   searchInput.addEventListener("input", () => refreshAll());
   refreshAll();
 
-  const bottlenecksSection = bottlenecks.length
-    ? h(
+  const bottlenecksHost = h("div", { class: "sg-host" });
+  const renderBottlenecksSection = () => {
+    if (!bottlenecks.length) { bottlenecksHost.replaceChildren(); return; }
+    bottlenecksHost.replaceChildren(
+    h(
         "section",
         { class: "sg-card" },
         h(
@@ -1268,8 +1292,9 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
             );
           }),
         ),
-      )
-    : null;
+      ));
+  };
+  renderBottlenecksSection();
 
   const bridgesSection = h(
     "section",
@@ -1377,7 +1402,7 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     h("div", { class: "sg-topbar" }, h("p", { class: "muted small" }, "Interactive multi-hop Study Map: drag nodes, pan/zoom, trace prereq paths, isolate bottlenecks & launch practice."), syncBadge),
     renderKpiStrip(graph),
     querySection,
-    bottlenecksSection,
+    bottlenecksHost,
     bridgesSection,
     clustersSection,
   );

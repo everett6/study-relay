@@ -194,18 +194,46 @@ export function isYouTubeShorts(rawUrl: string | null | undefined): boolean {
   return path === "/shorts" || path.startsWith("/shorts/");
 }
 
+/** True when `domain` is on the user's ignored-domains list. Shared by
+ *  evaluateBlock, DNR coverage, and classifyDomain so they cannot diverge. */
+export function isIgnoredDomain(
+  domain: string | null | undefined,
+  settings: Pick<ExtensionSettings, "ignoredDomains">
+): boolean {
+  if (!domain) return false;
+  return domainMatchesAny(domain, settings.ignoredDomains);
+}
+
+/** True when `domain` is the relay host (or a subdomain of it). */
+export function isRelayHostDomain(
+  domain: string | null | undefined,
+  settings: Pick<ExtensionSettings, "relayUrl">
+): boolean {
+  if (!domain) return false;
+  const relayHost = extractDomain(settings.relayUrl);
+  return Boolean(relayHost && domainMatches(domain, relayHost));
+}
+
 /**
  * Classify a domain against relay host, user lists, and curated educational/distraction sets.
+ * Mirrors evaluateBlock's exemptions: ignored domains are neutral (never
+ * counted/blocked) and the relay host is always "study".
  */
 export function classifyDomain(
   domain: string | null | undefined,
-  settings: Pick<ExtensionSettings, "relayUrl" | "customAllowlist" | "customBlocklist">
+  settings: Pick<
+    ExtensionSettings,
+    "relayUrl" | "customAllowlist" | "customBlocklist" | "ignoredDomains"
+  >
 ): DomainCategory {
   const clean = domain ? stripHostDecorations(domain) : "";
   if (!clean) return "neutral";
 
-  const relayHost = extractDomain(settings.relayUrl);
-  if (relayHost && domainMatches(clean, relayHost)) {
+  if (isIgnoredDomain(clean, settings)) {
+    return "neutral";
+  }
+
+  if (isRelayHostDomain(clean, settings)) {
     return "study";
   }
 

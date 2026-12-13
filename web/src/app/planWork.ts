@@ -5,8 +5,8 @@
 
 import type { Block, State, Task } from "../core/types";
 import { SCHOOL } from "../core/types";
-import { addDays, atMin, fmtDate, fmtLocal, hm12, parseLocal, startOfDay } from "../core/time";
-import { fixedSpans, freeIntervals, isHiddenHold, isPianoItem, isRecommendationSpan, splitChunks } from "../core/schedule";
+import { addDays, atMin, fmtDate, fmtLocal, hm12, isoDow, parseLocal, startOfDay } from "../core/time";
+import { aimeGapOk, fixedSpans, freeIntervals, isHiddenHold, isPianoItem, isRecommendationSpan, splitChunks } from "../core/schedule";
 import { applyEstimate, heuristicEstimate, resolveTarget, TASK_WORDS } from "../ai/heuristics";
 import { justGoal } from "./blocks";
 import { templateSteps, type WorkStep } from "../ai/breakdown";
@@ -21,7 +21,7 @@ export interface WorkPlan {
   notes: string[];      // what didn't go as asked
 }
 
-const WINDOWS: Record<string, [number, number]> = { morning: [360, 720], afternoon: [720, 1110], evening: [1110, 1439] };
+const WINDOWS: Record<string, [number, number]> = { morning: [360, 720], afternoon: [720, 1020], evening: [1020, 1439] };
 const COURSE_WORDS: [RegExp, string][] = [
   [/\b(english|essay|reading|novel|poem|paper menagerie|lit)\b/i, "English"], [/\bphysics\b/i, "Physics"],
   [/\b(chem|chemistry)\b/i, "Chemistry"], [/\b(bio|biology)\b/i, "Biology"], [/\b(calc|calculus|precalc|math|algebra|geometry|stats?)\b/i, "Math"],
@@ -56,7 +56,7 @@ export function usualTimes(state: State, now: Date): number[] {
 
 /** Why a day couldn't take a block of `len` minutes (accuracy matters so a busy day isn't called "blocked"). */
 function blockedWhy(state: State, day: Date, len: number, busy: [Date, Date][], now: Date): string {
-  const all = state.events.find((e) => !isHiddenHold(e) && parseLocal(e.start) <= day && parseLocal(e.end).getTime() >= day.getTime() + 23 * 3600e3);
+  const all = state.events.find((e) => !isHiddenHold(e) && parseLocal(e.start) <= day && parseLocal(e.end).getTime() >= atMin(day, 23 * 60).getTime());
   if (all) return all.title;
   if ((state.rules.rest_days ?? []).includes(((day.getDay() + 6) % 7) + 1)) return "a rest day";
   const ivs = freeIntervals(state.rules, day, state.events, busy, now);
@@ -74,7 +74,7 @@ export interface Piece { title: string; minutes: number; load: number; task?: Ta
 export function resolveWork(state: State, items: WorkItem[], newId: () => string): { pieces: Piece[]; tasks: Task[] } {
   const r = state.rules;
   // homework matches homework: saved long-range milestones (college planning) are never the work itself
-  const open = state.tasks.filter((t) => t.status === "open" && !isPianoItem(t) && !(t.source === "assistant" && t.course === "College Planning"));
+  const open = state.tasks.filter((t) => !t.deleted_at && t.status === "open" && !isPianoItem(t) && !(t.source === "assistant" && t.course === "College Planning"));
   const used = new Set<string>();
   const pieces: Piece[] = [], tasks: Task[] = [];
   for (const it of items) {
@@ -143,15 +143,21 @@ export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opt
     return busyByDay.get(k)!;
   };
   // the best start for a block of `len` minutes on `day`, not before `notBefore`, or null
-  const bestSlot = (day: Date, len: number, load: number, notBefore: number, bucket?: string, anyWindow = false, includeSoftBuffers = false, ignorePinned = false): Date | null => {
+  const bestSlot = (day: Date, len: number, load: number, notBefore: number, bucket?: string, anyWindow = false, includeSoftBuffers = false, ignorePinned = false, protectDinner = true): Date | null => {
     let best: { at: Date; score: number } | null = null;
     // "no AIME in the morning" (goal_windows) holds for blocks placed from chat too unless overriding
     const wins = !includeSoftBuffers && bucket ? r.goal_windows?.[bucket] : undefined;
     const okWin = (m: number) => !wins?.length || wins.some((w) => (w === "morning" ? m < 720 : w === "afternoon" ? m >= 720 && m < 1020 : m >= 1020));
     const wLo = anyWindow ? 0 : lo;
     const wHi = anyWindow ? 1439 : hi;
-    for (const iv of freeIntervals(r, day, state.events, busyOn(day, ignorePinned), now, { includeSoftBuffers })) {
-      const s0 = Math.max(minOfDay(iv.s), wLo), e0 = Math.min(iv.e.getTime() >= day.getTime() + 864e5 ? 1440 : minOfDay(iv.e), wHi);
+    // Dinner stays protected even when soft buffers are included (mirrors schedule.ts/blocks.ts):
+    // only snack/prep/quiet give way, never the meal itself — unless the student explicitly
+    // overrides (protectDinner=false), in which case the note says so.
+    const dinnerBusy: [Date, Date][] = includeSoftBuffers && protectDinner
+      ? fixedSpans(r, startOfDay(day), state.events).filter((f) => f.kind === "dinner").map((f) => [f.s, f.e] as [Date, Date])
+      : [];
+    for (const iv of freeIntervals(r, day, state.events, busyOn(day, ignorePinned).concat(dinnerBusy), now, { includeSoftBuffers })) {
+      const s0 = Math.max(minOfDay(iv.s), wLo), e0 = Math.min(iv.e.getTime() >= atMin(day, 24 * 60).getTime() ? 1440 : minOfDay(iv.e), wHi);
       for (let m = s0; m + len <= e0; m += 15) {
         if (atMin(day, m).getTime() < notBefore || !okWin(m)) continue;
         const mid = m + len / 2;
@@ -179,20 +185,39 @@ export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opt
     const due = p.task?.due_at ? parseLocal(p.task.due_at) : null;
     const lastDay = due && due >= firstDay ? Math.min(6, Math.round((startOfDay(due).getTime() - firstDay.getTime()) / 864e5)) : 6;
     let notBefore = 0, placed = 0, late = false;
+    // AIME spacing for chat-placed work: days already holding an AIME block (kept or just placed).
+    const aimeDays = new Set<string>(state.blocks.filter((b) => !b.deleted_at && b.status !== "missed" && (b.bucket === "AIME" || /\baime\b/i.test(b.title))).map((b) => b.date));
+    const isAimePiece = p.bucket === "AIME" || (p.task ? /\baime\b/i.test(`${p.task.course} ${p.task.title}`) : false);
+    let placedDay = "";
     for (const u of units) {
       let at: Date | null = null, day = firstDay, overrodeRec = false;
       const start = notBefore ? Math.max(0, Math.round((startOfDay(new Date(notBefore)).getTime() - firstDay.getTime()) / 864e5)) : 0;
+      const dayOk = (d: Date) => {
+        const dow = isoDow(d);
+        if ((r.rest_days ?? []).includes(dow)) return false;
+        const allowed = p.bucket ? r.goal_days?.[p.bucket] : undefined;
+        if (allowed?.length && !allowed.includes(dow)) return false;
+        // AIME spacing bars a *different* piece's AIME work on a used day; units of this
+        // same piece may share its day (they are one sitting, placed back to back).
+        if (isAimePiece && fmtDate(d) !== placedDay && !aimeGapOk(fmtDate(d), aimeDays, 1)) return false;
+        return true;
+      };
       // before the due date first, then anywhere in the week
       for (const [from, to] of [[start, lastDay], [Math.max(start, lastDay + 1), 6]]) {
         for (let i = from; i <= to && !at; i++) {
           day = addDays(firstDay, i);
+          if (!dayOk(day)) continue;
           at = bestSlot(day, u.len, u.load, notBefore, p.bucket);
           if (!at && i === 0 && opts.date && opts.window) at = bestSlot(day, u.len, u.load, notBefore, p.bucket, true);
           // Recommendations (dinner, decompress, quiet windows) yield on an explicitly requested day or override,
           // while Spanish, ThinkAcademy + drive, school, and sleep stay strictly protected.
+          // Soft buffers (snack/prep/quiet) yield on a requested day, but dinner only yields
+          // to an explicit override (protectDinner=false) — and goal windows still apply
+          // unless overriding. The placed-during note below names whatever was overridden.
           if (!at && ((i === 0 && opts.date) || opts.override)) {
             at = bestSlot(day, u.len, u.load, notBefore, p.bucket, true, true, false)
-              ?? (opts.override ? bestSlot(day, u.len, u.load, notBefore, p.bucket, true, true, true) : null);
+              ?? (opts.override ? bestSlot(day, u.len, u.load, notBefore, p.bucket, true, true, false, false) : null)
+              ?? (opts.override ? bestSlot(day, u.len, u.load, notBefore, p.bucket, true, true, true, false) : null);
             if (at) overrodeRec = true;
           }
           if (!at && i === 0 && opts.date && !skipped) skipped = blockedWhy(state, day, u.len, busyOn(day), now);
@@ -200,6 +225,7 @@ export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opt
         if (at) break;
       }
       if (!at) break;
+      if (isAimePiece) { aimeDays.add(fmtDate(day)); placedDay = fmtDate(day); }
       const end = new Date(at.getTime() + u.len * 60000);
       if (due && end > due) late = true;
       busyOn(day).push([at, new Date(end.getTime() + r.break_min * 60000)]);

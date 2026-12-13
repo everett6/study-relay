@@ -1370,9 +1370,17 @@ func TestMarkDoneNeedsOneOpenMatch(t *testing.T) {
 func TestMovesIntoProtectedTimeWarn(t *testing.T) {
 	s, _, _ := newTestServer(t, Config{})
 	h := s.Routes()
+	// Audit round-2: invalid moves are now rejected BEFORE mutating (error,
+	// block untouched) instead of persisting with a warning.
 	out, _ := callTool(t, h, "manage_block", map[string]any{"block_id": "b1", "action": "move", "date": "2026-11-20", "start": "02:00"})
-	if out["warning"] == nil {
-		t.Fatalf("no warning: %v", out)
+	if out["error"] == nil && out["warning"] == nil {
+		t.Fatalf("invalid move must be rejected pre-commit: %v", out)
+	}
+	_, stNow, _ := s.store.Get()
+	for _, b := range stNow.Blocks {
+		if b.ID == "b1" && b.Start == "2026-11-20T02:00" {
+			t.Fatal("invalid move must not persist")
+		}
 	}
 	out, _ = callTool(t, h, "manage_block", map[string]any{"block_id": "b1", "action": "move", "date": "2026-11-20", "start": "17:30"})
 	if out["warning"] != nil {

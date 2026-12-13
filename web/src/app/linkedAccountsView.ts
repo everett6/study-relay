@@ -238,7 +238,7 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
       }, revoked ? "Revoked" : "Revoke");
       return h("li", { class: `linked-account-row${revoked ? " revoked" : ""}` },
         h("span", { class: "linked-account-name" }, a.label),
-        revoked ? h("span", { class: "badge danger linked-account-revoked-badge" }, "Revoked") : null,
+        revoked ? h("span", { class: "pill danger linked-account-revoked-badge" }, "Revoked") : null,
         h("span", { class: "muted small linked-account-permissions" }, permissionSummary(a)),
         h("span", { class: "muted small linked-account-last-used" }, `Last used: ${formatLastUsed(a.lastUsedAt)}`),
         h("span", { class: "row wrap linked-account-actions" }, copyBtn, revokeBtn));
@@ -290,10 +290,10 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
     status,
     h("div", { class: "row wrap linked-account-create-row" }, labelInput, createBtn),
     h("div", { class: "stack tight linked-account-permissions-row" },
-      h("label", null, tasksBox, " Can add tasks"),
-      h("label", null, eventsBox, " Can add events"),
-      h("label", null, scheduleBox, " Can view schedule"),
-      h("label", null, autoBox, " Auto-schedule (off = needs Inbox approval)")),
+      h("label", { class: "check-line" }, tasksBox, " Can add tasks"),
+      h("label", { class: "check-line" }, eventsBox, " Can add events"),
+      h("label", { class: "check-line" }, scheduleBox, " Can view schedule"),
+      h("label", { class: "check-line" }, autoBox, " Auto-schedule (off = needs Inbox approval)")),
     inviteOut,
     listEl);
 }

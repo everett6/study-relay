@@ -48,7 +48,7 @@ export function undoInto(st: State, before: State, after: State, stamp: number):
     const settled = next.blocks.filter((b) => !open(b));
     const taken = new Set(settled.map((b) => b.id));
     next.blocks = [...settled, ...[...was.values()].filter((b) => open(b) && !taken.has(b.id)
-      && !settled.some((x) => x.status !== "missed" && x.start < b.end && x.end > b.start)).map((b) => structuredClone(b))];
+      && !settled.some((x) => !x.deleted_at && x.status !== "missed" && x.start < b.end && x.end > b.start)).map((b) => structuredClone(b))];
   }
   for (const b of next.blocks) if (changed(b)) b.updated_at = stamp;
   for (const e of next.events) if (!same(e, st.events.find((x) => x.id === e.id))) e.updated_at = stamp;

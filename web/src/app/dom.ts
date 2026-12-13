@@ -123,7 +123,7 @@ function restoreBackgroundInert(): void {
 
 function focusableIn(card: HTMLElement): HTMLElement[] {
   return Array.from(card.querySelectorAll<HTMLElement>(
-    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]):not([inert])',
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"]):not([inert])',
   )).filter((el) => el.offsetParent !== null || el === document.activeElement);
 }
 
@@ -138,7 +138,21 @@ export function sheet(title: string, body: Node, opts: { wide?: boolean; classNa
   const card = h("div", { class: `sheet ${opts.wide ? "wide" : ""} ${opts.className ?? ""}`, role: "dialog", "aria-modal": "true", "aria-label": title, tabindex: "-1" },
     h("div", { class: "sheet-head" }, h("h2", null, title), opts.locked ? null : h("button", { class: "icon-btn", "aria-label": "Close", onclick: () => close() }, svg(ICON.x))),
     body);
-  const scrim = h("div", { class: "scrim", onclick: (e: Event) => { if (!opts.locked && e.target === scrim) close(); } }, card);
+  // Backdrop drag-close guard: a click that began inside the card (e.g. a
+  // text-selection drag ending on the scrim) must not close the sheet. Only a
+  // press that started on the scrim itself may close via click.
+  let scrimPressTarget: EventTarget | null = null;
+  let scrimPressSeen = false;
+  const scrim = h("div", {
+    class: "scrim",
+    onpointerdown: (e: Event) => { scrimPressSeen = true; scrimPressTarget = e.target; },
+    onmousedown: (e: Event) => { if (!scrimPressSeen) { scrimPressSeen = true; scrimPressTarget = e.target; } },
+    onclick: (e: Event) => {
+      if (!opts.locked && e.target === scrim && scrimPressTarget === scrim) close();
+      scrimPressTarget = null;
+      scrimPressSeen = false;
+    },
+  }, card);
   // Inert the background once per stack (never #overlay, its ancestors, or #toasts).
   if (sheetStack.length === 0) inertBackground(root);
   root.appendChild(scrim);
@@ -194,7 +208,12 @@ export function sheet(title: string, body: Node, opts: { wide?: boolean; classNa
   }
   requestAnimationFrame(() => {
     if (closed) return; // closed before this frame ran (quick close/reopen): never steal focus
-    (card.querySelector(opts.focusSelector ?? "input,textarea,button.primary") as HTMLElement | null)?.focus();
+    try {
+      const target = (opts.focusSelector ? card.querySelector(opts.focusSelector) : null)
+        ?? card.querySelector("input,textarea,button.primary")
+        ?? card;
+      (target as HTMLElement | null)?.focus?.();
+    } catch { try { card.focus(); } catch { /* card gone */ } }
   });
   return close;
 }

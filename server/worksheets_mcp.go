@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,6 +35,14 @@ func worksheetArgInt(m map[string]any, k string) int {
 		return int(v)
 	case int:
 		return v
+	case string:
+		s := strings.TrimSpace(v)
+		if n, err := strconv.Atoi(s); err == nil {
+			return n
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return int(f)
+		}
 	}
 	return 0
 }
@@ -138,7 +147,7 @@ func (s *Server) toolListWorksheets(a map[string]any) (map[string]any, bool, err
 	}
 	out := []map[string]any{}
 	for _, w := range st.Worksheets {
-		if track != "" && w.Track != track {
+		if track != "" && !strings.EqualFold(w.Track, track) {
 			continue
 		}
 		if status != "" && w.SyncStatus != status {
@@ -151,13 +160,16 @@ func (s *Server) toolListWorksheets(a map[string]any) (map[string]any, bool, err
 		delete(m, "content")
 		out = append(out, m)
 	}
-	folders, _ := s.driveSyncTimes(st)
+	folders, driveSyncErr := s.driveSyncTimes(st)
 	res := map[string]any{
 		"worksheets":   out,
 		"folders":      folders,
 		"count":        len(out),
 		"status":       s.worksheetsStatus(),
 		"drive_status": s.worksheetsStatus(),
+	}
+	if driveSyncErr != "" {
+		res["drive_sync_error"] = driveSyncErr
 	}
 	if syncReport != nil {
 		res["sync_report"] = syncReport

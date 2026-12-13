@@ -89,11 +89,22 @@ export function weekLine(now: Date): string {
 }
 
 /** LFM3's native tool-call format: <tool_call><function=NAME><parameter=K>V</parameter>…</function></tool_call>. */
-export function parseToolXML(txt: string): { tool: string; args: Record<string, string> }[] {
-  const calls: { tool: string; args: Record<string, string> }[] = [];
+export function parseToolXML(txt: string): { tool: string; args: Record<string, unknown> }[] {
+  const calls: { tool: string; args: Record<string, unknown> }[] = [];
   for (const m of txt.matchAll(/<function=([\w-]+)>([\s\S]*?)<\/function>/g)) {
-    const args: Record<string, string> = {};
-    for (const p of m[2].matchAll(/<parameter=([\w-]+)>([\s\S]*?)<\/parameter>/g)) args[p[1]] = p[2].trim();
+    const args: Record<string, unknown> = {};
+    for (const p of m[2].matchAll(/<parameter=([\w-]+)>([\s\S]*?)<\/parameter>/g)) {
+      const raw = p[2].trim();
+      // JSON arrays/objects (plan_work items, days, criteria…) must arrive parsed, not as
+      // strings validateCalls would split on commas.
+      if ((raw.startsWith("[") && raw.endsWith("]")) || (raw.startsWith("{") && raw.endsWith("}"))) {
+        try { args[p[1]] = JSON.parse(raw.replace(/,\s*([}\]])/g, "$1")); continue; } catch { /* keep string */ }
+      }
+      if (/^-?\d+(\.\d+)?$/.test(raw)) { args[p[1]] = Number(raw); continue; }
+      if (raw === "true" || raw === "false") { args[p[1]] = raw === "true"; continue; }
+      if (raw === "null") { args[p[1]] = null; continue; }
+      args[p[1]] = raw;
+    }
     calls.push({ tool: m[1], args });
   }
   return calls;
@@ -176,18 +187,23 @@ export function parseJSONReply(txt: string): unknown {
     const reply = t.replace(/<tool_call>[\s\S]*?<\/tool_call>/g, "").trim();
     return { calls: parseToolXML(t), reply: reply.startsWith("{") ? "" : reply };
   }
+  const stripTrailing = (s: string) => s.replace(/,\s*([}\]])/g, "$1");
+  const tryParse = (s: string): unknown => {
+    try { return JSON.parse(s); } catch { /* try repaired */ }
+    try { return JSON.parse(stripTrailing(s)); } catch { return undefined; }
+  };
   const fenced = [...t.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].map((m) => m[1].trim());
   for (let i = fenced.length - 1; i >= 0; i--) {
-    try { return JSON.parse(fenced[i]); } catch { /* try earlier fence */ }
+    const v = tryParse(fenced[i]); if (v !== undefined) return v;
   }
   t = t.replace(/```(?:json)?/g, "");
   const slices = balancedSlices(t);
   for (let i = slices.length - 1; i >= 0; i--) {
-    try { return JSON.parse(slices[i]); } catch { /* try earlier slice */ }
+    const v = tryParse(slices[i]); if (v !== undefined) return v;
   }
   const a = t.indexOf("{"), b = t.lastIndexOf("}");
   if (a >= 0 && b > a) {
-    try { return JSON.parse(t.slice(a, b + 1)); } catch { /* fall through */ }
+    const v = tryParse(t.slice(a, b + 1)); if (v !== undefined) return v;
   }
   return null;
 }
@@ -351,24 +367,24 @@ export function contextSections(state: State, text: string, now: Date, planning:
   const open = (state.flags ?? []).filter((f) => f.status !== "dismissed" && !/\bpiano\b/i.test(`${f.course} ${f.title}`));
   const inbox = (state.inbox ?? []).filter((x) => x.status === "new");
   const drafts = (state.drafts ?? []).filter((d) => d.status === "draft");
-  const schoolClasses = schoolClassLines(state, now, planning ? 10 : 6);
-  const classNotes = classNotesLines(state, now, planning ? 6 : 4);
+  const schoolClasses = schoolClassLines(state, now, planning ? 10 : 6, text);
+  const classNotes = classNotesLines(state, now, planning ? 6 : 4, text);
   const schoolShort = () => {
-    const s = schoolClassLines(state, now, 4);
+    const s = schoolClassLines(state, now, 4, text);
     return s ? `School, classes & syllabus:\n${s}` : "";
   };
   const notesShort = () => {
-    const s = classNotesLines(state, now, 3);
+    const s = classNotesLines(state, now, 3, text);
     return s ? `Recent class notes & learned concepts:\n${s}` : "";
   };
   return [
     { name: "Date, rules and weekly hours", keep: 99, text: `Now: ${now.toLocaleDateString("en-US", { weekday: "short" })} ${fmtDate(now)} ${now.toTimeString().slice(0, 5)}\n` +
       `Dates: ${weekLine(now)}\nRules: ${rulesSummary}${bucketSummary ? `\nBuckets: ${bucketSummary}` : ""}` },
     { name: "What you've learned", keep: 98, text: memoryText(state.ai_notes, now) },
-    { name: "School, classes & syllabus", keep: planning ? 9.5 : 7.5,
+    { name: "School, classes & syllabus", keep: planning ? 9.5 : 9.4,
       text: schoolClasses ? `School, classes & syllabus (bell schedule, teachers, periods, current units/modules):\n${schoolClasses}` : "",
       short: schoolShort },
-    { name: "Recent class notes & learned concepts", keep: planning ? 9.2 : 7.2,
+    { name: "Recent class notes & learned concepts", keep: planning ? 9.2 : 9.1,
       text: classNotes ? `Recent class notes & learned concepts (what we covered in each class):\n${classNotes}` : "",
       short: notesShort },
     { name: "Your goals", keep: 97, text: goals ? `Student's goals and preferences (work toward these):\n${goals}` : "" },
@@ -424,7 +440,7 @@ export function filterOffered(calls: ToolCall[], text: string, rules: ToolCall[]
   return calls.filter((c) => allowed.has(c.tool));
 }
 
-export function plannerSystem(state: State, text = ""): string {
+export function plannerSystem(state: State, text = "", opts: { compact?: boolean } = {}): string {
   const allKeys = Object.keys(TOOL_SPECS) as ToolName[];
   let keys = allKeys;
   if (text.trim()) {
@@ -432,7 +448,19 @@ export function plannerSystem(state: State, text = ""): string {
     keys = allKeys.filter((k) => allowed.has(k));
   }
   const specs = keys.map((k) => `${k}(${TOOL_SPECS[k]})`).join("\n");
+  // Compact mode lists tool names only: full arg-prose for every offered tool is what
+  // blew the 2048-token browser window along with the full COACH essay.
+  const compactSpecs = keys.join(", ");
   const goals = state.buckets.filter((b) => b.key !== SCHOOL).map((b) => `${b.key} = ${b.name} (${b.target_hours} h/week)`).join("; ");
+  if (opts.compact) {
+    // Browser/small-context mode: the full prompt alone overflows a 2048-token window.
+    // Keep the contract (JSON shape, calendar-vs-goal rule, offered tools) and drop the essays.
+    return relevantRules("You are this student's study coach. Turn the message into tool calls. " +
+      'Reply JSON only: {"calls":[{"tool":"name","args":{...}}],"reply":"..."}. Use tool calls for ANY change; never claim done without a call.\n' +
+      "Calendar (a day, calendar/schedule/block) -> plan_work/add_block/edit_block/shift_day/move_block/schedule_task/add_event/block_time/clear_day/set_habit. Weekly hours with no day -> set_bucket_target/set_goal_days. A due date -> set_due/add_task. Exact time given -> add_block/edit_block; no time -> plan_work (never ask times). Keep/lock -> keep_block. Undo -> undo_last. No school -> days_off. Routine settings (school hours, dinner, sleep, rest days, block length) -> set_schedule with only the named fields. Unclear -> ONE ask_user, no other calls.\n" +
+      "Dates YYYY-MM-DD, times HH:MM 24h; evening words are PM. Ignore Piano. Reply describes only what calls do.\n" +
+      `Weekly goals (use the key): ${goals}\nTools:\n${compactSpecs}`, text.trim() ? keys : allKeys);
+  }
   return relevantRules(COACH + " Follow any correction the student gives about their grade. Turn the message into appropriate tool calls and a genuinely useful answer. " +
     'Reply with JSON only: {"calls":[{"tool":"name","args":{...}}],"reply":"helpful answer"}.\n' +
     "CRITICAL: You MUST use tool calls to make ANY changes to the schedule. Do not just reply with text saying you'll do something — you must emit the tool call.\n" +
@@ -825,24 +853,28 @@ export class LLMClient {
           const headers: Record<string, string> = { "Content-Type": "application/json" };
           if (opts.token) headers["X-Relay-Token"] = opts.token;
           let chosen = request.purpose === "plan" ? modelInfo.planModel ?? modelInfo.relayModel : modelInfo.relayModel;
-          // Auto: while payment is refused, ask the free default directly instead of a 403 round trip
+          // Auto: while payment is refused, ask an explicit :free model directly instead of a
+          // 403 round trip — never omit `model` (that falls back to the relay's paid default).
           const paused = modelInfo.deviceModel ? this.paidPausedUntil : 0;
-          if (paused) chosen = undefined;
+          if (paused) chosen = "openrouter/free";
           const r = await fetch("/api/llm/chat", { method: "POST", headers, body: JSON.stringify(chosen ? { ...request, model: chosen } : request) });
-          const d = await r.json().catch(() => ({})) as { content?: string; reasoning?: string; error?: string; daily_limit?: boolean; model?: string; usage?: Omit<Usage, "model">; notice?: string };
+          const d = await r.json().catch(() => ({})) as { content?: string; reasoning?: string; error?: string | { message?: string; code?: number | string }; daily_limit?: boolean; model?: string; usage?: Omit<Usage, "model">; notice?: string };
+          const errText = typeof d.error === "string" ? d.error : d.error?.message ?? "";
           this.lastNotice = d.notice ?? "";
-          if (modelInfo.deviceModel && d.notice && /credit|spending limit|payment/i.test(d.notice)) {
+          const paidRefused = /credit|spending limit|payment|insufficient|billing|402|403/i.test(`${d.notice ?? ""} ${errText} ${r.status === 402 || r.status === 403 ? r.status : ""}`)
+            && (r.status === 402 || r.status === 403 || !!d.notice);
+          if (modelInfo.deviceModel && paidRefused) {
             writeStore(PAID_OFF, String(Date.now() + PAID_PAUSE_MS));
-            this.lastNotice = `${d.notice} Auto uses the free model until ${clockTime(Date.now() + PAID_PAUSE_MS)}, then tries the paid ones again.`;
+            this.lastNotice = `${d.notice ?? errText} Auto uses the free model until ${clockTime(Date.now() + PAID_PAUSE_MS)}, then tries the paid ones again.`;
           } else if (paused && r.ok) {
             this.lastNotice = `Paid models were refused recently, so the free model answered. Auto tries them again after ${clockTime(paused)}.`;
           }
           if (d.usage) this.lastUsage = { ...d.usage, model: d.model ?? chosen ?? "" };
           if (!r.ok) {
             // 429 means the free tier is throttled, not that the app is broken — say so plainly.
-            if (d.daily_limit && d.error) throw new Error(d.error);
+            if (d.daily_limit && errText) throw new Error(errText);
             if (r.status === 429) throw new Error("Rate limited by the model provider. Wait a few seconds and retry, or switch to another model in Settings → Connections.");
-            throw new Error(d.error || `HTTP ${r.status}`);
+            throw new Error(errText || `HTTP ${r.status}`);
           }
           const reasoning = String(d.reasoning ?? "").trim();
           const content = String(d.content ?? "");
@@ -958,16 +990,19 @@ export class LLMClient {
     if (!this.engine) return null;
     let txt: string;
     this.lastThinking = "";
-    try {
-      txt = await this.engine.chat({
+    const req = (withFmt: boolean) => ({
       messages: [{ role: "system", content: system }, ...history, { role: "user", content: user }],
       temperature: 0.1, max_tokens: this.thinking ? maxTokens + 1024 : maxTokens,
-      response_format: { type: "json_object" }, enable_thinking: this.thinking, cache_prefix: cachePrefix, purpose: "quick",
+      ...(withFmt ? { response_format: { type: "json_object" as const } } : {}), enable_thinking: this.thinking, cache_prefix: cachePrefix, purpose: "quick",
       ...(schema ? { json_schema: JSON.stringify(schema) } : {}),
-      });
+    });
+    try {
+      txt = await this.engine.chat(req(true));
     } catch (e) {
-      this.lastRaw = `ERROR: ${String(e)}`;
-      throw e;
+      // Some :free models reject response_format (HTTP 400): retry once without it.
+      if (!/response_format|400/i.test(String((e as Error)?.message ?? e))) { this.lastRaw = `ERROR: ${String(e)}`; throw e; }
+      try { txt = await this.engine.chat(req(false)); }
+      catch (e2) { this.lastRaw = `ERROR: ${String(e2)}`; throw e2; }
     }
     this.lastRaw = txt;
     const thinkMatch = txt.match(/<think>([\s\S]*?)<\/think>/);
@@ -980,12 +1015,18 @@ export class LLMClient {
     history: Array<{ role: "user" | "assistant"; content: string }>, purpose = "quick",
     engine = this.engine, think = this.thinking): Promise<{ value: unknown; raw: string; thinking: string }> {
     if (!engine) return { value: null, raw: "", thinking: "" };
-    const txt = await engine.chat({
+    const req = (withFmt: boolean) => ({
       messages: [{ role: "system", content: system }, ...history, { role: "user", content: user }],
       temperature: 0.1, max_tokens: think ? maxTokens + 1024 : maxTokens,
-      response_format: { type: "json_object" }, enable_thinking: think, cache_prefix: cachePrefix, purpose,
+      ...(withFmt ? { response_format: { type: "json_object" as const } } : {}), enable_thinking: think, cache_prefix: cachePrefix, purpose,
       ...(schema ? { json_schema: JSON.stringify(schema) } : {}),
     });
+    let txt: string;
+    try { txt = await engine.chat(req(true)); }
+    catch (e) {
+      if (!/response_format|400/i.test(String((e as Error)?.message ?? e))) throw e;
+      txt = await engine.chat(req(false));
+    }
     this.lastRaw = txt;
     const thinking = txt.match(/<think>([\s\S]*?)<\/think>/)?.[1]?.trim() ?? "";
     this.lastThinking = thinking;
@@ -1086,7 +1127,7 @@ export class LLMClient {
   /** `calls` is what the app runs; `modelCalls` is the model alone. */
   async command(text: string, state: State, now: Date, opts: { fallback?: boolean } = {}): Promise<{ calls: ToolCall[]; modelCalls: ToolCall[]; reply: string; thinking: string; via: "llm" | "rules" | "error" }> {
     const fallback = opts.fallback ?? true;
-    const rules = fallback ? ruleParse(expandSlang(text, state.ai_notes), now, state.buckets) : [];
+    const rules = fallback ? ruleParse(expandSlang(text, state.ai_notes), now, state.buckets, state.rules.rest_days ?? []) : [];
     this.lastError = "";
     this.lastUnusable = false;
     this.lastRejected = 0;
@@ -1107,7 +1148,8 @@ export class LLMClient {
     // several requests at once, or a long message, need the stronger model even when it isn't planning
     const complex = !planning && (splitClauses(text).length >= 3 || text.length > 200);
     try {
-      const fixed = plannerSystem(state, text);
+      const browser = !this.native;
+      const fixed = plannerSystem(state, text, { compact: browser });
       const depth: Depth = planning ? "long" : "quick";
       const budget = BUDGETS[this.native ? "relay" : "browser"][depth];
       const history = fitHistory(this.chatHistory, budget.history);
@@ -1116,7 +1158,7 @@ export class LLMClient {
       const context = `\n\nBackground (only to look up names, dates and what may move; act ONLY on the student's message):\n${fitted.text}`;
       const historyForModel = history.recent;
       const purpose = planning || complex ? "plan" : "quick";
-      const maxOut = planning || complex ? 1800 : 900;
+      const maxOut = browser ? (planning || complex ? 600 : 400) : planning || complex ? 1800 : 900;
       this.lastTurn = { system: fixed + context, fixed, history: historyForModel, purpose, maxOut };
       let res = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, historyForModel, purpose);
       if (res.value == null) {
@@ -1247,7 +1289,10 @@ export class LLMClient {
   async repair(text: string, state: State, now: Date, tried: { calls: ToolCall[]; reply: string }, note: string, opts: { allowRepeat?: boolean } = {}): Promise<{ calls: ToolCall[]; reply: string } | null> {
     const turn = this.lastTurn;
     if (!turn || !this.ready) return null;
-    if (!opts.allowRepeat) this.lastTurn = null; // at most one, unless the caller is looping knowledge reads
+    // Keep the turn alive across knowledge follow-ups and tryOut repairs: clearing it on the
+    // first repair made every later follow-up in the same turn return null. The caller that
+    // is truly done (engine.run finishing) starts the next command with lastTurn=null anyway.
+    void opts;
     try {
       const res = await this.jsonCall(turn.system, text, turn.maxOut, turn.fixed, PLANNER_SCHEMA, [...turn.history,
         { role: "user", content: text }, { role: "assistant", content: JSON.stringify(tried).slice(0, 1500) },
@@ -1301,9 +1346,11 @@ export class LLMClient {
       // K3: keep a follow-up turn alive so engine's knowledge loop can feed real
       // inspect_knowledge/ask_canvas/look_up observations back to this model too.
       // The small planner itself stays constrained; repair() re-asks with PLANNER_SCHEMA.
-      const fixed = plannerSystem(state, text);
       const planning = isPlanningRequest(text);
-      this.lastTurn = { system: fixed, fixed, history: this.chatHistory.slice(-6), purpose: planning ? "plan" : "quick", maxOut: planning ? 1200 : 800 };
+      const fixed = plannerSystem(state, text, { compact: true });
+      const fitted = fitContext(contextSections(state, text, now, planning), BUDGETS.browser[planning ? "long" : "quick"].context);
+      this.lastContext = { ...fitted, depth: planning ? "long" : "quick", history: 0 };
+      this.lastTurn = { system: `${fixed}\n\nBackground:\n${fitted.text}`, fixed, history: this.chatHistory.slice(-6), purpose: planning ? "plan" : "quick", maxOut: planning ? 600 : 400 };
       const plan = await smallPlan(async (system, user, schema, max) =>
         (await this.jsonCall(system, user, max, system, schema, [])).value, text, state, now);
       this.lastRejected = plan.rejected;

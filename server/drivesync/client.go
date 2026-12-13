@@ -328,10 +328,10 @@ func (c *Config) ListFolder(ctx context.Context, folderID string) ([]RemoteFile,
 		if err != nil {
 			return nil, err
 		}
-		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
 			return nil, fmt.Errorf("list folder failed: %s: %s", resp.Status, string(body))
 		}
 
@@ -348,9 +348,11 @@ func (c *Config) ListFolder(ctx context.Context, folderID string) ([]RemoteFile,
 				Parents      []string `json:"parents"`
 			} `json:"files"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&result); err != nil {
+			resp.Body.Close()
 			return nil, err
 		}
+		resp.Body.Close()
 
 		for _, f := range result.Files {
 			size, _ := parseInt64(f.Size)

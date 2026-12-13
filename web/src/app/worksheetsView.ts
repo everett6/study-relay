@@ -6,6 +6,9 @@ import type { WorksheetItem, DriveFolderItem, DriveStatusInfo, CreateWorksheetIn
 /** Options for the main worksheets panel */
 export interface WorksheetsPanelOpts {
   worksheets: WorksheetItem[];
+  /** Unfiltered track names for the Track <select>. When omitted, tracks are
+   *  derived from `worksheets` (which callers may have already filtered). */
+  allTracks?: string[];
   folders: DriveFolderItem[];
   status?: DriveStatusInfo | null;
   lastSync?: string;
@@ -265,7 +268,11 @@ export function renderWorksheetsPanel(opts: WorksheetsPanelOpts): HTMLElement {
   const allTracksOpt = el("option", "All tracks", "");
   allTracksOpt.value = "";
   trackSelect.append(allTracksOpt);
-  const tracks = [...new Set(worksheets.map(w => w.track).filter(Boolean) as string[])];
+  const tracks = [...new Set([
+    ...(opts.allTracks ?? []),
+    ...worksheets.map(w => w.track).filter(Boolean) as string[],
+    ...(trackFilter ? [trackFilter] : []),
+  ])].filter(Boolean);
   for (const t of tracks) {
     const opt = el("option", t, "");
     opt.value = t;
@@ -460,8 +467,15 @@ function renderWorksheetCard(w: WorksheetItem, opts: WorksheetsPanelOpts): HTMLE
     const assignBtn = el("button", "Assign Task", "btn sm");
     assignBtn.onclick = () => {
       const due = dueInput.value || undefined;
-      const minutes = minInput.value ? parseInt(minInput.value, 10) : undefined;
-      if (!due && !minutes) return;
+      const parsedMinutes = minInput.value.trim() === "" ? undefined : Number(minInput.value);
+      const minutes = parsedMinutes !== undefined && Number.isFinite(parsedMinutes) ? parsedMinutes : undefined;
+      if (!due && minutes === undefined) {
+        const warn = el("span", "Add a due date or estimated minutes first.", "muted small");
+        warn.setAttribute("role", "alert");
+        assignWrap.append(warn);
+        dueInput.focus();
+        return;
+      }
       opts.onAssign(w, {
         due_at: due,
         estimated_minutes: minutes,
@@ -565,6 +579,8 @@ export function renderWorksheetEditorForm(opts: WorksheetEditorFormOpts): HTMLEl
   }
   if (defaultTrack) {
     folderSelect.value = `track:${defaultTrack}`;
+  } else if (initial.track) {
+    folderSelect.value = `track:${initial.track}`;
   } else if (initial.drive_folder_id) {
     folderSelect.value = initial.drive_folder_id;
   }
@@ -684,6 +700,10 @@ Or write full Markdown with headings, code blocks, math ($$...$$), etc.`;
       folder_id = folderValue;
     }
 
+    const parsedMinutes = assignCheckbox.checked ? Number(minutesInput.value) : undefined;
+    const estimated_minutes = parsedMinutes !== undefined && Number.isFinite(parsedMinutes) && minutesInput.value.trim() !== ""
+      ? parsedMinutes
+      : undefined;
     const input: CreateWorksheetInput = {
       id: initial.id,
       title: titleInput.value.trim(),
@@ -695,7 +715,7 @@ Or write full Markdown with headings, code blocks, math ($$...$$), etc.`;
       push_to_drive: syncCheckbox.checked,
       assign_task: assignCheckbox.checked,
       due_at: assignCheckbox.checked && dueInput.value ? dueInput.value + ":00" : undefined,
-      estimated_minutes: assignCheckbox.checked ? parseInt(minutesInput.value, 10) : undefined,
+      estimated_minutes,
       cognitive_load: assignCheckbox.checked ? 3 : undefined,
     };
 

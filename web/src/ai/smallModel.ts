@@ -36,7 +36,7 @@ interface Action {
 }
 
 const RECURRING = /\bonly\b|\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)days|weekends|weekdays)\b/;
-const PAST = /\b(yesterday|last (night|week|month|year|(mon|tues|wednes|thurs|fri|satur|sun)day)|went|was|were|had)\b/;
+const PAST = /\b(yesterday|last (night|week|month|year|(mon|tues|wednes|thurs|fri|satur|sun)day)|went)\b/;
 const date = (word: unknown, c: Ctx): string | null => (typeof word === "string" ? parseDate(word, c.now) : null);
 /** Day words (incl. every_day / this_week) to dates. */
 function dates(words: unknown, c: Ctx, schoolOnly = false): string[] {
@@ -54,6 +54,9 @@ export function pm(t: unknown, bedtime = false): string | null {
   const m = typeof t === "string" ? t.match(/^(\d{1,2}):(\d{2})$/) : null;
   if (!m) return null;
   let h = Number(m[1]);
+  const min = Number(m[2]);
+  if (min > 59) return null;
+  if (h === 0) return `00:${m[2]}`; // midnight is midnight: never noon
   if (h < 7 || (bedtime && h < 12)) h += 12;
   return h > 23 ? null : `${String(h).padStart(2, "0")}:${m[2]}`;
 }
@@ -86,7 +89,8 @@ export const ACTIONS: Record<string, Action> = {
     fields: () => ({ day: one(DAY), start: one(["unspecified", ...HOURS]), later_minutes: { type: "integer" } }),
     hint: "start = when the first block should begin, or unspecified. later_minutes = minutes later (negative = earlier), or 0.",
     build: (a, c) => {
-      const n = Number(a.later_minutes) || 0, s = typeof a.start === "string" && a.start !== "unspecified" ? a.start : null;
+      const n = Number(a.later_minutes) || 0, raw = typeof a.start === "string" && a.start !== "unspecified" ? a.start : null;
+      const s = raw ? pm(raw) : null;
       return s || n ? call("shift_day", { date: date(a.day, c), ...(s ? { start: s } : { shift_minutes: n }) }) : null;
     } },
   do_task_on_day: { pick: "do a whole assignment on a chosen day (\"I'll write the essay Thursday night\")",
@@ -215,8 +219,13 @@ export const ACTIONS: Record<string, Action> = {
 export function clockTimes(message: string): string[] {
   const out: string[] = [];
   for (const m of message.matchAll(/(?<![\w:.])(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?(?![\d:]|\s*(?:min|minute|hour|hr|h\b|%|st\b|nd\b|rd\b|th\b))/g)) {
+    // Chapter/age/page numbers are not clock times: "chapter 5", "I'm 16", "page 12".
+    const before = message.slice(Math.max(0, (m.index ?? 0) - 24), m.index ?? 0).toLowerCase();
+    if (/\b(chapter|ch|page|pg|problem|question|exercise|unit|lesson|level|grade|age|years? old|i'?m|i am)\s*$/.test(before) && !m[2] && !m[3]) continue;
     let h = Number(m[1]);
-    if (m[3]?.startsWith("p") && h < 12) h += 12;
+    const mer = (m[3] ?? "").toLowerCase();
+    if (mer.startsWith("p") && h < 12) h += 12;
+    else if (mer.startsWith("a") && h === 12) h = 0; // "12:30 am" is 00:30, never 12:30
     if (h <= 23 && Number(m[2] ?? 0) <= 59) out.push(`${String(h).padStart(2, "0")}:${m[2] ?? "00"}`);
   }
   return out;
@@ -235,10 +244,15 @@ export function ground(a: Record<string, unknown>, message: string, c: Ctx): Rec
   const label = (t: (typeof open)[number]) => `${t.course}: ${t.title}`.slice(0, 90);
   const mentions = (v: string) => (c.goals.includes(v) ? goal === v
     : matchTasks(message, open.filter((t) => label(t) === v)).length > 0);
+  // swap_order: when neither field is mentioned by our matcher, keep the model's picks
+  // (they came from the closed goal/task enum) instead of rejecting the whole action.
+  const swapUnmentioned = typeof out.first === "string" && typeof out.second === "string"
+    && !mentions(out.first as string) && !mentions(out.second as string);
   let named = 0;
   for (const k of ["what", "task", "goal", "first", "second"]) {
     if (typeof out[k] !== "string" || out[k] === "none") continue;
     if (!mentions(out[k] as string)) {
+      if (swapUnmentioned && (k === "first" || k === "second")) { named++; continue; }
       const better = k === "task" ? (task ? label(task) : null) : k === "goal" ? goal : goal ?? (task ? label(task) : null);
       if (!better || named) return null;
       out[k] = better;

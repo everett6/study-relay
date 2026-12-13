@@ -6,10 +6,17 @@
 import { gradeTrend, matchCourse } from "./grades";
 import { isPianoItem } from "./schedule";
 import { currentDay, TRACKS } from "./tracks";
+import { parseLocal } from "./time";
 import { SCHOOL, type ClassNoteNode, type State, type Subtimer, type Task } from "./types";
 import type { WorksheetItem } from "../app/worksheetsApi";
 
 export type GraphProvenance = "EXTRACTED" | "INFERRED";
+
+/** Module entries may be strings or Canvas objects; render either safely. */
+const moduleLabel = (m: unknown): string =>
+  typeof m === "string" ? m : m && typeof m === "object"
+    ? String((m as Record<string, unknown>).name ?? (m as Record<string, unknown>).title ?? (m as Record<string, unknown>).text ?? "")
+    : m == null ? "" : String(m);
 
 export type StudyNodeKind =
   | "subject"
@@ -512,7 +519,7 @@ export function buildStudyGraph(state: State, now: Date): StudyGraph {
     const subjName = t.course?.trim() || "Study";
     const subjId = resolveSubjectId(subjName);
     const id = `task:${t.id}`;
-    const dueMs = t.due_at ? new Date(t.due_at).getTime() : NaN;
+    const dueMs = t.due_at ? parseLocal(t.due_at).getTime() : NaN;
     const urgent = Number.isFinite(dueMs) && dueMs - now.getTime() <= 3 * 864e5;
     const w = t.status === "open" ? (urgent ? 2.4 : 1.8) + (t.priority === "high" ? 0.5 : 0) : 0.8;
 
@@ -839,7 +846,7 @@ export function buildStudyGraph(state: State, now: Date): StudyGraph {
     if (cc.teacher) bits.push(`teacher ${cc.teacher}`);
     if (cc.period) bits.push(cc.period);
     if (cc.current_unit) bits.push(`now: ${cc.current_unit}`);
-    if (cc.modules?.length) bits.push(`modules: ${cc.modules.slice(-4).join(", ")}`);
+    if (cc.modules?.length) bits.push(`modules: ${cc.modules.slice(-4).map(moduleLabel).filter(Boolean).join(", ")}`);
     upsertNode({
       id,
       label: `${courseName} syllabus${cc.current_unit ? ` (${cc.current_unit})` : ""}`,
@@ -851,7 +858,7 @@ export function buildStudyGraph(state: State, now: Date): StudyGraph {
         currentUnit: cc.current_unit, modules: cc.modules, courseId: cc.course_id },
     });
     if (subjId) addEdge(id, subjId, "belongs_to", "EXTRACTED", 0.92);
-    const syllabusText = `${cc.syllabus ?? ""} ${cc.current_unit ?? ""} ${(cc.modules ?? []).join(" ")}`;
+    const syllabusText = `${cc.syllabus ?? ""} ${cc.current_unit ?? ""} ${(cc.modules ?? []).map(moduleLabel).join(" ")}`;
     linkConcepts(id, syllabusText, `${courseName} ${cc.teacher ?? ""}`);
     // Link to open tasks in this course: what we are doing in class explains the homework.
     for (const t of openTasks) {

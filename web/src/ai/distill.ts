@@ -14,6 +14,7 @@ import { parseLocal } from "../core/time";
 import type { State, Task } from "../core/types";
 import type { Quadrant } from "../core/matrix";
 import { rankOpenRouterFreeModels, type OpenRouterFreeModel, type RankedOpenRouterModel } from "./openRouterModels";
+import { isPianoItem } from "../core/schedule";
 
 export type DistillApiFn = <T = unknown>(path: string, body?: unknown) => Promise<T>;
 
@@ -153,12 +154,19 @@ export async function chatWithFreeModel(
 ): Promise<string> {
   const call = apiFn ?? (storeApi as DistillApiFn);
   const model = normalizeFreeModelId(modelId);
-  const response = await call<unknown>("/api/llm/chat", {
-    model,
-    messages,
-    temperature: 0.2,
-    response_format: { type: "json_object" },
+  const body = (withFmt: boolean): Record<string, unknown> => ({
+    model, messages, temperature: 0.2,
+    ...(withFmt ? { response_format: { type: "json_object" } } : {}),
   });
+  let response: unknown;
+  try {
+    response = await call<unknown>("/api/llm/chat", body(true));
+  } catch (e) {
+    // Some :free models reject response_format (400): retry once without it.
+    const msg = String((e as Error)?.message ?? e);
+    if (!/response_format|400/i.test(msg)) throw e;
+    response = await call<unknown>("/api/llm/chat", body(false));
+  }
   const content = extractChatContent(response);
   if (!content.trim()) throw new Error("The free model returned an empty reply. Try another :free model.");
   return content;
@@ -198,7 +206,15 @@ function gradeContext(state: State): string {
 
 /** Compact prompt payload for the matrix distiller (also handy in tests/debugging). */
 export function buildMatrixDistillPrompt(state: State, tasks: Task[], now: Date, freeTodayMinutes?: number): string {
-  const open = tasks.filter((t) => t.status === "open").slice(0, 48);
+  const open = tasks.filter((t) => t.status === "open" && !isPianoItem(t))
+    .sort((a, b) => {
+      const pa = a.priority === "high" ? 0 : a.priority === "low" ? 2 : 1;
+      const pb = b.priority === "high" ? 0 : b.priority === "low" ? 2 : 1;
+      if (pa !== pb) return pa - pb;
+      const da = a.due_at ? parseLocal(a.due_at).getTime() : Infinity;
+      const db = b.due_at ? parseLocal(b.due_at).getTime() : Infinity;
+      return da - db;
+    }).slice(0, 48);
   const free = freeTodayMinutes != null && Number.isFinite(freeTodayMinutes)
     ? Math.max(0, Math.round(freeTodayMinutes))
     : (state.rules.daily_study_min ?? 180);
@@ -235,7 +251,7 @@ export async function distillMatrixWithFreeModel(
   freeTodayMinutes?: number,
 ): Promise<MatrixDistillResult> {
   const model = normalizeFreeModelId(modelId);
-  const open = tasks.filter((t) => t.status === "open");
+  const open = tasks.filter((t) => t.status === "open" && !isPianoItem(t));
   if (!open.length) return { summary: "No open tasks to distill.", top_pick_id: null, items: [], modelId: model };
   const byId = new Map(open.map((t) => [t.id, t]));
 
@@ -267,14 +283,20 @@ export async function distillMatrixWithFreeModel(
     if (!task || seen.has(taskId)) continue; // validate ids, first wins on duplicates
     seen.add(taskId);
     const qRaw = str(r.quadrant ?? r.quadrant_id, 20).toLowerCase();
-    const quadrant: Quadrant = (QUADRANTS as string[]).includes(qRaw) ? (qRaw as Quadrant) : "later";
+    const validQ = (QUADRANTS as string[]).includes(qRaw);
+    const quadrant: Quadrant = validQ ? (qRaw as Quadrant) : "later";
     const pRaw = str(r.priority, 20).toLowerCase();
-    const priority: "high" | "normal" | "low" = pRaw === "high" || pRaw === "low" ? pRaw : "normal";
+    // Invalid quadrant/priority: keep the task's existing priority/do_today rather than
+    // forcing "later"/"normal" over what the student already set.
+    const validP = pRaw === "high" || pRaw === "low" || pRaw === "normal";
+    const priority: "high" | "normal" | "low" = validQ && validP ? pRaw : (task.priority ?? "normal");
+    const doTodayRaw = r.do_today;
+    const doTodayGiven = typeof doTodayRaw === "boolean" || (typeof doTodayRaw === "string" && /^(true|false|yes|no|1|0)$/i.test(doTodayRaw.trim()));
     items.push({
       task_id: taskId,
       quadrant,
       priority,
-      do_today: boolOr(r.do_today, quadrant === "do"),
+      do_today: validQ ? boolOr(r.do_today, quadrant === "do") : doTodayGiven ? boolOr(doTodayRaw, false) : !!task.do_today,
       est_minutes: clampInt(r.est_minutes ?? r.estimated_minutes ?? r.minutes, remainingMinutes(task) || 30, 5, 480),
       cognitive_load: clampInt(r.cognitive_load ?? r.load, task.cognitive_load ?? 3, 1, 5),
       first_step: str(r.first_step, 240),

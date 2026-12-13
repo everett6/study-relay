@@ -909,6 +909,26 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
 	defer cancel()
 	s.drivePushMu.Lock()
+	// Recheck inside the push lock: a concurrent retry may have landed while
+	// we waited, and the pre-lock check above would miss it (double upload).
+	if clientID != "" {
+		if _, curSt, gerr := s.store.Get(); gerr == nil {
+			for i := range curSt.ClassNotes {
+				if curSt.ClassNotes[i].ClientID == clientID {
+					existing := curSt.ClassNotes[i]
+					s.drivePushMu.Unlock()
+					cancel()
+					s.store.LogAudit("owner", "class_note_deduped", clientID)
+					writeJSON(w, http.StatusOK, map[string]any{
+						"ok": true, "name": existing.FileName, "url": existing.URL,
+						"folder_id": folder, "history": existing,
+						"nodes": []ClassNoteNode{}, "deduped": true,
+					})
+					return
+				}
+			}
+		}
+	}
 	f, err := s.driveConfig().UploadFile(ctx, folder, name, []byte(body), "")
 	s.drivePushMu.Unlock()
 	if err != nil {
@@ -932,7 +952,16 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 		ClientID:                 clientID,
 	}
 	var savedProfile *TeacherClassProfile
+	duplicate := false
 	if _, _, uerr := s.store.Update(func(st *State) error {
+		if clientID != "" {
+			for i := range st.ClassNotes {
+				if st.ClassNotes[i].ClientID == clientID {
+					duplicate = true
+					return nil
+				}
+			}
+		}
 		st.ClassNotes = append(st.ClassNotes, rec)
 		if len(st.ClassNotes) > 50 {
 			st.ClassNotes = st.ClassNotes[len(st.ClassNotes)-50:]
@@ -952,6 +981,23 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}); uerr != nil {
 		s.store.LogAudit("owner", "class_note_history_failed", uerr.Error())
+	}
+	if duplicate {
+		// A concurrent retry won the race inside Update; report its record.
+		if _, curSt, gerr := s.store.Get(); gerr == nil {
+			for i := range curSt.ClassNotes {
+				if curSt.ClassNotes[i].ClientID == clientID {
+					existing := curSt.ClassNotes[i]
+					s.store.LogAudit("owner", "class_note_deduped", clientID)
+					writeJSON(w, http.StatusOK, map[string]any{
+						"ok": true, "name": existing.FileName, "url": existing.URL,
+						"folder_id": folder, "history": existing,
+						"nodes": []ClassNoteNode{}, "deduped": true,
+					})
+					return
+				}
+			}
+		}
 	}
 	s.store.LogAudit("owner", "class_note", name)
 	resp := map[string]any{"ok": true, "name": name, "url": f.WebViewLink, "folder_id": folder, "history": rec, "nodes": nodes}
@@ -1039,7 +1085,7 @@ func toLinkedView(a LinkedAccount) linkedAccountView {
 }
 
 // mergeLinkedAccounts keeps server-side token hashes when the browser posts state back:
-// the browser only ever sees sanitised accounts (TokenHash is json:"-"), so an incoming
+// the browser only ever sees sanitised accounts (TokenHash stripped by sanitizeStateForClient, json:"token_hash,omitempty"), so an incoming
 // account with no hash inherits the stored one, and a revocation made on the server sticks.
 func mergeLinkedAccounts(incoming, current []LinkedAccount) []LinkedAccount {
 	if len(current) == 0 {
@@ -1173,7 +1219,7 @@ func (s *Server) linkedAccountRevokeHTTP(w http.ResponseWriter, r *http.Request)
 func (s *Server) linkedGate(w http.ResponseWriter, r *http.Request) (*LinkedAccount, bool) {
 	tok := strings.TrimSpace(r.Header.Get("X-Linked-Token"))
 	var acc *LinkedAccount
-	ok, wait := s.parentLogin.try(s.clock(), func() bool {
+	ok, wait := s.linkedLogin.try(s.clock(), func() bool {
 		if tok == "" {
 			return false
 		}
@@ -1203,17 +1249,22 @@ func (s *Server) linkedGate(w http.ResponseWriter, r *http.Request) (*LinkedAcco
 		httpError(w, http.StatusUnauthorized, "this link is not valid any more; ask for a new one")
 		return nil, false
 	}
-	now := s.now().Format(localLayout)
-	_, _, _ = s.store.Update(func(st *State) error {
-		for i := range st.LinkedAccounts {
-			if st.LinkedAccounts[i].ID == acc.ID {
-				st.LinkedAccounts[i].LastUsedAt = now
-				acc.LastUsedAt = now
-				return nil
+	// Stamp LastUsedAt at most hourly: a store.Update on every ~2-min poll
+	// bumps the document version each time and causes spurious postSync 409s.
+	nowT := s.now()
+	if last, err := time.ParseInLocation(localLayout, acc.LastUsedAt, s.loc); err != nil || nowT.Sub(last) >= time.Hour {
+		now := nowT.Format(localLayout)
+		_, _, _ = s.store.Update(func(st *State) error {
+			for i := range st.LinkedAccounts {
+				if st.LinkedAccounts[i].ID == acc.ID {
+					st.LinkedAccounts[i].LastUsedAt = now
+					acc.LastUsedAt = now
+					return nil
+				}
 			}
-		}
-		return nil
-	})
+			return nil
+		})
+	}
 	return acc, true
 }
 
@@ -1904,12 +1955,7 @@ func (s *Server) classNotesAudioHTTP(w http.ResponseWriter, r *http.Request) {
 	if class == "" {
 		class = "Class"
 	}
-	ext := strings.ToLower(path.Ext(filepath.Base(hdr.Filename)))
-	switch ext {
-	case ".webm", ".m4a", ".mp3", ".wav", ".ogg", ".opus":
-	default:
-		ext = ".webm"
-	}
+	ext := audioExtForUpload(hdr.Filename, hdr.Header.Get("Content-Type"))
 	now := s.now()
 	name := fmt.Sprintf("%s %s audio%s", now.Format("2006-01-02 1504"), class, ext)
 	reqFolder := strings.TrimSpace(r.FormValue("folder_id"))
@@ -1965,10 +2011,7 @@ func (s *Server) classNotesTranscribeHTTP(w http.ResponseWriter, r *http.Request
 		httpError(w, http.StatusBadRequest, "could not read the audio")
 		return
 	}
-	name := filepath.Base(hdr.Filename)
-	if name == "." || name == "/" || name == "" {
-		name = "chunk.webm"
-	}
+	name := normalizeAudioName(filepath.Base(hdr.Filename), hdr.Header.Get("Content-Type"))
 	prompt := r.FormValue("prompt") // the end of the last chunk keeps names and spelling consistent
 	if rs := []rune(prompt); len(rs) > 400 {
 		prompt = string(rs[len(rs)-400:])
@@ -2039,4 +2082,50 @@ func (s *Server) transcribeWith(ctx context.Context, b sttBackend, name string, 
 		cost = secs / 3600 * groqUSDPerHour
 	}
 	return strings.TrimSpace(out.Text), secs, cost, nil
+}
+
+// audioExtForUpload maps an uploaded audio filename/MIME to a safe extension.
+// Safari records .mp4 (audio/mp4 / audio/x-m4a); without this it fell through
+// to .webm and the Drive copy was mislabelled/unplayable.
+func audioExtForUpload(filename, mime string) string {
+	ext := strings.ToLower(path.Ext(filepath.Base(filename)))
+	switch ext {
+	case ".webm", ".m4a", ".mp3", ".wav", ".ogg", ".opus", ".mp4":
+		return ext
+	}
+	switch strings.ToLower(strings.TrimSpace(strings.SplitN(mime, ";", 2)[0])) {
+	case "audio/mp4", "audio/x-m4a", "audio/m4a", "audio/mp4a-latm":
+		return ".mp4"
+	case "audio/webm":
+		return ".webm"
+	case "audio/mpeg":
+		return ".mp3"
+	case "audio/wav", "audio/x-wav":
+		return ".wav"
+	case "audio/ogg":
+		return ".ogg"
+	case "audio/opus":
+		return ".opus"
+	}
+	return ".webm"
+}
+
+// normalizeAudioName returns a safe chunk filename with a correct audio
+// extension (Safari .mp4 names are preserved, extensionless uploads get one
+// from their MIME type).
+func normalizeAudioName(name, mime string) string {
+	if name == "." || name == "/" || name == "" {
+		name = "chunk" + audioExtForUpload("", mime)
+		return name
+	}
+	if path.Ext(name) == "" {
+		name += audioExtForUpload(name, mime)
+	} else {
+		ext := strings.ToLower(path.Ext(name))
+		known := map[string]bool{".webm": true, ".m4a": true, ".mp3": true, ".wav": true, ".ogg": true, ".opus": true, ".mp4": true}
+		if !known[ext] {
+			name = strings.TrimSuffix(name, path.Ext(name)) + audioExtForUpload(name, mime)
+		}
+	}
+	return name
 }

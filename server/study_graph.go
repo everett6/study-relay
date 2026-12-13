@@ -435,8 +435,8 @@ func BuildStudyGraph(st *State, now time.Time) *StudyGraph {
 		text := w.Title + " " + w.Subtitle + " " + w.Track + " " + w.Course
 		if len(w.Content) > 0 {
 			snippet := w.Content
-			if len(snippet) > 800 {
-				snippet = snippet[:800]
+			if len([]rune(snippet)) > 800 {
+				snippet = truncateRunes(snippet, 800)
 			}
 			text += " " + snippet
 		}
@@ -1279,17 +1279,20 @@ func queryBuiltStudyGraph(g *StudyGraph, query string, maxTokens int) StudyGraph
 
 	used := 0
 	for _, line := range candidates {
-		if len(line) > 180 {
-			line = line[:177] + "..."
+		if len([]rune(line)) > 180 {
+			line = truncateRunes(line, 177) + "..."
 		}
 		need := len(line) + 1
 		if used+need > charBudget {
 			if len(rep.SummaryLines) == 0 && charBudget >= 24 {
 				cut := charBudget - 4
-				if cut > len(line) {
-					cut = len(line)
+				if n := len([]rune(line)); cut > n {
+					cut = n
 				}
-				rep.SummaryLines = append(rep.SummaryLines, line[:cut]+"...")
+				if cut < 0 {
+					cut = 0
+				}
+				rep.SummaryLines = append(rep.SummaryLines, truncateRunes(line, cut)+"...")
 			}
 			break
 		}

@@ -29,7 +29,93 @@ func hm(v string) int {
 
 func at(day time.Time, minutes int) time.Time {
 	y, mo, d := day.Date()
-	return time.Date(y, mo, d, 0, 0, 0, 0, day.Location()).Add(time.Duration(minutes) * time.Minute)
+	return time.Date(y, mo, d, minutes/60, minutes%60, 0, 0, day.Location())
+}
+
+// splitChunks mirrors splitChunks in web/src/core/schedule.ts: floor blocks of
+// block minutes, remainder kept if >= minBlock, folded into the last block if
+// <=10, otherwise spread evenly in 5-minute steps so no block exceeds block
+// and none is a sliver (unless it is the only block).
+func splitChunks(minutes, block, minBlock int) []int {
+	minutes = int(math.Round(float64(minutes)))
+	if minutes <= 0 {
+		return []int{}
+	}
+	block = max(15, block)
+	out := []int{}
+	for i := 0; i < minutes/block; i++ {
+		out = append(out, block)
+	}
+	rem := minutes % block
+	if rem == 0 {
+		return out
+	}
+	if len(out) == 0 {
+		return []int{max(rem, minBlock)}
+	}
+	if rem >= minBlock {
+		return append(out, rem)
+	}
+	if rem <= 10 {
+		out[len(out)-1] += rem
+		return out
+	}
+	n := len(out) + 1
+	even := make([]int, n)
+	base := (minutes / n / 5) * 5
+	for i := range even {
+		even[i] = base
+	}
+	left := minutes
+	for _, v := range even {
+		left -= v
+	}
+	for i := 0; left > 0; i = (i + 1) % n {
+		d := min(5, left)
+		even[i] += d
+		left -= d
+	}
+	return even
+}
+
+// studyCapGo mirrors studyCap in web/src/core/schedule.ts.
+func studyCapGo(r Rules, day string) int {
+	if v, ok := r.DayCaps[day]; ok {
+		return v
+	}
+	if r.DailyStudyMin > 0 {
+		return r.DailyStudyMin
+	}
+	return 150
+}
+
+// schedQuietAt mirrors quietRanges+isQuietMs in web/src/core/schedule.ts: the
+// per-weekday quiet list if set, else weekday/weekend list by isSchoolDay.
+func schedQuietAt(r Rules, t time.Time) bool {
+	var wins []string
+	if v, ok := r.QuietByDay[strconv.Itoa(isoDOW(t))]; ok {
+		wins = v
+	} else if isSchoolDay(r, t) {
+		wins = r.QuietWeekday
+	} else {
+		wins = r.QuietWeekend
+	}
+	cur := float64(t.Hour()*60+t.Minute()) + float64(t.Second())/60
+	for _, w := range wins {
+		parts := strings.SplitN(w, "-", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		if cur >= float64(hm(parts[0])) && cur < float64(hm(parts[1])) {
+			return true
+		}
+	}
+	return false
+}
+
+// schedQuietMid reports whether the midpoint of [s,e] is quiet (TS isQuietMs on the placed block).
+func schedQuietMid(r Rules, s, e time.Time) bool {
+	return schedQuietAt(r, s.Add(e.Sub(s)/2))
 }
 
 // schoolHolidayName returns the US federal/public+private school holiday name if no school is held on day.
@@ -245,6 +331,9 @@ func FreeGaps(r Rules, day time.Time, events []Event, blocks []Block, now time.T
 }
 
 func freeGapsOpt(r Rules, day time.Time, events []Event, blocks []Block, now time.Time, includeSoftBuffers bool) []span {
+	if slices.Contains(r.RestDays, isoDOW(day)) {
+		return nil
+	}
 	ws, we := StudyWindow(r, day)
 	if now.After(ws) && sameDay(now, day) {
 		ws = now.Truncate(5 * time.Minute).Add(5 * time.Minute)
@@ -474,7 +563,22 @@ func ApplyEventOverride(st *State, ev Event, preclearCourse string, preclearBefo
 		if t.HumanMinutes != nil {
 			est = *t.HumanMinutes
 		}
-		need[t.ID] = max(0, est-int(t.LoggedMinutes))
+		needMin := est - int(t.LoggedMinutes)
+		deadline, _ := parseLocal(t.PreclearBy, loc)
+		for _, b := range st.Blocks {
+			if b.TaskID != t.ID || b.DeletedAt > 0 || b.Status == "missed" {
+				continue
+			}
+			bs, err := parseLocal(b.Start, loc)
+			if err != nil || !bs.Before(deadline) {
+				continue
+			}
+			// kept/locked planned (and done) minutes before the deadline count toward the need.
+			if b.Status == "done" || b.Locked || b.Status == "planned" {
+				needMin -= minutesOf(b, loc)
+			}
+		}
+		need[t.ID] = max(0, needMin)
 	}
 	for _, t := range order {
 		deadline, _ := parseLocal(t.PreclearBy, loc)
@@ -540,6 +644,9 @@ func ApplyEventOverride(st *State, ev Event, preclearCourse string, preclearBefo
 		}
 	}
 	sort.SliceStable(st.Blocks, func(i, j int) bool { return st.Blocks[i].Start < st.Blocks[j].Start })
+	if res.AtRisk == nil {
+		res.AtRisk = []AtRisk{}
+	}
 	st.Meta.AtRisk = res.AtRisk
 	st.Meta.NeedsReplan = true
 	return res, nil
@@ -784,8 +891,10 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 	st.normalizeWeek(now)
 	kept := make([]Block, 0, len(st.Blocks))
 	lockedTaskMin := map[string]int{}
-	lockedBucketMin := map[string]int{}
-	lockedReviewMin := map[string]int{}
+	// lockedBucketWeek: "bucket|ISOweek" -> locked planned minutes in that week.
+	lockedBucketWeek := map[string]int{}
+	// lockedReviewWeek: "course|ISOweek" -> locked planned Review minutes in that week.
+	lockedReviewWeek := map[string]int{}
 	for _, b := range st.Blocks {
 		s, err := parseLocal(b.Start, loc)
 		dropTaskBlock := false
@@ -802,10 +911,14 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 				if b.TaskID != "" {
 					lockedTaskMin[b.TaskID] += m
 				} else if strings.HasPrefix(b.Title, "Review: ") {
-					lockedReviewMin[strings.TrimPrefix(b.Title, "Review: ")] += m
+					lockedReviewWeek[strings.TrimPrefix(b.Title, "Review: ")+"|"+isoWeek(s)] += m
 				} else {
-					lockedBucketMin[b.Bucket] += m
+					lockedBucketWeek[b.Bucket+"|"+isoWeek(s)] += m
 				}
+			}
+			// Done review time in a week counts toward that week's review target (TS lines ~434-437).
+			if b.Status == "done" && strings.HasPrefix(b.Title, "Review: ") {
+				lockedReviewWeek[strings.TrimPrefix(b.Title, "Review: ")+"|"+isoWeek(s)] += minutesOf(b, loc)
 			}
 		}
 	}
@@ -863,8 +976,13 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 					continue
 				}
 				for j := range daySlots[i] {
-					if quietOnly && !isQuietAt(st.Rules, daySlots[i][j].s) {
-						continue
+					// Midpoint quiet test (TS isQuietMs): a block starting at the gap
+					// start is quiet if its midpoint (start+dur/2) falls in a quiet window.
+					if quietOnly {
+						mid := daySlots[i][j].s.Add(time.Duration(dur/2) * time.Minute)
+						if !schedQuietAt(st.Rules, mid) {
+							continue
+						}
 					}
 					if sp, ok := takeFromSlot(i, j, dur, by); ok {
 						return sp, true
@@ -1015,6 +1133,12 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 				slices.Contains(st.Rules.SkipGoalDates[ds], h.ID) {
 				continue
 			}
+			// TS ~460: a habit tied to a bucket goal does not run on days that goal excludes.
+			if h.Bucket != "" {
+				if gd := st.Rules.GoalDays[h.Bucket]; len(gd) > 0 && !slices.Contains(gd, wd) {
+					continue
+				}
+			}
 			sp, ok := span{}, false
 			if at, err := time.ParseInLocation(localLayout, ds+"T"+h.Start, loc); h.Start != "" && err == nil {
 				sp, ok = takeAt(i, at, h.Minutes)
@@ -1030,7 +1154,7 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 				bucket = "SCHOOL"
 			}
 			st.Blocks = append(st.Blocks, Block{ID: newID(), Date: ds, Start: sp.s.Format(localLayout), End: sp.e.Format(localLayout),
-				Kind: "bucket", Habit: h.ID, Bucket: bucket, Title: h.Title, Load: 2, Quiet: isQuietAt(st.Rules, sp.s), Status: "planned"})
+				Kind: "bucket", Habit: h.ID, Bucket: bucket, Title: h.Title, Load: 2, Quiet: schedQuietMid(st.Rules, sp.s, sp.e), Status: "planned"})
 		}
 	}
 
@@ -1052,7 +1176,8 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 	if friHasAimeReview || sunHasAimeHalf {
 		for _, b := range st.Buckets {
 			if b.Key == "AIME" && b.TargetHours > 0 {
-				aimeRemWeek := max(0, int(b.TargetHours*60)-int(b.LoggedMinutes)-lockedBucketMin[b.Key])
+				// Current-week remaining only (logged counts only in its own week).
+				aimeRemWeek := max(0, int(math.Round(b.TargetHours*60/5)*5)-int(b.LoggedMinutes)-lockedBucketWeek["AIME|"+isoWeek(now)])
 				if aimeRemWeek >= minBlock {
 					for i, d := range days {
 						ds := d.Format(dateLayout)
@@ -1231,29 +1356,55 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 				st.Blocks = append(st.Blocks, Block{
 					ID: newID(), Date: ds, Start: sp.s.Format(localLayout), End: sp.e.Format(localLayout),
 					Kind: "task", TaskID: t.ID, Bucket: school, Title: t.Title, Load: max(1, t.CognitiveLoad),
-					Quiet: isQuietAt(st.Rules, sp.s), Status: "planned",
+					Quiet: schedQuietMid(st.Rules, sp.s, sp.e), Status: "planned",
 				})
 				rem -= got
 			}
 			continue
 		}
 		rem := need
-		for rem > 0 {
-			chunk := min(rem, blockMin)
+		// TS splitChunks: evenly spread chunks, no slivers, none > blockMin.
+		chunks := splitChunks(need, blockMin, minBlock)
+		// Daily cap (TS studyCap, lines 586-603): generic (non-urgent, non-mustToday)
+		// tasks must fit under day_caps[day] ?? daily_study_min ?? 150 accounting for
+		// tier1Day already placed that day. Due/mustToday/late tasks may exceed the cap
+		// as a last resort (TS takeFromPool fallbacks), so the cap is a preference for
+		// them and a hard filter for generic tasks.
+		capExempt := rt.mustToday || rt.late || !rt.hard.IsZero()
+		dayCapOK := func(i int, c int) bool {
+			if capExempt {
+				return true
+			}
+			ds := days[i].Format(dateLayout)
+			return tier1Day[ds]+c <= studyCapGo(st.Rules, ds)
+		}
+		for ci := 0; ci < len(chunks); ci++ {
+			chunk := chunks[ci]
 			var sp span
 			var ok bool
-			if !rt.mustToday && len(sunAimeCap) > 0 {
+			// Layer 1: sunAimeCap + daily cap (hard for generic tasks).
+			sp, ok = takeInFiltered(minDay, maxDay, chunk, by, preferQuiet, func(i int) bool {
+				ds := days[i].Format(dateLayout)
+				if capMin, hasCap := sunAimeCap[ds]; hasCap && !rt.mustToday && tier1Day[ds]+chunk > capMin {
+					return false
+				}
+				return dayCapOK(i, chunk)
+			})
+			// Layer 2 (exempt tasks only): ignore caps, keep sunAimeCap preference.
+			if !ok && capExempt {
 				sp, ok = takeInFiltered(minDay, maxDay, chunk, by, preferQuiet, func(i int) bool {
 					ds := days[i].Format(dateLayout)
-					capMin, hasCap := sunAimeCap[ds]
-					return !hasCap || tier1Day[ds]+chunk <= capMin
+					if capMin, hasCap := sunAimeCap[ds]; hasCap && !rt.mustToday && tier1Day[ds]+chunk > capMin {
+						return false
+					}
+					return true
 				})
 			}
-			if !ok {
+			if !ok && capExempt {
 				sp, ok = takeIn(minDay, maxDay, chunk, by, preferQuiet)
 			}
 			if !ok {
-				break
+				continue
 			}
 			ds := sp.s.Format(dateLayout)
 			if isTA {
@@ -1264,9 +1415,14 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 			st.Blocks = append(st.Blocks, Block{
 				ID: newID(), Date: ds, Start: sp.s.Format(localLayout), End: sp.e.Format(localLayout),
 				Kind: "task", TaskID: t.ID, Bucket: school, Title: t.Title, Load: max(1, t.CognitiveLoad),
-				Quiet: isQuietAt(st.Rules, sp.s), Status: "planned",
+				Quiet: schedQuietMid(st.Rules, sp.s, sp.e), Status: "planned",
 			})
 			rem -= got
+			if got < chunk {
+				// Partial fit: retry the remainder next (TS unshifts c-dur).
+				chunks = append([]int{chunk - got}, chunks[ci+1:]...)
+				ci = -1
+			}
 		}
 		if rt.mustToday && rem > 0 {
 			softSlots := freeGapsOpt(st.Rules, days[0], st.Events, st.Blocks, now, true)
@@ -1314,7 +1470,7 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 				st.Blocks = append(st.Blocks, Block{
 					ID: newID(), Date: todayStr, Start: s.Format(localLayout), End: e.Format(localLayout),
 					Kind: "task", TaskID: t.ID, Bucket: school, Title: t.Title, Load: max(1, t.CognitiveLoad),
-					Quiet: isQuietAt(st.Rules, s), Status: "planned",
+					Quiet: schedQuietMid(st.Rules, s, e), Status: "planned",
 				})
 				rem -= use
 			}
@@ -1326,11 +1482,11 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 		}
 	}
 
-	// 2. Place remaining weekly Tier 2 bucket hours.
-	aimeTier1WeekMin := 0
+	// 2. Place remaining weekly Tier 2 bucket hours, per distinct ISO week in the horizon.
+	// Remaining per week = target - (logged if week==current week) - lockedBucketWeek[key|week]
+	// (- tier1 AIME minutes that week). Next-week locks never subtract from this week.
+	aimeTier1ByWeek := map[string]int{}
 	curWeek := isoWeek(now)
-	horStart := at(days[0], 0)
-	horEnd := at(days[len(days)-1], 24*60)
 	for _, blk := range st.Blocks {
 		if blk.DeletedAt > 0 || blk.Status == "missed" || blk.Bucket == "AIME" || blk.TaskID == "" {
 			continue
@@ -1346,8 +1502,26 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 		if err != nil {
 			continue
 		}
-		if isoWeek(bs) == curWeek || (!bs.Before(horStart) && bs.Before(horEnd)) {
-			aimeTier1WeekMin += minutesOf(blk, loc)
+		aimeTier1ByWeek[isoWeek(bs)] += minutesOf(blk, loc)
+	}
+	// Distinct ISO weeks in horizon order, with their day-index ranges.
+	type weekRange struct {
+		wk     string
+		lo, hi int
+		dayIdx []int
+	}
+	weekRanges := []weekRange{}
+	{
+		idxByWeek := map[string]int{}
+		for i, d := range days {
+			wk := isoWeek(d)
+			if pos, ok := idxByWeek[wk]; ok {
+				weekRanges[pos].hi = i
+				weekRanges[pos].dayIdx = append(weekRanges[pos].dayIdx, i)
+			} else {
+				idxByWeek[wk] = len(weekRanges)
+				weekRanges = append(weekRanges, weekRange{wk: wk, lo: i, hi: i, dayIdx: []int{i}})
+			}
 		}
 	}
 	thuShared := slices.Contains(st.Rules.GoalDays["PHYSICS"], 4) && slices.Contains(st.Rules.GoalDays["RESEARCH"], 4)
@@ -1379,69 +1553,82 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 		}
 	}
 	goalDayMin := map[string]int{}
-	goalRem := make([]int, len(st.Buckets))
-	for bi, b := range st.Buckets {
-		if b.Key == school || b.TargetHours <= 0 {
-			continue
-		}
-		rem := int(b.TargetHours*60) - int(b.LoggedMinutes) - lockedBucketMin[b.Key]
-		if b.Key == "AIME" {
-			rem -= aimeTier1WeekMin
-		}
-		if rem > 0 {
-			goalRem[bi] = rem
+	// Per-week remaining per bucket: goalRemWeek[weekIdx][bucketIdx].
+	goalRemWeek := make([][]int, len(weekRanges))
+	for wi, wr := range weekRanges {
+		goalRemWeek[wi] = make([]int, len(st.Buckets))
+		for bi, b := range st.Buckets {
+			if b.Key == school || b.TargetHours <= 0 {
+				continue
+			}
+			target := int(math.Round(b.TargetHours*60/5) * 5)
+			rem := target - lockedBucketWeek[b.Key+"|"+wr.wk]
+			if wr.wk == curWeek && b.Week == curWeek {
+				rem -= int(b.LoggedMinutes)
+			}
+			if b.Key == "AIME" {
+				rem -= aimeTier1ByWeek[wr.wk]
+			}
+			if rem > 0 {
+				goalRemWeek[wi][bi] = rem
+			}
 		}
 	}
 	for pass := 1; pass <= 2; pass++ {
-		for bi, b := range st.Buckets {
-			rem := goalRem[bi]
-			for rem >= minBlock {
-				chunk := min(rem, blockMin)
-				var sp span
-				var ok bool
-				thuFilter := func(i int) bool {
-					if pass == 1 && thuShared && isoDOW(days[i]) == 4 && (b.Key == "PHYSICS" || b.Key == "RESEARCH") {
-						ds := days[i].Format(dateLayout)
-						return goalDayMin[b.Key+"|"+ds]+chunk <= thuDayCap[ds]
+		for wi, wr := range weekRanges {
+			_ = wr
+			for bi, b := range st.Buckets {
+				rem := goalRemWeek[wi][bi]
+				for rem >= minBlock {
+					chunk := min(rem, blockMin)
+					var sp span
+					var ok bool
+					thuFilter := func(i int) bool {
+						if pass == 1 && thuShared && isoDOW(days[i]) == 4 && (b.Key == "PHYSICS" || b.Key == "RESEARCH") {
+							ds := days[i].Format(dateLayout)
+							return goalDayMin[b.Key+"|"+ds]+chunk <= thuDayCap[ds]
+						}
+						return true
 					}
-					return true
-				}
-				if b.Key == "AIME" {
-					sp, ok = takeGoalFiltered(b.Key, chunk, func(i int) bool {
-						return aimeGapOk(days[i].Format(dateLayout), aimeDaysUsed, 2)
-					})
-					if !ok {
+					// Restrict placement to days in this ISO week.
+					inWeek := func(i int) bool { return isoWeek(days[i]) == wr.wk }
+					if b.Key == "AIME" {
 						sp, ok = takeGoalFiltered(b.Key, chunk, func(i int) bool {
-							return aimeGapOk(days[i].Format(dateLayout), aimeDaysUsed, 1)
+							return inWeek(i) && aimeGapOk(days[i].Format(dateLayout), aimeDaysUsed, 2)
 						})
+						if !ok {
+							sp, ok = takeGoalFiltered(b.Key, chunk, func(i int) bool {
+								return inWeek(i) && aimeGapOk(days[i].Format(dateLayout), aimeDaysUsed, 1)
+							})
+						}
+					} else {
+						sp, ok = takeGoalFiltered(b.Key, chunk, func(i int) bool { return inWeek(i) && thuFilter(i) })
 					}
-				} else {
-					sp, ok = takeGoalFiltered(b.Key, chunk, thuFilter)
+					if !ok {
+						break
+					}
+					ds := sp.s.Format(dateLayout)
+					if b.Key == "AIME" {
+						aimeDaysUsed[ds] = true
+					}
+					got := int(sp.e.Sub(sp.s).Minutes())
+					goalDayMin[b.Key+"|"+ds] += got
+					wdStr := fmt.Sprintf("%d", isoDOW(sp.s))
+					focusHint := strings.ToLower(st.Rules.DayFocus[wdStr])
+					blockTitle := b.Name
+					if b.Key == "AIME" && strings.Contains(focusHint, "review") {
+						blockTitle = "AIME Review"
+					} else if b.Key == "RESEARCH" && strings.Contains(focusHint, "project") {
+						blockTitle = "Synopsys Project"
+					}
+					st.Blocks = append(st.Blocks, Block{
+						ID: newID(), Date: ds, Start: sp.s.Format(localLayout), End: sp.e.Format(localLayout),
+						Kind: "bucket", Bucket: b.Key, Title: blockTitle, Load: max(1, b.Load), Quiet: schedQuietMid(st.Rules, sp.s, sp.e), Status: "planned",
+					})
+					rem -= got
 				}
-				if !ok {
-					break
-				}
-				ds := sp.s.Format(dateLayout)
-				if b.Key == "AIME" {
-					aimeDaysUsed[ds] = true
-				}
-				got := int(sp.e.Sub(sp.s).Minutes())
-				goalDayMin[b.Key+"|"+ds] += got
-				wdStr := fmt.Sprintf("%d", isoDOW(sp.s))
-				focusHint := strings.ToLower(st.Rules.DayFocus[wdStr])
-				blockTitle := b.Name
-				if b.Key == "AIME" && strings.Contains(focusHint, "review") {
-					blockTitle = "AIME Review"
-				} else if b.Key == "RESEARCH" && strings.Contains(focusHint, "project") {
-					blockTitle = "Synopsys Project"
-				}
-				st.Blocks = append(st.Blocks, Block{
-					ID: newID(), Date: ds, Start: sp.s.Format(localLayout), End: sp.e.Format(localLayout),
-					Kind: "bucket", Bucket: b.Key, Title: blockTitle, Load: max(1, b.Load), Quiet: isQuietAt(st.Rules, sp.s), Status: "planned",
-				})
-				rem -= got
+				goalRemWeek[wi][bi] = rem
 			}
-			goalRem[bi] = rem
 		}
 	}
 
@@ -1450,7 +1637,8 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 		if f.ReviewMin <= 0 {
 			continue
 		}
-		rem := f.ReviewMin - lockedReviewMin[f.Course]
+		// Current-week review remaining: locked planned + done review minutes this ISO week.
+		rem := f.ReviewMin - lockedReviewWeek[f.Course+"|"+curWeek]
 		for rem >= minBlock {
 			chunk := min(rem, blockMin)
 			sp, ok := takeIn(0, 6, chunk, time.Time{}, true)
@@ -1460,13 +1648,16 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 			got := int(sp.e.Sub(sp.s).Minutes())
 			st.Blocks = append(st.Blocks, Block{
 				ID: newID(), Date: sp.s.Format(dateLayout), Start: sp.s.Format(localLayout), End: sp.e.Format(localLayout),
-				Kind: "bucket", Bucket: school, Title: "Review: " + f.Course, Load: 4, Quiet: isQuietAt(st.Rules, sp.s), Status: "planned",
+				Kind: "bucket", Bucket: school, Title: "Review: " + f.Course, Load: 4, Quiet: schedQuietMid(st.Rules, sp.s, sp.e), Status: "planned",
 			})
 			rem -= got
 		}
 	}
 
 	sort.Slice(st.Blocks, func(i, j int) bool { return st.Blocks[i].Start < st.Blocks[j].Start })
+	if atRisk == nil {
+		atRisk = []AtRisk{}
+	}
 	st.Meta.AtRisk = atRisk
 	st.Meta.NeedsReplan = true // the page plans again with the full rules when it next opens
 }
@@ -1480,10 +1671,10 @@ func hasHabitBlock(blocks []Block, id, date string) bool {
 	return false
 }
 
-var aimeWordRE = regexp.MustCompile(`\baime\d*\b`)
+var aimeWordRE = regexp.MustCompile(`(?i)\baime\b`)
 
 func isThinkAcademyOrAIME(bucket, course, title string) bool {
-	if strings.EqualFold(strings.TrimSpace(bucket), "AIME") {
+	if strings.EqualFold(strings.TrimSpace(bucket), "AIME") || strings.EqualFold(strings.TrimSpace(course), "AIME") {
 		return true
 	}
 	combined := strings.ToLower(course + " " + title)
@@ -1527,17 +1718,43 @@ func isoDOW(d time.Time) int {
 	return wd
 }
 
-var doTodayRE = regexp.MustCompile(`(?i)\b(?:need to do(?: it| this)? today|have to do(?: it| this)? today|must do(?: it| this)? today|do(?: it| this)? today|due today)\b`)
+var doTodayRE = regexp.MustCompile(`(?i)\b(need\s+to\s+do|must\s+do|have\s+to\s+do|do\s+(?:this|it)|finish)\s+(?:this\s+|it\s+)?(?:today|tonight)\b`)
 
 func isDoTodayTask(t Task, now time.Time, loc *time.Location) bool {
-	if t.DoToday {
-		return true
-	}
+	// Mirror web schedule.ts isDoTodayTask exactly (incl. do_today_date expiry).
+	todayStr := now.Format(dateLayout)
+	// Phrased "need to do today" always counts, even for future-due tasks.
 	if doTodayRE.MatchString(t.Title + " " + t.Description) {
 		return true
 	}
-	if due, err := parseLocal(t.DueAt, loc); err == nil && sameDay(due, now) {
-		return true
+	if t.DueAt != "" {
+		due, err := parseLocal(t.DueAt, loc)
+		if err != nil {
+			return t.DoToday
+		}
+		dueDay := due.Format(dateLayout)
+		if dueDay < todayStr {
+			return true // overdue
+		}
+		if dueDay == todayStr {
+			return t.Priority != "low"
+		}
+		// Future due date: a stale DATED pin must not force today; an undated
+		// legacy pin, or a pin dated today, still counts.
+		if t.DoToday && t.DoTodayDate != "" && t.DoTodayDate < todayStr {
+			return false
+		}
+		if t.DoToday && t.DoTodayDate == todayStr {
+			return true
+		}
+		if t.DoToday && t.DoTodayDate == "" {
+			return true
+		}
+		return false
 	}
-	return false
+	// Undated pin expires once its pin date is in the past.
+	if t.DoTodayDate != "" && t.DoTodayDate < todayStr {
+		return false
+	}
+	return t.DoToday
 }

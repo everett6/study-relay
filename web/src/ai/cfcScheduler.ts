@@ -91,7 +91,10 @@ const DAY_MS = 86400000;
 export function timespans(ts: number[]): number[] {
   return ts.map((t, i) => {
     if (!Number.isFinite(t) || !Number.isFinite(ts[i - 1])) return 1;
-    return i === 0 ? 1 : Math.min(7, Math.max(0.01, Math.abs(t - ts[i - 1]) / DAY_MS));
+    if (i === 0) return 1;
+    // Out-of-order / past timestamps are not a positive forward interval: clamp to the minimum.
+    const dt = (t - ts[i - 1]) / DAY_MS;
+    return dt <= 0 ? 0.01 : Math.min(7, Math.max(0.01, dt));
   });
 }
 
@@ -186,6 +189,8 @@ export class CfCScheduler {
   /** One online update (a few Adam steps on the most recent window). Returns the last loss. */
   trainStep(seq: CfCStep[], steps = 3, window = 16): number {
     const s = seq.slice(-window);
+    // Nothing to learn from: don't advance Adam step/updates on an all-undefined target set.
+    if (!s.some((x) => x.y !== undefined)) return this.lastLoss ?? 0;
     let loss = NaN;
     for (let k = 0; k < steps; k++) {
       const r = this.lossAndGrad(s);
@@ -236,8 +241,9 @@ export class CfCScheduler {
         this._prefix = { h, lastT: tail.length ? tail[tail.length - 1].t : 0, n: tail.length, step: this.step };
       }
       const atMs = at?.getTime?.();
-      const dt = tail.length && Number.isFinite(atMs) && Number.isFinite(this._prefix.lastT)
-        ? Math.min(7, Math.max(0.01, Math.abs(atMs - this._prefix.lastT) / DAY_MS)) : 1;
+      const dtDays = tail.length && Number.isFinite(atMs) && Number.isFinite(this._prefix.lastT)
+        ? (atMs - this._prefix.lastT) / DAY_MS : 1;
+      const dt = dtDays <= 0 ? 0.01 : Math.min(7, Math.max(0.01, dtDays));
       const safeX = Array.from({ length: N_IN }, (_, i) => {
         const v = x?.[i];
         return typeof v === "number" && Number.isFinite(v) ? v : 0;
@@ -288,15 +294,17 @@ export class CfCScheduler {
       net.step = s.step != null && Number.isFinite(s.step) && s.step >= 0 ? Math.floor(s.step) : 0;
       net.updates = s.updates != null && Number.isFinite(s.updates) && s.updates >= 0 ? Math.floor(s.updates) : 0;
       net.lastLoss = s.last_loss != null && Number.isFinite(s.last_loss) ? s.last_loss : null;
-      // History is only usable when every step is well-formed; drop it wholesale on any mismatch
-      // rather than feeding NaN features into training/prediction.
+      // Keep every well-formed entry; drop only the malformed ones (never NaN features).
       if (Array.isArray(s.history)) {
-        const ok = s.history.every((h) => !!h && Number.isFinite(h.t)
+        net.history = s.history.filter((h) => !!h && Number.isFinite(h.t)
           && Array.isArray(h.x) && h.x.length === N_IN && h.x.every((v) => typeof v === "number" && Number.isFinite(v))
-          && (h.y === undefined || (typeof h.y === "number" && Number.isFinite(h.y))));
-        net.history = ok
-          ? s.history.slice(-64).map((h) => ({ t: h.t, x: [...h.x], ...(h.y !== undefined ? { y: h.y } : {}), ...(typeof h.key === "string" ? { key: h.key } : {}) }))
-          : [];
+          && (h.y === undefined || (typeof h.y === "number" && Number.isFinite(h.y))))
+          .slice(-64).map((h) => ({ t: h.t, x: [...h.x], ...(h.y !== undefined ? { y: h.y } : {}), ...(typeof h.key === "string" ? { key: h.key } : {}) }));
+      }
+      // Clamp restored time constants into the sane range training enforces.
+      for (let j = 0; j < net.H; j++) {
+        const i = net.L.logTau + j;
+        net.params[i] = Math.min(3, Math.max(-5, finite(net.params[i])));
       }
     }
     return net;

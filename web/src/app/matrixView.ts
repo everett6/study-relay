@@ -135,10 +135,22 @@ export function detachMatrixKeyboard(): void {
 
 function isSheetOrModalOpen(): boolean {
   try {
-    return typeof document !== "undefined" && !!document.querySelector?.(".sheet, [role='dialog'][aria-modal='true']");
+    return typeof document !== "undefined" && !!document.querySelector?.(".sheet, .focus, .voice, [role='dialog'][aria-modal='true']");
   } catch {
     return false;
   }
+}
+
+/** Uniform SVG px->viewBox-unit scale. Prefer the CTM (accounts for
+ *  preserveAspectRatio letterboxing + any viewBox pan/zoom); fall back to a
+ *  uniform meet scale (max of per-axis scales) so drags never drift. */
+export function svgUniformScale(svgEl: SVGSVGElement, viewW: number, viewH: number): number {
+  try {
+    const ctm = typeof svgEl.getScreenCTM === "function" ? svgEl.getScreenCTM() : null;
+    if (ctm && Number.isFinite(ctm.a) && ctm.a > 0) return 1 / ctm.a;
+  } catch { /* fall through to rect math */ }
+  const rect = svgEl.getBoundingClientRect();
+  return Math.max(viewW / Math.max(1, rect.width), viewH / Math.max(1, rect.height));
 }
 
 function onMatrixKeydown(ev: KeyboardEvent): void {
@@ -294,17 +306,22 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
     selectedTaskId = allRanked[0].task.id;
   }
 
-  // Filter pipeline
-  const qLower = searchQuery.trim().toLowerCase();
-  const filtered = allRanked.filter((r) => {
-    if (courseFilter && (r.task.course || "Personal") !== courseFilter) return false;
-    if (kindFilter && r.kind !== kindFilter) return false;
-    if (qLower) {
-      const hay = `${r.task.title} ${r.task.course} ${EFFORT_IMPACT[r.kind]}`.toLowerCase();
-      if (!hay.includes(qLower)) return false;
-    }
-    return true;
-  });
+  // Filter pipeline (mutable so the search box can re-filter in place
+  // without a full deps.render() that would destroy the focused input).
+  let filtered: TaskRank[] = [];
+  const refilter = () => {
+    const qLower = searchQuery.trim().toLowerCase();
+    filtered = allRanked.filter((r) => {
+      if (courseFilter && (r.task.course || "Personal") !== courseFilter) return false;
+      if (kindFilter && r.kind !== kindFilter) return false;
+      if (qLower) {
+        const hay = `${r.task.title} ${r.task.course} ${EFFORT_IMPACT[r.kind]}`.toLowerCase();
+        if (!hay.includes(qLower)) return false;
+      }
+      return true;
+    });
+  };
+  refilter();
 
   const courses = [...new Set(allRanked.map((r) => r.task.course || "Personal"))].sort();
 
@@ -356,9 +373,24 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
     placeholder: "Filter matrix by task or course…",
     "aria-label": "Filter priority matrix",
   }) as HTMLInputElement;
+  // Forward-declared so the search handler (defined before the grid/scatter
+  // renderers below) can re-render just the results area in place. main.ts's
+  // render() aborts while an input inside #view is focused, so a full render
+  // would freeze typing; swapping only the host keeps focus/cursor intact.
+  let resultsHost: HTMLElement | null = null;
+  let renderGridFn: (() => HTMLElement) | null = null;
+  let renderScatterFn: (() => HTMLElement) | null = null;
+  const rerenderResultsInPlace = () => {
+    refilter();
+    if (!resultsHost) { deps.render(); return; }
+    const fresh = viewMode === "scatter" ? renderScatterFn?.() : renderGridFn?.();
+    if (fresh) resultsHost.replaceChildren(fresh);
+    else deps.render();
+  };
+
   searchInput.addEventListener("input", () => {
     searchQuery = searchInput.value;
-    deps.render();
+    rerenderResultsInPlace();
   });
 
   const modeSeg = h(
@@ -573,7 +605,7 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
               class: `mx-course-load-seg tone-${deps.courseColor(row.course)}`,
               style: `width:${pct}%`,
               title: `${row.course}: ${deps.fmtMins(Math.round(row.minutes / 5) * 5) || "0m"} (${row.count}) — ${parts}`,
-            }, h("span", { class: "mx-course-load-label" }, `${row.course} ${deps.fmtMins(Math.round(row.minutes / 5) * 5) || "0m"}`));
+            }, h("span", { class: "mx-course-load-label sr-only" }, `${row.course} ${deps.fmtMins(Math.round(row.minutes / 5) * 5) || "0m"}`));
           }),
         ),
         h("div", { class: "mx-course-load-legend" },
@@ -869,7 +901,11 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
                             deps.render();
                           },
                           onkeydown: (e: KeyboardEvent) => {
-                            if (e.key === "Enter") { selectedTaskId = r.task.id; deps.render(); }
+                            // Ignore Enter bubbling from a child button/input:
+                            // only the qchip itself (or a non-interactive child) selects.
+                            const t = e.target as HTMLElement | null;
+                            if (t && t !== e.currentTarget && t.closest?.("button, input, select, textarea, a[href], [role='button']")) return;
+                            if (e.key === "Enter") { e.preventDefault(); selectedTaskId = r.task.id; deps.render(); }
                           },
                         },
                         h(
@@ -953,7 +989,12 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
             ev.preventDefault();
             quadBox.classList.add("is-drop-target");
           });
-          quadBox.addEventListener("dragleave", () => quadBox.classList.remove("is-drop-target"));
+          quadBox.addEventListener("dragleave", (ev) => {
+            // dragleave fires when entering a child; only clear when truly leaving.
+            const rt = (ev as DragEvent).relatedTarget as Node | null;
+            if (rt && quadBox.contains(rt)) return;
+            quadBox.classList.remove("is-drop-target");
+          });
           quadBox.addEventListener("drop", (ev) => {
             ev.preventDefault();
             quadBox.classList.remove("is-drop-target");
@@ -1061,9 +1102,9 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
         if (ev.isPrimary === false || (ev.button !== undefined && ev.button !== 0)) return;
         ev.preventDefault();
         ev.stopPropagation();
-        const rect = scatterSvg.getBoundingClientRect();
-        const sx = SCATTER_W / Math.max(1, rect.width);
-        const sy = SCATTER_H / Math.max(1, rect.height);
+        const scale = svgUniformScale(scatterSvg, SCATTER_W, SCATTER_H);
+        const sx = scale;
+        const sy = scale;
         const origX = cx;
         const origY = cy;
         const startPX = ev.clientX;
@@ -1227,6 +1268,9 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
       )
     : null;
 
+  renderGridFn = renderGrid;
+  renderScatterFn = renderScatterMap;
+
   const rootEl = h(
     "section",
     { class: "card matrix-card", style: "--i:1" },
@@ -1238,7 +1282,7 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
     tunerPanel,
     batchBar,
     h("div", { class: "mx-main-layout" },
-      viewMode === "scatter" ? renderScatterMap() : renderGrid(),
+      (resultsHost = h("div", { class: "mx-results-host" }, viewMode === "scatter" ? renderScatterMap() : renderGrid())),
       renderInspector(),
     ),
     top3Strip,
