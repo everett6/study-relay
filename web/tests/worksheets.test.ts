@@ -26,6 +26,7 @@ const mockLocalStorage = {
 Object.defineProperty(global, "localStorage", {
   value: mockLocalStorage,
   writable: true,
+  configurable: true, // lets tests hide it (Node 22 has no built-in localStorage)
 });
 
 // Mock document for downloadWorksheetFile
