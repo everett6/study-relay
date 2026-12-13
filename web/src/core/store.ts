@@ -6,6 +6,16 @@ import { fmtLocal } from "./time";
 import { defaultState, type BrowserUsage, type BrowserUsageDay, type ClassNoteNode, type State, type Subtimer, type SubtimerStatus } from "./types";
 
 const DB = "study-relay", STORE = "kv";
+// IDB is only a best-effort cache: a request that never completes (wedged
+// upgrade, hung private-mode IDB) must not wedge load()/sync. Race every
+// await against a timeout and fail soft to "no cache".
+const IDB_TIMEOUT_MS = 3000;
+function withTimeout<T>(p: Promise<T>, fallback: T): Promise<T> {
+  return new Promise((res) => {
+    const t = setTimeout(() => res(fallback), IDB_TIMEOUT_MS);
+    p.then((v) => { clearTimeout(t); res(v); }, () => { clearTimeout(t); res(fallback); });
+  });
+}
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 
@@ -13,62 +23,75 @@ function idb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
   if (!dbPromise) {
     dbPromise = new Promise((res) => {
-      const req = indexedDB.open(DB, 1);
+      let req: IDBOpenDBRequest;
+      try { req = indexedDB.open(DB, 1); } catch { dbPromise = null; res(null); return; }
       req.onupgradeneeded = () => {
         if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE);
+      };
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        dbPromise = null; // still pending after the timeout: drop the cache so the next attempt retries
+        res(null);
+      }, IDB_TIMEOUT_MS);
+      const settle = (db: IDBDatabase | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!db) dbPromise = null;
+        res(db);
       };
       req.onsuccess = () => {
         const db = req.result;
         // Another connection is upgrading the schema: close ours so the upgrade is not blocked.
         db.onversionchange = () => { db.close(); dbPromise = null; };
-        res(db);
+        settle(db);
       };
-      req.onerror = () => { dbPromise = null; res(null); };
+      req.onerror = () => settle(null);
       // Another tab holds an older connection open: don't hang forever waiting for the upgrade.
-      req.onblocked = () => { dbPromise = null; res(null); };
+      req.onblocked = () => settle(null);
     });
   }
   return dbPromise;
 }
 
 export async function kvGet<T>(key: string): Promise<T | undefined> {
-  const db = await idb();
-  // IndexedDB exists but could not be opened (blocked/failed): that is NOT an
-  // empty local copy — surface it so load() can mark the copy unreadable and
-  // refuse to pull/rebase over it. Headless environments (no indexedDB at all,
-  // e.g. Node/vitest) keep returning undefined cleanly.
-  if (!db) {
-    if (typeof indexedDB !== "undefined") throw new Error("IndexedDB unavailable (blocked or failed to open)");
-    return undefined;
-  }
-  return new Promise((res, rej) => {
-    let r: IDBRequest;
-    try { r = db.transaction(STORE).objectStore(STORE).get(key); }
-    catch (e) { rej(e instanceof Error ? e : new Error(String(e))); return; }
-    r.onsuccess = () => res(r.result as T);
-    // A read error is not "missing": surface it so callers don't mistake a broken
-    // local copy for an empty one and overwrite the server document.
-    r.onerror = () => rej(r.error ?? new Error("IndexedDB read failed"));
-  });
+  // Best-effort cache only: any IDB failure (private browsing, quota, blocked
+  // upgrade, ITP) reads as "nothing cached" — load() then pulls from the relay,
+  // which is the source of truth. Never throws into sync.
+  try {
+    const db = await idb();
+    if (!db) return undefined;
+    return await withTimeout(new Promise<T | undefined>((res) => {
+      let r: IDBRequest;
+      try { r = db.transaction(STORE).objectStore(STORE).get(key); } catch { res(undefined); return; }
+      r.onsuccess = () => res(r.result as T);
+      r.onerror = () => res(undefined);
+    }), undefined);
+  } catch { return undefined; }
 }
 
 export async function kvSet(key: string, value: unknown): Promise<void> {
+  // Fail-soft like kvGet: a failed cache write must never freeze live sync.
+  // Callers that care (persistKv) observe the rejection to set cacheUnavailable;
+  // load()/clearLocalSession() simply catch-and-ignore.
   const db = await idb();
   if (!db) {
-    // Same contract as kvGet: with IndexedDB present a null handle means the
-    // write did NOT happen — throw so persistKv can surface it (mark the local
-    // copy unreadable) instead of silently pretending the save succeeded.
-    if (typeof indexedDB !== "undefined") throw new Error("IndexedDB unavailable (blocked or failed to open)");
-    return;
+    if (typeof indexedDB !== "undefined") throw new Error("IndexedDB unavailable");
+    return; // headless (no IDB at all): clean no-op, as before
   }
-  await new Promise<void>((res, rej) => {
+  // Sentinel fallback: the write promise resolves `true` on success, so a
+  // timeout (false) is unambiguous — never reject a successful write.
+  const done = await withTimeout(new Promise<boolean>((res, rej) => {
     let tx: IDBTransaction;
     try { tx = db.transaction(STORE, "readwrite"); } catch (e) { rej(e); return; }
     tx.objectStore(STORE).put(value, key);
-    tx.oncomplete = () => res();
+    tx.oncomplete = () => res(true);
     tx.onerror = () => rej(tx.error ?? new Error("IndexedDB write failed"));
     tx.onabort = () => rej(tx.error ?? new Error("IndexedDB write aborted"));
-  });
+  }), false);
+  if (!done) throw new Error("IndexedDB write timed out");
 }
 
 /** The relay answered and said no (as opposed to not being reachable). */
@@ -76,7 +99,7 @@ export class RelayError extends Error {}
 const failed = (status: number, msg: string): Error => (status < 500 ? new RelayError(msg) : new Error(msg));
 
 export type Mutation = (s: State) => void;
-export type SyncStatus = "offline" | "syncing" | "synced" | "error" | "unreadable";
+export type SyncStatus = "offline" | "syncing" | "synced" | "error";
 
 export interface Transport {
   /** `since` is the version already held: when nothing changed the relay may leave the state out. */
@@ -93,12 +116,12 @@ export function httpTransport(base = ""): Transport {
   };
   return {
     async get(since) {
-      const r = await fetch(`${base}/api/sync${since === undefined ? "" : `?since=${since}`}`, { headers: headers() });
+      const r = await fetch(`${base}/api/sync${since === undefined ? "" : `?since=${since}`}`, { headers: headers(), credentials: "same-origin" });
       if (!r.ok) throw failed(r.status, `sync ${r.status}`);
       return r.json();
     },
     async put(baseVersion, state) {
-      const r = await fetch(`${base}/api/sync`, { method: "POST", headers: headers(), body: JSON.stringify({ base_version: baseVersion, state }) });
+      const r = await fetch(`${base}/api/sync`, { method: "POST", headers: headers(), credentials: "same-origin", body: JSON.stringify({ base_version: baseVersion, state }) });
       const j = await r.json().catch(() => null);
       if (r.status === 409 && j) return { ok: false, version: j.version, state: j.state };
       if (!r.ok || !j) throw failed(r.status, j?.error ?? `sync ${r.status}`);
@@ -428,7 +451,11 @@ export class Store {
   private flushing: Promise<void> | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private onVisibility = () => { if (typeof document !== "undefined" && !document.hidden) void this.pull(); };
-  private persistError = "";
+  /** IDB cache read/write failed at some point (private browsing, quota, blocked
+   *  upgrade): the relay remains the source of truth and sync keeps running.
+   *  Warning flag only — never blocks pull/update/flush. Cleared when a later
+   *  cache write succeeds again. */
+  cacheUnavailable = false;
   /** Best-effort cross-tab guard: other tabs announce IDB writes so this tab pulls instead of
    *  blindly overwriting newer IDB state. Unsupported environments simply skip it. */
   private channel: BroadcastChannel | null = null;
@@ -450,19 +477,6 @@ export class Store {
   /** True after clearLocalSession() until the next load(): pull/flush/save are
    *  inert, so nothing re-persists the cleared document locally or remotely. */
   private detached = false;
-  /** The IndexedDB copy could not be read/written (see kvGet/kvSet): status is
-   *  "unreadable" and pull/flush/rebase refuse to overwrite local state until a
-   *  later load() succeeds. Never set in headless runs without IndexedDB. */
-  private localUnreadable = false;
-
-  private markUnreadable(msg: string): void {
-    this.localUnreadable = true;
-    this.persistError = msg;
-    this.lastError = msg;
-    this.status = "unreadable";
-    this.emit();
-  }
-
   get hasSynced(): boolean {
     return this.syncedOnce;
   }
@@ -497,7 +511,7 @@ export class Store {
     // load() before pull()): reopen the channel and read IDB again below.
     this.generation++;
     this.detached = false;
-    this.localUnreadable = false;
+    this.cacheUnavailable = false;
     // Reset session bookkeeping so a second load() (boot + sign-in, retry after
     // a failed sign-in) cannot append duplicate restored placeholders or replay
     // stale mutations from the previous session.
@@ -507,7 +521,7 @@ export class Store {
     this.putSent = 0;
     this.unsent = false;
     this.offline = null;
-    if (this.status === "unreadable") this.status = "offline";
+    this.status = "offline";
     if (this.persist) {
       let saved: { version: number; state: State; unsent?: boolean; pendingCount?: number; put_sent?: number; put_id?: string } | undefined;
       let kept: State | null = null;
@@ -515,11 +529,10 @@ export class Store {
         saved = await kvGet<{ version: number; state: State; unsent?: boolean; pendingCount?: number; put_sent?: number; put_id?: string }>("doc");
         kept = (await kvGet<State | null>("unsent")) ?? null;
       } catch (e) {
-        // A broken/blocked IDB is not an empty store: surface "unreadable" and
-        // refuse to pull/rebase over whatever might still be in there.
-        this.markUnreadable(`Local copy unreadable: ${String(e)}`);
-        this.openChannel();
-        return;
+        // IDB read failed (kvGet is fail-soft, so this is belt-and-braces):
+        // keep going with no cached doc — pull() below fetches the relay copy.
+        this.cacheUnavailable = true;
+        console.warn("store: local cache unavailable, syncing from relay", e);
       }
       if (saved) { this.state = normalize(saved.state); this.version = saved.version; this.revision++; if (saved.version > 0) this.syncedOnce = true; }
       if (kept) this.offline = normalize(kept);
@@ -563,10 +576,10 @@ export class Store {
 
   /** Apply a local edit now; it is pushed to the relay in the background. */
   update(fn: Mutation): void {
-    // Signed out (detached) or local copy unreadable: edits must not mutate the
-    // blank/next session's state, queue pending, or broadcast — they would leak
-    // into the next session's flush. load() re-arms.
-    if (this.detached || this.localUnreadable) return;
+    // Signed out (detached): edits must not mutate the blank/next session's
+    // state, queue pending, or broadcast — they would leak into the next
+    // session's flush. load() re-arms. (A broken IDB cache never blocks edits.)
+    if (this.detached) return;
     const m: Mutation = (st) => { fn(st); this.afterMutate?.(st); };
     m(this.state);
     this.revision++;
@@ -578,7 +591,7 @@ export class Store {
 
   /** Replace the whole document (used by undo / offline settlement). Pushed to the relay like any other edit. */
   replace(next: State): void {
-    if (this.detached || this.localUnreadable) return; // see update()
+    if (this.detached) return; // see update()
     const m: Mutation = (st) => {
       const liveBrowserUsage = st.browser_usage;
       for (const key of Object.keys(st) as (keyof State)[]) delete (st as unknown as Record<string, unknown>)[key];
@@ -602,22 +615,13 @@ export class Store {
   private persistKv(key: string, value: unknown): void {
     if (!this.persist || this.detached) return;
     void kvSet(key, value).then(() => {
-      // Recovery: a write that succeeds again clears a latched "unreadable"
-      // (e.g. transient quota/private-mode errors) so sync can resume without
-      // a manual reload. Only the persist latch clears; status follows.
-      if (this.localUnreadable && !this.detached) {
-        this.localUnreadable = false;
-        this.persistError = "";
-        if (this.status === "unreadable") this.status = this.pending.length ? "offline" : "synced";
-        this.emit();
-      }
+      if (this.cacheUnavailable && !this.detached) { this.cacheUnavailable = false; this.emit(); }
     }).catch((e) => {
       if (this.detached) return; // signed out meanwhile: nothing to surface into the blank session
-      // Surface persistence failures instead of swallowing them: the local copy
-      // may be stale/unwritable, so mark it unreadable — pull/flush then refuse
-      // to overwrite it (and the UI can show the status) until a load() works.
-      const msg = `Local copy unreadable: ${String(e)}`;
-      if (this.persistError !== msg || this.status !== "unreadable") this.markUnreadable(msg);
+      // Fail soft: IDB is only a best-effort offline cache. Flag it and warn,
+      // but never freeze live sync — the relay is the source of truth.
+      if (!this.cacheUnavailable) console.warn("store: local cache write failed, continuing without it", e);
+      this.cacheUnavailable = true;
     });
   }
 
@@ -641,7 +645,7 @@ export class Store {
       try { this.channel.close(); } catch { /* best-effort */ }
       this.channel = null;
     }
-    this.persistError = "";
+    this.cacheUnavailable = false;
     this.pending = [];
     this.tried.clear();
     this.restoredCount = 0;
@@ -672,7 +676,7 @@ export class Store {
 
   /** Move to a newer relay copy and put the edits it doesn't have back on top. */
   private rebase(r: { version: number; state: State }): void {
-    if (this.detached || this.localUnreadable) return; // never overwrite a cleared/unreadable local copy
+    if (this.detached) return; // never overwrite a cleared local copy
     const putId = r.state.meta?.put_id ?? "";
     const held = putId ? this.tried.get(putId) : undefined;
     if (held !== undefined) {
@@ -742,38 +746,34 @@ export class Store {
 
   /** Fetch the relay's document. Pending local edits are replayed on top of it. */
   async pull(): Promise<boolean> {
-    if (!this.transport || this.detached || this.localUnreadable) return false;
+    if (!this.transport || this.detached) return false;
     const gen = this.generation;
     const prevStatus = this.status;
     const prevError = this.lastError;
     try {
       await this.flushing; // never judge the relay's copy while our own save is on its way
-      if (gen !== this.generation || this.detached || this.localUnreadable) return false; // signed out / reloaded meanwhile
+      if (gen !== this.generation || this.detached) return false; // signed out / reloaded meanwhile
       this.status = "syncing";
       const before = this.version;
       const r = await this.transport.get(this.version);
-      if (gen !== this.generation || this.detached || this.localUnreadable) return false;
+      if (gen !== this.generation || this.detached) return false;
       if (this.flushing || this.version !== before) return false; // it went out meanwhile; this copy is old
       if (r.version === this.version && !this.pending.length) {
+        // Up to date. Clear any stale error (e.g. the boot-time 401 from before
+        // sign-in) so finishSignIn's auth check can't reject a valid login.
         this.status = "synced";
         this.syncedOnce = true;
-        if (prevStatus !== "synced") this.emit();
+        this.lastError = "";
+        if (prevStatus !== "synced" || prevError !== "") this.emit();
         return false;
       }
       if (r.state && r.version !== this.version) this.rebase({ version: r.version, state: r.state });
-      else if (r.version === this.version && !this.pending.length) {
-        // Nothing newer and nothing to push: restore the pre-pull status (pull set
-        // "syncing" above) so a poll never leaves the UI stuck on "syncing".
-        this.status = prevStatus === "syncing" ? "synced" : prevStatus;
-        if (prevStatus !== this.status || prevError !== this.lastError) this.emit();
-        return false;
-      }
       if (this.pending.length) await this.flush();
-      if (!this.pending.length) this.status = "synced"; // a failed flush already set offline/error
+      if (!this.pending.length) { this.status = "synced"; this.lastError = ""; } // a failed flush leaves pending edits, so this only fires on success
       this.emit();
       return true;
     } catch (e) {
-      if (gen !== this.generation || this.detached || this.localUnreadable) return false;
+      if (gen !== this.generation || this.detached) return false;
       this.status = e instanceof RelayError ? "error" : "offline";
       this.lastError = String(e);
       if (prevStatus !== this.status || prevError !== this.lastError) this.emit();
@@ -782,14 +782,14 @@ export class Store {
   }
 
   flush(): Promise<void> {
-    if (!this.transport || !this.pending.length || this.detached || this.localUnreadable) return Promise.resolve();
+    if (!this.transport || !this.pending.length || this.detached) return Promise.resolve();
     if (this.flushing) return this.flushing.then(() => this.flush());
     const gen = this.generation;
-    const stale = () => gen !== this.generation || this.detached || this.localUnreadable;
+    const stale = () => gen !== this.generation || this.detached;
     const run = (async () => {
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 4 && this.pending.length; attempt++) {
-        if (stale()) return; // session cleared/reloaded (or IDB unreadable) mid-flight: abandon silently
+        if (stale()) return; // session cleared/reloaded mid-flight: abandon silently
         const sent = this.pending.length;
         this.putSent = sent;
         const id = Math.random().toString(36).slice(2, 12);
@@ -809,9 +809,10 @@ export class Store {
             this.putSent = 0;
             this.unsent = false;
             this.status = "synced";
+            this.lastError = "";
             this.save();
           } else this.rebase(r); // someone else (MCP, another tab) wrote first
-          if (!this.pending.length) this.status = "synced";
+          if (!this.pending.length) { this.status = "synced"; this.lastError = ""; } // a failed flush leaves pending edits, so this only fires on success
         } catch (e) {
           if (stale()) return;
           lastErr = e;
@@ -825,7 +826,8 @@ export class Store {
       // Retry cap hit (e.g. repeated 409s): never leave the status stuck on "syncing".
       if (this.status === "syncing") {
         this.status = this.pending.length ? "error" : "synced";
-        if (this.pending.length && !this.lastError) this.lastError = lastErr ? String(lastErr) : "Sync did not finish; changes are saved locally and will retry.";
+        if (!this.pending.length) this.lastError = "";
+        else if (!this.lastError) this.lastError = lastErr ? String(lastErr) : "Sync did not finish; changes are saved locally and will retry.";
       }
       this.emit();
     })();
@@ -854,7 +856,7 @@ export async function api<T = unknown>(path: string, body?: unknown): Promise<T>
   const h: Record<string, string> = { "Content-Type": "application/json" };
   const t = localStorage.getItem("relay_token");
   if (t) h["X-Relay-Token"] = t;
-  const r = await fetch(path, body === undefined ? { headers: h } : { method: "POST", headers: h, body: JSON.stringify(body) });
+  const r = await fetch(path, body === undefined ? { headers: h, credentials: "same-origin" } : { method: "POST", headers: h, credentials: "same-origin", body: JSON.stringify(body) });
   const text = await r.text();
   let j: unknown = null;
   try { j = JSON.parse(text); } catch { /* not JSON */ }

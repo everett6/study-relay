@@ -775,7 +775,10 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		JSONSchema     string           `json:"json_schema"`
 		Purpose        string           `json:"purpose"` // quick | plan
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&in); err != nil || len(in.Messages) == 0 {
+	if !decodeJSON(w, r, 2<<20, &in, "messages required") {
+		return
+	}
+	if len(in.Messages) == 0 {
 		httpError(w, http.StatusBadRequest, "messages required")
 		return
 	}
@@ -1237,7 +1240,7 @@ func (s *Server) toolManageResearchMilestone(a researchArgs) (map[string]any, er
 			if len(a.DueAt) < 16 {
 				return nil, fmt.Errorf("due_at (YYYY-MM-DDTHH:MM) is required when add_deadline_event is true")
 			}
-			if _, err := time.ParseInLocation(localLayout, a.DueAt[:16], s.loc); err != nil {
+			if _, err := parseLocalInLoc(a.DueAt[:16], s.loc); err != nil {
 				return nil, fmt.Errorf("due_at must be YYYY-MM-DDTHH:MM, got %q", a.DueAt)
 			}
 		}
@@ -1273,7 +1276,7 @@ func (s *Server) toolManageResearchMilestone(a researchArgs) (map[string]any, er
 			}
 			st.Tasks = append(st.Tasks, created)
 			if a.AddDeadline && len(a.DueAt) >= 16 {
-				if dueT, err := time.ParseInLocation(localLayout, a.DueAt[:16], s.loc); err == nil {
+				if dueT, err := parseLocalInLoc(a.DueAt[:16], s.loc); err == nil {
 					st.Events = append(st.Events, Event{
 						ID:    "ev-" + s.newID(),
 						Title: "Deadline: " + title,
@@ -1444,7 +1447,7 @@ func (s *Server) toolPlanCompetitionGoal(goal, target, deadline string, assign b
 			}
 			deadlineDay := time.Time{}
 			if deadline != "" && len(deadline) >= 10 {
-				if d, err := time.ParseInLocation(dateLayout, deadline[:10], s.loc); err == nil {
+				if d, err := parseDateInLoc(deadline[:10], s.loc); err == nil {
 					deadlineDay = d
 				}
 			}

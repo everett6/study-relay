@@ -11,9 +11,11 @@ import { clear,
   parseSafeHttpUrl,
   parseSafeRelayUrl,
   sendExtMessage,
+  startLiveTimerTicker,
   svgIcon
 } from "../shared/dom";
 
+import { errorMessage } from "../shared/relayClient";
 import type { PopupStateResponse } from "../shared/types";
 
 const guardPillEl = document.getElementById("guard-pill") as HTMLElement;
@@ -36,13 +38,11 @@ let resolvedRelayUrl = "http://localhost:8000";
 let submitting = false;
 let isIncognitoTab = false;
 let liveTimerEl: HTMLSpanElement | null = null;
-let timerIntervalId: number | null = null;
+let stopLiveTimer: (() => void) | null = null;
 
 function stopLiveTimerTicker(): void {
-  if (timerIntervalId !== null) {
-    window.clearInterval(timerIntervalId);
-    timerIntervalId = null;
-  }
+  stopLiveTimer?.();
+  stopLiveTimer = null;
 }
 
 function formatReasonCopy(rawReason: string | null, domain: string | null): string {
@@ -148,13 +148,10 @@ function renderFocusContext(state: PopupStateResponse | null): void {
   }
 
   if (timerRunning && liveTimerEl) {
-    timerIntervalId = window.setInterval(() => {
-      if (liveTimerEl && state?.relay?.timer?.state === "running") {
-        liveTimerEl.textContent = formatRelayTimerText(state.relay.timer, Date.now());
-      } else {
-        stopLiveTimerTicker();
-      }
-    }, 1000);
+    stopLiveTimer = startLiveTimerTicker(
+      () => state?.relay?.timer,
+      () => liveTimerEl
+    );
   }
 
   if (topTask) {
@@ -367,7 +364,7 @@ async function init(): Promise<void> {
         window.location.assign(targetUrl);
       } catch (err) {
         showBypassFeedback(
-          err instanceof Error ? err.message : "Could not grant 5-minute pass.",
+          errorMessage(err, "Could not grant 5-minute pass."),
           "danger"
         );
       } finally {

@@ -1,4 +1,5 @@
 import {
+  btn,
   browserDisplayName,
   categoryLabel,
   clear,
@@ -14,6 +15,7 @@ import {
   sendExtMessage,
   svgIcon,
 } from "../shared/dom";
+import { errorMessage } from "../shared/relayClient";
 import type {
   BrowserInsights,
   DomainInsightItem,
@@ -219,63 +221,25 @@ function scoreColorClass(score: number | null): string {
 
 function renderKpis(insights: BrowserInsights): void {
   clear(kpiGridEl);
-
-  const todayScore = insights.today_focus_score;
-  const weekScore = insights.week_focus_score;
-
+  const scoreCard = (label: string, score: number | null, study: number, dist: number) =>
+    el(
+      "div", { class: "kpi-card" },
+      el("span", { class: "kpi-label" }, label),
+      el("span", { class: scoreColorClass(score) }, score !== null ? `${score}%` : "—"),
+      el("span", { class: "kpi-sub" }, `Study ${formatMinutes(study)} · Dist ${formatMinutes(dist)}`)
+    );
+  const countCard = (label: string, today: number, week: number, weekText: string) =>
+    el(
+      "div", { class: "kpi-card" },
+      el("span", { class: "kpi-label" }, label),
+      el("span", { class: label === "Distractions Blocked" ? "kpi-value is-accent" : "kpi-value" }, String(today)),
+      el("span", { class: "kpi-sub" }, weekText.replace("{n}", String(week)))
+    );
   kpiGridEl.append(
-    el(
-      "div",
-      { class: "kpi-card" },
-      el("span", { class: "kpi-label" }, "Today's Focus Score"),
-      el(
-        "span",
-        { class: scoreColorClass(todayScore) },
-        todayScore !== null ? `${todayScore}%` : "—"
-      ),
-      el(
-        "span",
-        { class: "kpi-sub" },
-        `Study ${formatMinutes(insights.today_study_min)} · Dist ${formatMinutes(insights.today_distraction_min)}`
-      )
-    ),
-    el(
-      "div",
-      { class: "kpi-card" },
-      el("span", { class: "kpi-label" }, "7-Day Focus Score"),
-      el(
-        "span",
-        { class: scoreColorClass(weekScore) },
-        weekScore !== null ? `${weekScore}%` : "—"
-      ),
-      el(
-        "span",
-        { class: "kpi-sub" },
-        `Study ${formatMinutes(insights.week_study_min)} · Dist ${formatMinutes(insights.week_distraction_min)}`
-      )
-    ),
-    el(
-      "div",
-      { class: "kpi-card" },
-      el("span", { class: "kpi-label" }, "Distractions Blocked"),
-      el("span", { class: "kpi-value is-accent" }, String(insights.blocked_today ?? 0)),
-      el(
-        "span",
-        { class: "kpi-sub" },
-        `${insights.blocked_week ?? 0} blocked in last 7 days`
-      )
-    ),
-    el(
-      "div",
-      { class: "kpi-card" },
-      el("span", { class: "kpi-label" }, "5-Min Study Passes"),
-      el("span", { class: "kpi-value" }, String(insights.bypasses_today ?? 0)),
-      el(
-        "span",
-        { class: "kpi-sub" },
-        `${insights.bypasses_week ?? 0} passes in last 7 days`
-      )
-    )
+    scoreCard("Today's Focus Score", insights.today_focus_score, insights.today_study_min, insights.today_distraction_min),
+    scoreCard("7-Day Focus Score", insights.week_focus_score, insights.week_study_min, insights.week_distraction_min),
+    countCard("Distractions Blocked", insights.blocked_today ?? 0, insights.blocked_week ?? 0, "{n} blocked in last 7 days"),
+    countCard("5-Min Study Passes", insights.bypasses_today ?? 0, insights.bypasses_week ?? 0, "{n} passes in last 7 days")
   );
 }
 
@@ -442,47 +406,22 @@ function renderInsightsBullets(insights: BrowserInsights): void {
 function renderClearControls(): void {
   clear(clearControlsEl);
   if (!clearConfirmArmed) {
-    clearControlsEl.append(
-      el(
-        "button",
-        {
-          type: "button",
-          id: "clear-data-btn",
-          class: "btn btn-sm btn-danger",
-          onClick: () => {
-            clearConfirmArmed = true;
-            renderClearControls();
-          },
-        },
-        svgIcon("trash", 13),
-        "Clear Local Analytics"
-      )
-    );
+    const b = btn("Clear Local Analytics", {
+      class: "btn btn-sm btn-danger", icon: "trash",
+      onClick: () => { clearConfirmArmed = true; renderClearControls(); },
+    });
+    b.id = "clear-data-btn";
+    clearControlsEl.append(b);
     return;
   }
-
   clearControlsEl.append(
-    el(
-      "button",
-      {
-        type: "button",
-        class: "btn btn-sm btn-danger-solid",
-        onClick: () => void handleClearLocalData(),
-      },
-      "Confirm Clear Local Data"
-    ),
-    el(
-      "button",
-      {
-        type: "button",
-        class: "btn btn-sm",
-        onClick: () => {
-          clearConfirmArmed = false;
-          renderClearControls();
-        },
-      },
-      "Cancel"
-    )
+    btn("Confirm Clear Local Data", {
+      class: "btn btn-sm btn-danger-solid",
+      onClick: () => void handleClearLocalData(),
+    }),
+    btn("Cancel", {
+      onClick: () => { clearConfirmArmed = false; renderClearControls(); },
+    })
   );
 }
 
@@ -567,7 +506,7 @@ async function handleSaveAndSync(ev: Event): Promise<void> {
     showNotice(
       relayFeedbackEl,
       "danger",
-      err instanceof Error ? err.message : "Failed to save and sync."
+      errorMessage(err, "Failed to save and sync.")
     );
   } finally {
     saveSyncBtn.disabled = false;
@@ -628,7 +567,7 @@ async function handleTestConnection(): Promise<void> {
     showNotice(
       relayFeedbackEl,
       "danger",
-      err instanceof Error ? err.message : "Connection test failed."
+      errorMessage(err, "Connection test failed.")
     );
   } finally {
     testConnBtn.disabled = false;
@@ -680,7 +619,7 @@ async function handleSaveRules(ev: Event): Promise<void> {
     showNotice(
       rulesFeedbackEl,
       "danger",
-      err instanceof Error ? err.message : "Could not save focus rules."
+      errorMessage(err, "Could not save focus rules.")
     );
   } finally {
     saveRulesBtn.disabled = false;
@@ -714,7 +653,7 @@ async function handleHeaderSync(): Promise<void> {
     showNotice(
       relayFeedbackEl,
       "danger",
-      err instanceof Error ? err.message : "Sync failed."
+      errorMessage(err, "Sync failed.")
     );
   } finally {
     headerSyncBtn.disabled = false;
@@ -737,7 +676,7 @@ async function handleClearLocalData(): Promise<void> {
     showNotice(
       analyticsFeedbackEl,
       "danger",
-      err instanceof Error ? err.message : "Failed to clear local analytics."
+      errorMessage(err, "Failed to clear local analytics.")
     );
   } finally {
     renderClearControls();

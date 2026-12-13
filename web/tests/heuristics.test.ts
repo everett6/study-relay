@@ -11,6 +11,37 @@ describe("rule parser (LLM fallback)", () => {
     expect(c[0]).toMatchObject({ tool: "add_event", args: { title: "Banquet", date: "2026-11-19", start: "19:00" } });
     expect(c[1]).toMatchObject({ tool: "preclear_task", args: { date: "2026-11-19", before: "18:30" } });
   });
+  it("event with a stated duration gets an explicit end (live #612)", () => {
+    expect(ruleParse("I have a team meeting at 6pm today for 1 hour", NOW, B)[0])
+      .toMatchObject({ tool: "add_event", args: { title: "Team Meeting", date: "2026-11-19", start: "18:00", end: "19:00" } });
+    expect(ruleParse("I have a banquet at 7 tonight for 2 hours", NOW, B)[0])
+      .toMatchObject({ tool: "add_event", args: { title: "Banquet", start: "19:00", end: "21:00" } });
+    expect(ruleParse("I have a meeting at 6 today for 30 minutes", NOW, B)[0])
+      .toMatchObject({ tool: "add_event", args: { start: "18:00", end: "18:30" } });
+    // an explicit range end still wins over a trailing duration phrase
+    expect(ruleParse("I have a banquet at 7 tonight to 9pm", NOW, B)[0])
+      .toMatchObject({ tool: "add_event", args: { start: "19:00", end: "21:00" } });
+    // no duration stated: end stays null (engine defaults it), as before
+    expect(ruleParse("I have a banquet at 7 tonight", NOW, B)[0])
+      .toMatchObject({ tool: "add_event", args: { start: "19:00", end: null } });
+  });
+  it("dated task phrasing creates an add_task (live #619)", () => {
+    expect(ruleParse("I have math homework due tomorrow 45m", NOW, B)[0])
+      .toMatchObject({ tool: "add_task", args: { title: "math homework", due_date: "2026-11-20", estimated_minutes: 45, course: null, work_mode: null, description: null } });
+    expect(ruleParse("I have physics lab report due Friday for 1 hour", NOW, B)[0])
+      .toMatchObject({ tool: "add_task", args: { title: "physics lab report", due_date: "2026-11-20", estimated_minutes: 60, course: "PHYSICS" } });
+    expect(ruleParse("add task bio worksheet due tomorrow 30m", NOW, B)[0])
+      .toMatchObject({ tool: "add_task", args: { title: "bio worksheet", due_date: "2026-11-20", estimated_minutes: 30 } });
+    // no duration stated: estimate stays null (engine defaults it)
+    expect(ruleParse("I have math homework due tomorrow", NOW, B)[0])
+      .toMatchObject({ tool: "add_task", args: { estimated_minutes: null } });
+    // moving an existing task's deadline is still set_due, never a duplicate add_task
+    expect(ruleParse("my math homework is due tomorrow", NOW, B).map((c) => c.tool)).toEqual(["set_due"]);
+    expect(ruleParse("the physics essay got extended to Friday", NOW, B).map((c) => c.tool)).toEqual(["set_due"]);
+    // exams still go through add_exam, not add_task
+    expect(ruleParse("I have a math quiz on Friday", NOW, B)[0]).toMatchObject({ tool: "add_exam" });
+    expect(ruleParse("I have a chemistry test due tomorrow", NOW, B).some((c) => c.tool === "add_task")).toBe(false);
+  });
   it("digs into Canvas classes", () => {
     expect(ruleParse("what's my grade in bio?", NOW, B)[0]).toMatchObject({ tool: "ask_canvas", args: { what: "grades", course: "bio" } });
     expect(ruleParse("any announcements for chemistry", NOW, B)[0]).toMatchObject({ tool: "ask_canvas", args: { what: "announcements", course: "chemistry" } });

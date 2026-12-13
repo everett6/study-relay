@@ -11,12 +11,12 @@
 // IndexedDB and to the relay's /api/sync document.
 
 import type { CfCSnapshot, CfCStep } from "../core/types";
+import { ENERGY_SCALE } from "./momentum";
 
 export const FEATURES = ["time_of_day", "day_of_week", "task_type", "llm_initial_minutes",
   "course_pace_ratio", "energy_level", "event_flag"] as const;
 export const N_IN = FEATURES.length;
 const TYPE_CODE: Record<string, number> = { HW: 0, Quiz: 1, Exam: 2, Project: 3, Lab: 4, Goal: 5 };
-const ENERGY: Record<string, number> = { low: 0, med: 0.5, high: 1 };
 export const RATIO_MIN = 0.5, RATIO_MAX = 2.0;
 
 export function features(at: Date, taskType: string, minutes: number, paceRatio: number,
@@ -27,7 +27,7 @@ export function features(at: Date, taskType: string, minutes: number, paceRatio:
     (TYPE_CODE[taskType] ?? 0) / 5,
     Math.min(minutes, 300) / 300,
     Math.log(Math.min(4, Math.max(0.25, paceRatio))),
-    energy ? ENERGY[energy] ?? 0.5 : 0.5,
+    energy ? ENERGY_SCALE[energy] ?? 0.5 : 0.5,
     eventFlag ? 1 : 0,
   ];
 }

@@ -37,9 +37,9 @@ function slashCommand(text: string, now: Date): { calls: ToolCall[]; reply: stri
   if (cmd === "undo") return { calls: [{ tool: "undo_last", args: {} }], reply: "", thinking: "", via: "rules" };
   return { help: SLASH_HELP };
 }
-import { moduleText, recordDecision, classNotesLines, studyGraphLines } from "../ai/context";
+import { DAY_NAMES, moduleText, openTasks, recordDecision, classNotesLines, studyGraphLines } from "../ai/context";
 import { lookMine } from "./myData";
-import { addNote, autoLesson, expandSlang, isCorrection, removeNote, ungroundedClaims } from "../ai/memory";
+import { addNote, autoLesson, clipText, expandSlang, isCorrection, removeNote, ungroundedClaims } from "../ai/memory";
 import { ADJUST, checkIn, emptyMomentum, reconcile, recordSession } from "../ai/momentum";
 
 export const uid = (): string =>
@@ -798,6 +798,24 @@ export class Engine {
     this.pushUndo(before, label, { manual: true });
   }
 
+  /** Insert made blocks/events (shared by addAutoBlock/addBlock): study blocks are pinned, others are events. */
+  private insertBlocks(
+    made: { id: string; quiet: boolean; date: string; start: string; end: string; updated_at: number }[],
+    kind: "study" | "busy" | "event", title: string, task: Task | undefined,
+    goal: { key: string; name: string; load?: number } | undefined,
+  ): void {
+    this.manual(`Add ${title || task?.title || goal?.name || "block"}`, (s) => {
+      for (const m of made) {
+        const { date, quiet, ...when } = m;
+        if (kind !== "study") { s.events.push({ ...when, title: title || (kind === "event" ? "Event" : "Busy"), kind: kind === "event" ? "event" : "blackout" }); continue; }
+        s.events = clearHiddenHolds(s.events, parseLocal(when.start), parseLocal(when.end));
+        s.blocks.push({ ...when, date, quiet, locked: true, status: "planned",
+          ...(task ? { kind: "task" as const, task_id: task.id, bucket: SCHOOL, title: title || `${task.course}: ${task.title}`, load: task.cognitive_load }
+            : { kind: "bucket" as const, bucket: goal?.key ?? SCHOOL, title: title || goal?.name || "Study", load: goal?.load ?? 3 }) });
+      }
+    });
+  }
+
   /** Place a block automatically by duration without requiring manual start/end times. */
   addAutoBlock(spec: { kind: "study" | "busy" | "event"; title?: string; goal?: string; taskId?: string; dates: string[]; durationMin: number }): string | null {
     const dates = [...new Set(spec.dates)].sort();
@@ -816,16 +834,7 @@ export class Engine {
       planned.push({ date: d, start: slot.start, end: slot.end, quiet: slot.quiet });
     }
     const made = planned.map((p) => ({ id: uid(), quiet: p.quiet, ...spanOf(p.date, p.start, p.end), updated_at: Date.now() }));
-    this.manual(`Add ${title || task?.title || goal?.name || "block"}`, (s) => {
-      for (const m of made) {
-        const { date, quiet, ...when } = m;
-        if (spec.kind !== "study") { s.events.push({ ...when, title: title || (spec.kind === "event" ? "Event" : "Busy"), kind: spec.kind === "event" ? "event" : "blackout" }); continue; }
-        s.events = clearHiddenHolds(s.events, parseLocal(when.start), parseLocal(when.end));
-        s.blocks.push({ ...when, date, quiet, locked: true, status: "planned",
-          ...(task ? { kind: "task" as const, task_id: task.id, bucket: SCHOOL, title: title || `${task.course}: ${task.title}`, load: task.cognitive_load }
-            : { kind: "bucket" as const, bucket: goal?.key ?? SCHOOL, title: title || goal?.name || "Study", load: goal?.load ?? 3 }) });
-      }
-    });
+    this.insertBlocks(made, spec.kind, title, task, goal);
     return null;
   }
 
@@ -842,17 +851,8 @@ export class Engine {
     const task = spec.taskId ? this.state.tasks.find((t) => t.id === spec.taskId) : undefined;
     const goal = this.state.buckets.find((b) => b.key === spec.goal);
     if (isPianoItem({ title: task ? task.title : title, course: task?.course })) return "Piano isn't planned here, so it can't be added.";
-    const made = dates.map((d) => ({ id: uid(), ...spanOf(d, spec.start, spec.end), updated_at: Date.now() }));
-    this.manual(`Add ${title || task?.title || goal?.name || "block"}`, (s) => {
-      for (const m of made) {
-        const { date, ...when } = m;
-        if (spec.kind !== "study") { s.events.push({ ...when, title: title || (spec.kind === "event" ? "Event" : "Busy"), kind: spec.kind === "event" ? "event" : "blackout" }); continue; }
-        s.events = clearHiddenHolds(s.events, parseLocal(when.start), parseLocal(when.end));
-        s.blocks.push({ ...when, date, quiet: false, locked: true, status: "planned",
-          ...(task ? { kind: "task" as const, task_id: task.id, bucket: SCHOOL, title: title || `${task.course}: ${task.title}`, load: task.cognitive_load }
-            : { kind: "bucket" as const, bucket: goal?.key ?? SCHOOL, title: title || goal?.name || "Study", load: goal?.load ?? 3 }) });
-      }
-    });
+    const made = dates.map((d) => ({ id: uid(), quiet: false, ...spanOf(d, spec.start, spec.end), updated_at: Date.now() }));
+    this.insertBlocks(made, spec.kind, title, task, goal);
     return null;
   }
 
@@ -989,7 +989,7 @@ export class Engine {
   orderBlocks(first: string, then: string, date: string, now = this.clock()): { ok: boolean; text: string } {
     const st = this.state;
     const find = (q: string) => {
-      const { key, task } = resolveTarget(q, st.buckets, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
+      const { key, task } = resolveTarget(q, st.buckets, openTasks(st));
       return st.blocks.filter((b) => b.date === date && b.status === "planned" && parseLocal(b.end) > now
         && (key ? b.kind === "bucket" && b.bucket === key : !!task && b.task_id === task.id)).sort((x, y) => x.start.localeCompare(y.start))[0];
     };
@@ -2111,7 +2111,7 @@ export class Engine {
   async apply(c: ToolCall, original: string, now: Date): Promise<Reply> {
     const a = c.args as Record<string, string>;
     const st = this.state;
-    const findTask = (q: string) => matchTasks(q, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)))[0];
+    const findTask = (q: string) => matchTasks(q, openTasks(st))[0];
     switch (c.tool) {
       case "add_task": {
         const title = String(a.title).trim();
@@ -2335,9 +2335,8 @@ export class Engine {
           }
           this.replanInto(s, now);
         });
-        const names = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
         const parts: string[] = [];
-        if (days !== null) parts.push(days.length && days.length < 7 ? `days: ${days.map((d) => names[d]).join(", ")}` : "any day");
+        if (days !== null) parts.push(days.length && days.length < 7 ? `days: ${days.map((d) => DAY_NAMES[d]).join(", ")}` : "any day");
         if (windows !== null) parts.push(windows.length && windows.length < 3 ? `windows: ${windows.join(", ")}` : "any time of day");
         return { tone: "ok", text: `${key} updated (${parts.join("; ")}). The week was re-planned.` };
       }
@@ -2370,7 +2369,7 @@ export class Engine {
       case "move_block": {
         if (typeof a.start === "string" && a.start)
           return this.chatEditBlock({ target: a.target, date: a.from_date ?? null, to_date: a.to_date, start: a.start }, now);
-        const { key, task } = resolveTarget(String(a.target), st.buckets, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
+        const { key, task } = resolveTarget(String(a.target), st.buckets, openTasks(st));
         if (!key && !task) return { tone: "warn", text: `I couldn't match “${a.target}” to a task or weekly goal, so nothing was changed.` };
         const fromDate = typeof a.from_date === "string" ? a.from_date : null;
         const matchesBlock = (b: Block) => b.status === "planned"
@@ -2472,8 +2471,7 @@ export class Engine {
           s.blocks = s.blocks.filter((b) => !(b.status === "planned" && ((b.task_id && gone.has(b.task_id)) || b.habit === habit.id)));
           this.replanInto(s, now);
         });
-        const names = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-        const when = days.length ? days.map((d) => names[d]).join(", ") : "every day";
+        const when = days.length ? days.map((d) => DAY_NAMES[d]).join(", ") : "every day";
         const placed = start ? this.state.blocks.filter((b) => b.habit === habit.id && b.status === "planned") : [];
         const atTime = start ? placed.filter((b) => b.start.slice(11, 16) === start).length : 0;
         const timeNote = start ? ` at ${hm12(`2000-01-01T${start}`)}${atTime < placed.length ? ` (${placed.length - atTime} day${placed.length - atTime > 1 ? "s" : ""} had no room then, so it went to the nearest free time)` : ""}` : "";
@@ -2482,7 +2480,7 @@ export class Engine {
       case "ask_user":
         return { tone: "info", text: String(a.question) };
       case "prioritize": {
-        const ranked = rankTasks(st, now, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
+        const ranked = rankTasks(st, now, openTasks(st));
         if (!ranked.length) return { tone: "info", text: "You have no open tasks, so there's nothing to rank." };
         const n = Number(c.args.limit) || 5;
         this.lastMatrix = { kind: "tasks", ranked: ranked.slice(0, 12) };
@@ -2539,7 +2537,7 @@ export class Engine {
         return { tone: r.ok ? "ok" : "warn", text: r.text };
       }
       case "keep_block": {
-        const { key, task } = resolveTarget(String(a.target), st.buckets, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
+        const { key, task } = resolveTarget(String(a.target), st.buckets, openTasks(st));
         if (!key && !task) return { tone: "warn", text: `I couldn't find “${a.target}” in your plan.` };
         const hit = (b: Block) => b.status === "planned" && (a.date ? b.date === a.date : parseLocal(b.end) > now)
           && (key ? b.bucket === key && b.kind === "bucket" : b.task_id === task!.id);
@@ -2557,7 +2555,7 @@ export class Engine {
         return { tone: "ok", text: `Kept ${key ?? task!.title}${first ? ` at ${hm12(first.start)} on ${first.date}` : ""}. Everything else can still shift around it.` };
       }
       case "remove_block": {
-        const { key, task } = resolveTarget(String(a.target), st.buckets, st.tasks.filter((t) => t.status === "open" && !isPianoItem(t)));
+        const { key, task } = resolveTarget(String(a.target), st.buckets, openTasks(st));
         const date = typeof a.date === "string" ? a.date : null;
         // a clock time, or a name of the student's own, picks out one exact block (or event)
         const pronoun = /^\s*(it|that|this)\s*$/i.test(String(a.target));
@@ -3023,20 +3021,18 @@ const courseMatches = (name: string, course?: string | null): boolean => {
 export function inspectKnowledge(state: State, topicArg: string | null | undefined, course: string | null | undefined, query: string | null | undefined, now: Date): { topic: KnowledgeTopic; records: string[]; summary: string } {
   const topic: KnowledgeTopic = (KNOWLEDGE_TOPICS.includes(topicArg as KnowledgeTopic) ? topicArg : topicArg === "teachers" ? "classes" : "all") as KnowledgeTopic;
   const q = (query ?? "").trim().slice(0, 200);
-  const dn = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const r = state.rules;
   // Per-section buckets with quotas, so a long homework list can never starve the
   // class-notes / graph sections out of the summary (verifier K1).
   const sections: Record<string, string[]> = { school: [], classes: [], homework: [], class_notes: [], graph: [] };
-  const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
 
   if (topic === "all" || topic === "school") {
-    const ends = Object.entries(r.school_end_by_day ?? {}).map(([d, t]) => `${dn[+d]} ${t}`).join(", ");
+    const ends = Object.entries(r.school_end_by_day ?? {}).map(([d, t]) => `${DAY_NAMES[+d]} ${t}`).join(", ");
     const offDays = (r.no_school_dates ?? []).filter((d) => d >= fmtDate(now)).slice(0, 6).join(", ");
-    sections.school.push(`School: ${r.school_days.map((d) => dn[d]).join("/")} ${r.school_start}-${r.school_end}${ends ? ` (out ${ends})` : ""}` +
+    sections.school.push(`School: ${r.school_days.map((d) => DAY_NAMES[d]).join("/")} ${r.school_start}-${r.school_end}${ends ? ` (out ${ends})` : ""}` +
       `${r.commute_min ? `, commute ${r.commute_min}m` : ""}; ${r.block_min}m blocks, ${r.break_min}m breaks, dinner ${r.dinner_start} (${r.dinner_min}m), sleep ${r.sleep_cutoff}` +
-      `${r.rest_days?.length ? `; rest days ${r.rest_days.map((d) => dn[d]).join("/")}` : ""}${offDays ? `; no school ${offDays}` : ""}` +
-      `${r.day_focus ? `; day focus ${Object.entries(r.day_focus).map(([k, v]) => `${dn[+k]}: ${v}`).join(", ")}` : ""}`);
+      `${r.rest_days?.length ? `; rest days ${r.rest_days.map((d) => DAY_NAMES[d]).join("/")}` : ""}${offDays ? `; no school ${offDays}` : ""}` +
+      `${r.day_focus ? `; day focus ${Object.entries(r.day_focus).map(([k, v]) => `${DAY_NAMES[+k]}: ${v}`).join(", ")}` : ""}`);
   }
 
   if (topic === "all" || topic === "classes" || topic === "syllabus") {
@@ -3047,8 +3043,8 @@ export function inspectKnowledge(state: State, topicArg: string | null | undefin
         const bits: string[] = [];
         if (c.current_unit) bits.push(`now: ${c.current_unit}`);
         if (c.modules?.length) bits.push(`modules: ${c.modules.slice(-8).map(moduleText).filter(Boolean).join(", ")}`);
-        if (c.announcements?.length) bits.push(`announcement: ${clip(c.announcements[0], 160)}`);
-        if (topic !== "classes" && c.syllabus) bits.push(`syllabus: ${clip(c.syllabus, topic === "syllabus" ? 1800 : 400)}`);
+        if (c.announcements?.length) bits.push(`announcement: ${clipText(c.announcements[0], 160)}`);
+        if (topic !== "classes" && c.syllabus) bits.push(`syllabus: ${clipText(c.syllabus, topic === "syllabus" ? 1800 : 400)}`);
         sections.classes.push(`${c.course}${who ? ` (${who})` : ""}${bits.length ? ` — ${bits.join("; ")}` : ""}`);
       }
     } else {
@@ -3072,8 +3068,8 @@ export function inspectKnowledge(state: State, topicArg: string | null | undefin
     const scoped = q ? open.filter((t) => `${t.course} ${t.title} ${t.description ?? ""}`.toLowerCase().includes(q.toLowerCase())) : open;
     for (const t of (scoped.length ? scoped : open).slice(0, 8)) {
       const bits: string[] = [];
-      if (t.description) bits.push(`directions: ${clip(t.description, 300)}`);
-      if (t.comments?.length) bits.push(`comments: ${clip(t.comments.join("; "), 200)}`);
+      if (t.description) bits.push(`directions: ${clipText(t.description, 300)}`);
+      if (t.comments?.length) bits.push(`comments: ${clipText(t.comments.join("; "), 200)}`);
       const ws = (state.worksheets ?? []).find((w) => w.id === t.worksheet_id);
       if (ws) bits.push(`worksheet: ${ws.title}`);
       else if (t.drive_url) bits.push(`worksheet: ${t.drive_url}`);

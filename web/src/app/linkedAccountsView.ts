@@ -71,9 +71,8 @@ export function normalizeLinkedAccount(raw: unknown): LinkedAccount | null {
 }
 
 export function normalizeLinkedAccounts(raw: unknown): LinkedAccount[] {
-  const list = Array.isArray(raw) ? raw
-    : Array.isArray((raw as { accounts?: unknown })?.accounts) ? (raw as { accounts: unknown[] }).accounts
-    : Array.isArray((raw as { items?: unknown })?.items) ? (raw as { items: unknown[] }).items : [];
+  const obj = raw as { accounts?: unknown; items?: unknown } | null;
+  const list = Array.isArray(raw) ? raw : Array.isArray(obj?.accounts) ? obj.accounts : Array.isArray(obj?.items) ? obj.items : [];
   return list.map(normalizeLinkedAccount).filter((a): a is LinkedAccount => a !== null);
 }
 
@@ -104,11 +103,12 @@ export function linkedInviteUrl(token: string, origin?: string): string {
 }
 
 export function permissionSummary(a: LinkedAccount): string {
-  const bits: string[] = [];
-  if (a.revoked) bits.push("revoked — link no longer works");
-  if (a.canAddTasks) bits.push("can add tasks");
-  if (a.canAddEvents) bits.push("can add events");
-  if (a.canViewSchedule) bits.push("can view schedule");
+  const bits = [
+    a.revoked && "revoked — link no longer works",
+    a.canAddTasks && "can add tasks",
+    a.canAddEvents && "can add events",
+    a.canViewSchedule && "can view schedule",
+  ].filter(Boolean) as string[];
   if (!bits.length) bits.push("no permissions yet");
   bits.push(a.autoSchedule ? "auto-scheduled" : "Inbox approval");
   return bits.join(" · ");
@@ -123,9 +123,9 @@ export function formatLastUsed(iso: string): string {
 
 async function defaultDelete(path: string): Promise<unknown> {
   const headers: Record<string, string> = {};
-  const t = typeof localStorage !== "undefined" ? localStorage.getItem("relay_token") : null;
-  if (t) headers["X-Relay-Token"] = t;
-  const r = await fetch(path, { method: "DELETE", headers });
+  const tok = typeof localStorage !== "undefined" ? localStorage.getItem("relay_token") : null;
+  if (tok) headers["X-Relay-Token"] = tok;
+  const r = await fetch(path, { credentials: "same-origin", method: "DELETE", headers });
   const j = await r.json().catch(() => ({})) as { error?: string };
   if (!r.ok) throw new Error(j.error ?? `DELETE ${path} ${r.status}`);
   return j;
@@ -192,15 +192,20 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
   const labelInput = h("input", {
     class: "linked-account-label-input", placeholder: "Name, e.g. Mom", "aria-label": "Contributor name",
   }) as HTMLInputElement;
-  const tasksBox = h("input", { type: "checkbox", class: "linked-perm-tasks", checked: true }) as HTMLInputElement;
-  const eventsBox = h("input", { type: "checkbox", class: "linked-perm-events", checked: true }) as HTMLInputElement;
-  const scheduleBox = h("input", { type: "checkbox", class: "linked-perm-schedule", checked: true }) as HTMLInputElement;
-  const autoBox = h("input", { type: "checkbox", class: "linked-perm-auto-schedule" }) as HTMLInputElement;
+  const permBox = (cls: string, checked?: boolean) =>
+    h("input", { type: "checkbox", class: cls, ...(checked ? { checked: true } : {}) }) as HTMLInputElement;
+  const tasksBox = permBox("linked-perm-tasks", true);
+  const eventsBox = permBox("linked-perm-events", true);
+  const scheduleBox = permBox("linked-perm-schedule", true);
+  const autoBox = permBox("linked-perm-auto-schedule");
   const createBtn = h("button", { type: "button", class: "btn sm linked-account-create-btn" }, "Create link") as HTMLButtonElement;
   const inviteOut = h("input", {
     class: "linked-account-invite-url", readonly: true, hidden: true, "aria-label": "Invite link",
   }) as HTMLInputElement;
   const clearInvite = () => { inviteOut.value = ""; inviteOut.hidden = true; };
+  // One-time tokens from just-created accounts: the relay never re-sends them
+  // on list, so keep them here so "Copy invite link" works right after create.
+  const freshTokens = new Map<string, string>();
   const retryBtn = h("button", { type: "button", class: "btn ghost sm linked-account-retry-btn", hidden: true }, "Retry") as HTMLButtonElement;
 
   const copyInvite = async (token: string) => {
@@ -219,16 +224,14 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
   const render = (accounts: LinkedAccount[]) => {
     listEl.replaceChildren(...accounts.map((a) => {
       const revoked = !!a.revoked;
+      const tok = a.token ?? freshTokens.get(a.id);
       const copyBtn = h("button", {
-        type: "button", class: "btn ghost sm linked-account-copy-btn", disabled: revoked || undefined,
-        "aria-disabled": revoked ? "true" : undefined,
-        onclick: () => { if (revoked) { toast("That link was revoked and can't be copied or used.", "warn"); return; } if (a.token) void copyInvite(a.token); else toast("That link's token isn't shown again — revoke it and make a new one to re-share.", "warn"); },
-      }, revoked ? "Revoked" : "Copy invite link");
+        type: "button", class: "btn ghost sm linked-account-copy-btn",
+        onclick: () => { if (tok) void copyInvite(tok); else toast("That link's token isn't shown again — revoke it and make a new one to re-share.", "warn"); },
+      }, "Copy invite link");
       const revokeBtn = h("button", {
-        type: "button", class: "btn danger sm linked-account-revoke-btn", disabled: revoked || undefined,
-        "aria-disabled": revoked ? "true" : undefined,
+        type: "button", class: "btn danger sm linked-account-revoke-btn",
         onclick: async () => {
-          if (revoked) return;
           const confirmFn = deps?.confirmFn ?? confirmSheet;
           try {
             const ok = await confirmFn(`Revoke ${a.label}'s link?`, "Anyone using that invite link will lose access right away. This can't be undone — make a new link if they need access again.", "Revoke link");
@@ -237,6 +240,7 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
           revokeBtn.disabled = true;
           try {
             await revokeLinkedAccount(a.id, deleteFn);
+            freshTokens.delete(a.id);
             clearInvite();
             toast(`${a.label}'s link was revoked.`, "ok");
             await refresh();
@@ -245,19 +249,19 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
             toast(`Couldn't revoke ${a.label}'s link: ${(e as Error).message}`, "warn");
           }
         },
-      }, revoked ? "Revoked" : "Revoke");
+      }, "Revoke");
       return h("li", { class: `linked-account-row${revoked ? " revoked" : ""}` },
         h("span", { class: "linked-account-name" }, a.label),
         revoked ? h("span", { class: "pill danger linked-account-revoked-badge" }, "Revoked") : null,
         h("span", { class: "muted small linked-account-permissions" }, permissionSummary(a)),
         h("span", { class: "muted small linked-account-last-used" }, `Last used: ${formatLastUsed(a.lastUsedAt)}`),
-        h("span", { class: "row wrap linked-account-actions" }, copyBtn, revokeBtn));
+        revoked ? null : h("span", { class: "row wrap linked-account-actions" }, copyBtn, revokeBtn));
     }));
     deps?.onChanged?.(accounts);
   };
 
-  const refresh = async () => {
-    clearInvite();
+  const refresh = async (preserveInvite = false) => {
+    if (!preserveInvite) clearInvite();
     retryBtn.hidden = true;
     const res = await fetchLinkedAccounts(apiFn);
     if (!res.supported) {
@@ -294,9 +298,11 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
     try {
       const account = await createLinkedAccount(draft, apiFn);
       labelInput.value = "";
-      if (account.token) await copyInvite(account.token);
-      else toast(`Link for ${account.label} created.`, "ok");
-      await refresh();
+      if (account.token) {
+        freshTokens.set(account.id, account.token);
+        await copyInvite(account.token);
+      } else toast(`Link for ${account.label} created.`, "ok");
+      await refresh(true);
     } catch (e) {
       toast(`Couldn't create that link: ${(e as Error).message}`, "warn");
     } finally { createBtn.disabled = false; }

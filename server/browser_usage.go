@@ -391,9 +391,8 @@ type extensionStatusTask struct {
 }
 
 func (s *Server) extensionStatusHTTP(w http.ResponseWriter, _ *http.Request) {
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	now := s.now()
@@ -645,9 +644,8 @@ func mergeBrowserUsage(incoming, existing *BrowserUsage) *BrowserUsage {
 }
 
 func (s *Server) getBrowserUsageHTTP(w http.ResponseWriter, _ *http.Request) {
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	now := s.now()
@@ -753,7 +751,7 @@ func (s *Server) postBrowserUsageHTTP(w http.ResponseWriter, r *http.Request) {
 	dateStr := strings.TrimSpace(body.Date)
 	if dateStr == "" {
 		dateStr = now.Format(dateLayout)
-	} else if _, err := time.ParseInLocation(dateLayout, dateStr, s.loc); err != nil {
+	} else if _, err := parseDateInLoc(dateStr, s.loc); err != nil {
 		httpError(w, http.StatusBadRequest, "date must be YYYY-MM-DD")
 		return
 	}
@@ -777,8 +775,7 @@ func (s *Server) postBrowserUsageHTTP(w http.ResponseWriter, r *http.Request) {
 		// Atomic claim under the lock: concurrent retries cannot both pass.
 		if !s.claimBrowserIdempotency(idemScope) {
 			_, cur, gerr := s.store.Get()
-			if gerr != nil {
-				httpError(w, http.StatusInternalServerError, gerr.Error())
+			if fail500(w, gerr) {
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -892,8 +889,7 @@ func (s *Server) postBrowserUsageHTTP(w http.ResponseWriter, r *http.Request) {
 		st.Meta.UpdatedAt = now.Format(localLayout)
 		return nil
 	})
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	idemCommitted = true

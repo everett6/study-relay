@@ -203,13 +203,8 @@ export function buildDnrRules(
   const relayHost = extractDomain(settings.relayUrl);
   const normalizedRelay = relayHost ? normalizeDomainPattern(relayHost) : null;
   if (normalizedRelay) exemptDomains.add(normalizedRelay);
-
-  for (const d of normalizeDomainList(settings.customAllowlist)) {
-    exemptDomains.add(d);
-  }
-  for (const d of normalizeDomainList(settings.ignoredDomains)) {
-    exemptDomains.add(d);
-  }
+  for (const d of normalizeDomainList(settings.customAllowlist)) exemptDomains.add(d);
+  for (const d of normalizeDomainList(settings.ignoredDomains)) exemptDomains.add(d);
   // NOTE (finding #2): bypasses deliberately do NOT contribute DNR `allow`
   // rules. DNR dynamic rules are profile-global — an allow rule for a
   // bypassed domain would exempt that domain for every window/tab,
@@ -352,26 +347,17 @@ export function isDomainCoveredByDnr(
   if (!decision.blocked) return false;
   const rules = buildDnrRules(settings, relay, bypasses, nowMs);
   if (rules.length === 0) return false;
+  // Allow rules win; the Shorts regex rule never matches the synthetic
+  // bare-domain URL (no /shorts path), so it is skipped here.
+  let covered = false;
   for (const rule of rules) {
-    if (rule.action.type !== "allow") continue;
-    const allowDomain = extractRuleDomain(rule.condition.urlFilter);
-    if (allowDomain && domainMatches(clean, allowDomain)) {
-      return false;
-    }
+    if (rule.condition.regexFilter) continue;
+    const ruleDomain = extractRuleDomain(rule.condition.urlFilter);
+    if (!ruleDomain || !domainMatches(clean, ruleDomain)) continue;
+    if (rule.action.type === "allow") return false;
+    if (rule.action.type === "redirect") covered = true;
   }
-  for (const rule of rules) {
-    if (rule.action.type !== "redirect") continue;
-    if (rule.condition.regexFilter) {
-      // Shorts regex rule covers youtube.com/shorts only; the synthetic
-      // bare-domain URL used here has no /shorts path, so it never matches.
-      continue;
-    }
-    const blockedDomain = extractRuleDomain(rule.condition.urlFilter);
-    if (blockedDomain && domainMatches(clean, blockedDomain)) {
-      return true;
-    }
-  }
-  return false;
+  return covered;
 }
 
 function sortedStrings(values: readonly string[] | undefined): string[] {

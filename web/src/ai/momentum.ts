@@ -13,7 +13,8 @@ import type { Adjust } from "../core/schedule";
 import { fmtLocal, parseLocal } from "../core/time";
 
 const FAST = 0.25, SLOW = 0.08;
-const ENERGY: Record<string, number> = { low: 0, med: 0.5, high: 1 };
+/** Session energy on a 0..1 scale, shared with the CfC feature builder. */
+export const ENERGY_SCALE: Record<string, number> = { low: 0, med: 0.5, high: 1 };
 const GRACE_MIN = 20; // a block counts as missed this long after it ends
 
 export function emptyMomentum(now: Date): Momentum {
@@ -31,7 +32,7 @@ export function recompute(m: Momentum, now: Date): Momentum {
   for (const e of evs) {
     const v = value(e);
     if (v !== null) { fast += FAST * (v - fast); slow += SLOW * (v - slow); }
-    if (e.energy) energy += 0.3 * (ENERGY[e.energy] - energy);
+    if (e.energy) energy += 0.3 * (ENERGY_SCALE[e.energy] - energy);
     if (e.mood) { mood = (e.mood - 1) / 4; moodAt = parseLocal(e.at).getTime(); }
   }
   if (mood !== null && now.getTime() - moodAt > 3 * 86400000) mood = null; // check-ins fade after 3 days
@@ -107,7 +108,7 @@ export function reconcile(state: State, now: Date): { changed: number; missed: B
       used.add(s.id);
       b.status = "done";
       if (!seen.has(b.id)) m.events.push({ at: b.end, kind: s.actual_min >= 0.8 * s.planned_min ? "hit" : "partial",
-        minutes: s.actual_min, key: b.id, energy: (ENERGY[s.energy] !== undefined ? s.energy : undefined) as MomentumEvent["energy"] });
+        minutes: s.actual_min, key: b.id, energy: (ENERGY_SCALE[s.energy] !== undefined ? s.energy : undefined) as MomentumEvent["energy"] });
     } else {
       b.status = "missed";
       missed.push(b);
@@ -128,7 +129,7 @@ export function recordSession(state: State, now: Date, s: { blockId?: string; pl
     && e.minutes === s.actual && Math.abs(parseLocal(e.at).getTime() - now.getTime()) < 60000)) return;
   if (s.blockId && m.events.some((e) => e.key === s.blockId)) return;
   m.events.push({ at: fmtLocal(now), kind: s.actual >= 0.8 * s.planned ? "hit" : "partial", minutes: s.actual,
-    key: s.blockId, energy: (s.energy && ENERGY[s.energy] !== undefined ? s.energy : undefined) as MomentumEvent["energy"] });
+    key: s.blockId, energy: (s.energy && ENERGY_SCALE[s.energy] !== undefined ? s.energy : undefined) as MomentumEvent["energy"] });
   state.momentum = recompute(m, now);
 }
 

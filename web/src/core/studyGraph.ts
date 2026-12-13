@@ -364,6 +364,7 @@ const STOPWORDS = new Set([
 ]);
 
 const estTokens = (s: string): number => Math.ceil(s.length / 3.5);
+const nodeMapOf = (g: StudyGraph): Map<string, StudyNode> => new Map(g.nodes.map((n) => [n.id, n]));
 const normKey = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
 const normWords = (s: string): string[] =>
   s.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 2);
@@ -1060,7 +1061,7 @@ export function queryStudyGraph(graph: StudyGraph, query: string, maxTokens = 30
   const qConceptIds = new Set(matchConceptIds(query));
   const isBroad = qTokens.length === 0 && qConceptIds.size === 0;
 
-  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  const nodeMap = nodeMapOf(graph);
   const seedScores = new Map<string, number>();
 
   for (const n of graph.nodes) {
@@ -1219,7 +1220,7 @@ export interface StudyBottleneck {
  */
 export function findConceptPath(graph: StudyGraph, fromId: string, toId: string): StudyGraphPath | null {
   if (!fromId || !toId) return null;
-  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  const nodeMap = nodeMapOf(graph);
   if (!nodeMap.has(fromId) || !nodeMap.has(toId)) return null;
   if (fromId === toId) return { nodes: [nodeMap.get(fromId)!], edges: [] };
 
@@ -1294,7 +1295,7 @@ export function exportStudyGraphMarkdown(
   edges: StudyEdge[],
   path?: StudyGraphPath | null,
 ): string {
-  const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+  const nodeMap = nodeMapOf(graph);
   const lines: string[] = [
     `# Study Knowledge Graph Summary`,
     ``,

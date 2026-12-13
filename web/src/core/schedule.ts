@@ -10,6 +10,7 @@ import { addDays, atMin, fmtDate, fmtLocal, hm, isoDow, isoWeek, minutesBetween,
 export const REVIEW = "Review: ";
 /** Planner key for a course's weekly review time (kept apart from the student's own goal buckets). */
 const reviewKey = (title: string) => (title.startsWith(REVIEW) ? `REVIEW:${title.slice(REVIEW.length)}` : null);
+const spanOfBlock = (b: { start: string; end: string }): [Date, Date] => [parseLocal(b.start), parseLocal(b.end)];
 
 /** The student took this goal (SCHOOL = course reviews) off that day. */
 const skipped = (r: Rules, day: string, key: string) => !!r.skip_goal_dates?.[day]?.includes(key.startsWith("REVIEW:") ? SCHOOL : key);
@@ -138,7 +139,7 @@ export function pianoBusySpans(r: Rules, events: CalEvent[], blocks: Block[], pi
   for (const b of blocks) {
     if (b.deleted_at || b.status === "missed") continue;
     if (!isPianoItem(b) && !(b.task_id && pianoTaskIds.has(b.task_id))) continue;
-    const s = parseLocal(b.start), e = parseLocal(b.end);
+    const [s, e] = spanOfBlock(b);
     if (e <= d0 || s >= d1) continue;
     out.push([new Date(s.getTime() - pad), new Date(e.getTime() + pad)]);
   }
@@ -437,7 +438,7 @@ export function plan(state: State, now: Date,
     if (b.status === "missed") continue;
     const t = b.task_id ? taskById.get(b.task_id) : undefined;
     if (isThinkAcademyOrAIME(b) || (t && isThinkAcademyOrAIME(t))) {
-      const s = parseLocal(b.start), e = parseLocal(b.end);
+      const [s, e] = spanOfBlock(b);
       aimeDaysUsed.add(b.date || fmtDate(s));
       tier1AimeDays.add(b.date || fmtDate(s));
       if (b.kind === "task") {
@@ -450,11 +451,11 @@ export function plan(state: State, now: Date,
   // a block already under way keeps its time: nothing new is planned on top of it
   for (const b of kept) {
     if (b.status !== "planned") continue; // pinned or not (a running timer pins its block)
-    const s = parseLocal(b.start), e = parseLocal(b.end);
+    const [s, e] = spanOfBlock(b);
     if (s < now && e > now) (busy.get(b.date) ?? busy.set(b.date, []).get(b.date)!).push([s, new Date(e.getTime() + brkMs)]);
   }
   for (const b of futureLocked) {
-    const s = parseLocal(b.start), e = parseLocal(b.end);
+    const [s, e] = spanOfBlock(b);
     // a break on both sides of a pinned block, like between planned ones
     (busy.get(b.date) ?? busy.set(b.date, []).get(b.date)!).push([new Date(s.getTime() - brkMs), new Date(e.getTime() + brkMs)]);
     if (b.task_id) lockedTask.set(b.task_id, (lockedTask.get(b.task_id) ?? 0) + minutesBetween(s, e));
@@ -463,7 +464,7 @@ export function plan(state: State, now: Date,
   // In-progress blocks: credit the minutes still to run (now..end) so the task/bucket isn't
   // planned again for the same minutes. Their full span is already in `busy` above.
   for (const b of inProgress) {
-    const s = parseLocal(b.start), e = parseLocal(b.end);
+    const [s, e] = spanOfBlock(b);
     const remaining = minutesBetween(now, e);
     if (remaining <= 0) continue;
     if (b.task_id) lockedTask.set(b.task_id, (lockedTask.get(b.task_id) ?? 0) + remaining);
@@ -697,7 +698,7 @@ export function plan(state: State, now: Date,
       const todayBusy = kept.concat(out)
         .filter((b) => b.date === todayStr && b.status !== "missed")
         .map((b) => {
-          const s = parseLocal(b.start), e = parseLocal(b.end);
+          const [s, e] = spanOfBlock(b);
           return [s, new Date(e.getTime() + r.break_min * 60000)] as [Date, Date];
         });
       // dinner stays protected: only the after-school decompress, event prep and quiet rules give way
@@ -996,7 +997,7 @@ export function scheduleQuality(state: State, blocks: Block[], now: Date): Sched
   let runMin = 0, runTitle = "";
   for (let i = 0; i < planned.length; i++) {
     const b = planned[i];
-    const s = parseLocal(b.start), e = parseLocal(b.end);
+    const [s, e] = spanOfBlock(b);
     const prev = planned[i - 1];
     const gap = prev && prev.date === b.date ? minutesBetween(parseLocal(prev.end), s) : Infinity;
     if (gap < state.rules.break_min) {

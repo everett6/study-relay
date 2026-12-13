@@ -192,7 +192,7 @@ func parseLocal(v string, loc *time.Location) (time.Time, error) {
 	if len(v) > 16 {
 		v = v[:16]
 	}
-	return time.ParseInLocation(localLayout, v, loc)
+	return parseLocalInLoc(v, loc)
 }
 
 // sleepMin is the sleep cutoff in minutes. A cutoff after midnight ("00:30") would empty the whole
@@ -1244,7 +1244,7 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 				}
 			}
 			sp, ok := span{}, false
-			if at, err := time.ParseInLocation(localLayout, ds+"T"+h.Start, loc); h.Start != "" && err == nil {
+			if at, err := parseLocalInLoc(ds+"T"+h.Start, loc); h.Start != "" && err == nil {
 				sp, ok = takeAt(i, at, h.Minutes)
 			}
 			if !ok {

@@ -5,7 +5,7 @@
 
 import { isPianoItem } from "../core/schedule";
 import { SCHOOL, type State } from "../core/types";
-import { addDays, fmtDate } from "../core/time";
+import { addDays, fmtDate, pad } from "../core/time";
 import { matchTasks, parseDate, resolveBucket, splitClauses, tidy, validateCalls, type ToolCall } from "./heuristics";
 
 /** One constrained model call: returns the parsed JSON, or null. */
@@ -20,7 +20,7 @@ const str = { type: "string" };
 const one = (values: string[]) => ({ type: "string", enum: values });
 const obj = (properties: Record<string, object>) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
 const time = { type: "string", pattern: "^[0-2][0-9]:[0-5][0-9]$" };
-const HOURS = Array.from({ length: 68 }, (_, i) => 360 + i * 15).map((m) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`);
+const HOURS = Array.from({ length: 68 }, (_, i) => 360 + i * 15).map((m) => `${pad(Math.floor(m / 60))}:${pad(m % 60)}`);
 const days = (extra: string[] = []) => ({ type: "array", minItems: 1, maxItems: 7, items: one([...DAY, ...extra]) });
 
 interface Ctx { now: Date; state: State; goals: string[]; tasks: string[] }
@@ -58,7 +58,7 @@ export function pm(t: unknown, bedtime = false): string | null {
   if (min > 59) return null;
   if (h === 0) return `00:${m[2]}`; // midnight is midnight: never noon
   if (h < 7 || (bedtime && h < 12)) h += 12;
-  return h > 23 ? null : `${String(h).padStart(2, "0")}:${m[2]}`;
+  return h > 23 ? null : `${pad(h)}:${m[2]}`;
 }
 const what = (c: Ctx) => one([...c.goals, ...c.tasks]);
 const call = (tool: ToolCall["tool"], args: Record<string, unknown>): ToolCall => ({ tool, args });
@@ -226,7 +226,7 @@ export function clockTimes(message: string): string[] {
     const mer = (m[3] ?? "").toLowerCase();
     if (mer.startsWith("p") && h < 12) h += 12;
     else if (mer.startsWith("a") && h === 12) h = 0; // "12:30 am" is 00:30, never 12:30
-    if (h <= 23 && Number(m[2] ?? 0) <= 59) out.push(`${String(h).padStart(2, "0")}:${m[2] ?? "00"}`);
+    if (h <= 23 && Number(m[2] ?? 0) <= 59) out.push(`${pad(h)}:${m[2] ?? "00"}`);
   }
   return out;
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/url"
@@ -47,8 +46,7 @@ func hasTraversalSegment(raw string) bool {
 // The Authorization header is passed through per request and never stored or logged.
 func (s *Server) canvasProxy(w http.ResponseWriter, r *http.Request) {
 	var req proxyRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
-		httpError(w, http.StatusBadRequest, "bad JSON body")
+	if !decodeJSON(w, r, 64<<10, &req, "bad JSON body") {
 		return
 	}
 	base, err := url.Parse(s.canvasBase())

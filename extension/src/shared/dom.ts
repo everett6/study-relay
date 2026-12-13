@@ -1,5 +1,6 @@
 import { getExtensionApi, sendMessage } from "./browserApi";
 import { sanitizeRelayUrl } from "./relayClient";
+import { DEFAULT_RELAY_URL } from "./types";
 import type {
   BrowserInsights,
   BrowserName,
@@ -45,7 +46,6 @@ export interface ElProps {
   [key: string]: unknown;
 }
 
-const DEFAULT_RELAY_URL = "http://localhost:8000";
 const DOMAIN_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
@@ -77,26 +77,10 @@ export function el<K extends keyof HTMLElementTagNameMap>(
       } else if (key === "value") {
         (node as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement).value =
           String(val);
-      } else if (key === "checked") {
-        (node as HTMLInputElement).checked = Boolean(val);
-      } else if (key === "disabled") {
-        (node as HTMLButtonElement | HTMLInputElement).disabled = Boolean(val);
-      } else if (key === "selected") {
-        (node as HTMLOptionElement).selected = Boolean(val);
-      } else if (key === "hidden") {
-        node.hidden = Boolean(val);
-      } else if (key === "readOnly") {
-        (node as HTMLInputElement | HTMLTextAreaElement).readOnly = Boolean(val);
-      } else if (key === "tabIndex") {
-        node.tabIndex = Number(val);
-      } else if (key === "spellcheck") {
-        node.spellcheck = Boolean(val);
-      } else if (key === "minLength") {
-        (node as HTMLInputElement | HTMLTextAreaElement).minLength = Number(val);
-      } else if (key === "maxLength") {
-        (node as HTMLInputElement | HTMLTextAreaElement).maxLength = Number(val);
-      } else if (key === "rows") {
-        (node as HTMLTextAreaElement).rows = Number(val);
+      } else if (key === "checked" || key === "disabled" || key === "selected" || key === "hidden" || key === "readOnly" || key === "spellcheck") {
+        (node as unknown as Record<string, unknown>)[key] = Boolean(val);
+      } else if (key === "tabIndex" || key === "minLength" || key === "maxLength" || key === "rows") {
+        (node as unknown as Record<string, unknown>)[key] = Number(val);
       } else if (val === true) {
         node.setAttribute(key, "");
       } else {
@@ -237,15 +221,11 @@ const ICONS: Record<IconName, SvgShape[]> = {
 export function svgIcon(name: IconName, size = 16, className = "ico-svg"): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("width", String(size));
-  svg.setAttribute("height", String(size));
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2");
-  svg.setAttribute("stroke-linecap", "round");
-  svg.setAttribute("stroke-linejoin", "round");
-  svg.setAttribute("aria-hidden", "true");
+  for (const [k, v] of Object.entries({
+    viewBox: "0 0 24 24", width: String(size), height: String(size), fill: "none",
+    stroke: "currentColor", "stroke-width": "2", "stroke-linecap": "round",
+    "stroke-linejoin": "round", "aria-hidden": "true",
+  })) svg.setAttribute(k, v);
   if (className) svg.setAttribute("class", className);
 
   for (const shape of ICONS[name]) {
@@ -483,11 +463,10 @@ export async function getActiveTabId(): Promise<number | undefined> {
   }
 }
 
-export async function openSafeUrl(
-  rawUrl: string | null | undefined,
-  options?: { currentTab?: boolean; fallback?: string }
+async function openResolvedUrl(
+  safe: string,
+  options?: { currentTab?: boolean }
 ): Promise<void> {
-  const safe = sanitizeHttpUrl(rawUrl, options?.fallback ?? DEFAULT_RELAY_URL);
   if (options?.currentTab) {
     window.location.assign(safe);
     return;
@@ -504,6 +483,13 @@ export async function openSafeUrl(
   window.open(safe, "_blank", "noopener,noreferrer");
 }
 
+export async function openSafeUrl(
+  rawUrl: string | null | undefined,
+  options?: { currentTab?: boolean; fallback?: string }
+): Promise<void> {
+  return openResolvedUrl(sanitizeHttpUrl(rawUrl, options?.fallback ?? DEFAULT_RELAY_URL), options);
+}
+
 /**
  * Open a relay URL only after relay validation (parseSafeRelayUrl), so a
  * public http:// relay URL is never opened and cannot leak the relay token
@@ -513,24 +499,10 @@ export async function openSafeRelayUrl(
   rawUrl: string | null | undefined,
   options?: { currentTab?: boolean; fallback?: string }
 ): Promise<void> {
-  const safe = sanitizeRelayUrlOrFallback(
-    rawUrl,
-    options?.fallback ?? DEFAULT_RELAY_URL
+  return openResolvedUrl(
+    sanitizeRelayUrlOrFallback(rawUrl, options?.fallback ?? DEFAULT_RELAY_URL),
+    options
   );
-  if (options?.currentTab) {
-    window.location.assign(safe);
-    return;
-  }
-  try {
-    const api = getExtensionApi();
-    if (api?.tabs?.create) {
-      await api.tabs.create({ url: safe });
-      return;
-    }
-  } catch {
-    // Fall back to window.open below if tabs.create fails.
-  }
-  window.open(safe, "_blank", "noopener,noreferrer");
 }
 
 export async function openOptionsPage(): Promise<void> {
@@ -620,34 +592,21 @@ export function browserDisplayName(browser: BrowserName | string | undefined): s
   return "Chrome";
 }
 
+const CATEGORY_LABELS: Record<string, string> = {
+  study: "Study", research: "Research", reference: "Reference",
+  distraction: "Distraction", neutral: "Neutral",
+};
+
 export function categoryLabel(category: DomainCategory | null | undefined): string {
-  switch (category) {
-    case "study":
-      return "Study";
-    case "research":
-      return "Research";
-    case "reference":
-      return "Reference";
-    case "distraction":
-      return "Distraction";
-    case "neutral":
-      return "Neutral";
-    default:
-      return "Internal";
-  }
+  return (category && CATEGORY_LABELS[category]) || "Internal";
 }
 
+const MODE_LABELS: Record<FocusMode, string> = {
+  study_blocks: "Study Blocks", strict_study: "Strict Only", always: "Always On", off: "Off",
+};
+
 export function modeLabel(mode: FocusMode): string {
-  switch (mode) {
-    case "study_blocks":
-      return "Study Blocks";
-    case "strict_study":
-      return "Strict Only";
-    case "always":
-      return "Always On";
-    case "off":
-      return "Off";
-  }
+  return MODE_LABELS[mode];
 }
 
 export function emptyInsights(): BrowserInsights {
@@ -671,4 +630,48 @@ export function emptyInsights(): BrowserInsights {
     hourly_distraction_min: new Array(24).fill(0),
     insights: [],
   };
+}
+
+
+/** Small button builder shared by popup/options (no raw markup). */
+export function btn(
+  label: string,
+  opts: {
+    class?: string;
+    disabled?: boolean;
+    title?: string;
+    icon?: IconName;
+    iconSize?: number;
+    onClick: () => void;
+  }
+): HTMLButtonElement {
+  return el(
+    "button",
+    {
+      type: "button",
+      class: opts.class ?? "btn btn-sm",
+      disabled: opts.disabled,
+      title: opts.title,
+      onClick: opts.onClick,
+    },
+    ...(opts.icon ? [svgIcon(opts.icon, opts.iconSize ?? 13)] : []),
+    label
+  ) as HTMLButtonElement;
+}
+
+/** Live 1s ticker for a running relay timer element; returns a stop function. */
+export function startLiveTimerTicker(
+  getTimer: () => RelayTimer | undefined,
+  getEl: () => HTMLElement | null
+): () => void {
+  const id = window.setInterval(() => {
+    const timer = getTimer();
+    const target = getEl();
+    if (timer?.state === "running" && target) {
+      target.textContent = formatRelayTimerText(timer, Date.now());
+    } else {
+      window.clearInterval(id);
+    }
+  }, 1000);
+  return () => window.clearInterval(id);
 }

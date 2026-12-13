@@ -1,7 +1,7 @@
 // Screenshots: paste, drop or pick an image (Canvas to-do list, a club flyer, a group chat),
 // read its text in the browser (OCR) and turn it into tasks or events the student reviews.
 
-import { addDays, fmtLocal, pad } from "../core/time";
+import { addDays, fmtLocal } from "../core/time";
 
 export interface Found { title: string; course: string; due: string | null; kind: "task" | "event"; minutes: number | null }
 
@@ -56,14 +56,8 @@ async function downscaleForOCR(file: Blob): Promise<Blob> {
  *  Concurrent calls are serialized onto the shared worker (see ocrChain). */
 export function readImage(file: Blob, onProgress: (p: number, msg: string) => void = () => {}): Promise<string> {
   const run = () => readImageOnce(file, onProgress);
-  if (ocrInFlight === 0) {
-    ocrInFlight++;
-    const p = run();
-    ocrChain = p.then(() => { ocrInFlight--; }, () => { ocrInFlight--; });
-    return p;
-  }
   ocrInFlight++;
-  const p = ocrChain.then(run, run);
+  const p = ocrInFlight === 1 ? run() : ocrChain.then(run, run);
   ocrChain = p.then(() => { ocrInFlight--; }, () => { ocrInFlight--; });
   return p;
 }
@@ -133,7 +127,7 @@ export function findDate(line: string, now: Date): string | null {
     hh = Number(m[1]) % 12 + (m[3] === "pm" ? 12 : 0);
     mm = Number(m[2] ?? 0);
   } else if ((m = l.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/))) { hh = Number(m[1]); mm = Number(m[2]); }
-  return `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}T${pad(hh)}:${pad(mm)}`;
+  return fmtLocal(new Date(day.getFullYear(), day.getMonth(), day.getDate(), hh, mm));
 }
 
 /** Remove date/time words so what's left is the title. */
@@ -180,4 +174,3 @@ export function fileFromClipboard(e: ClipboardEvent): File | null {
   return null;
 }
 
-export const nowLocal = (): string => fmtLocal(new Date());

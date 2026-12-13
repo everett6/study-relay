@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { LLMClient } from "../src/ai/llmClient";
-import { buildMatrixMarkdownSummary } from "../src/app/matrixView";
+import { buildMatrixMarkdownSummary, distinctCourseTones } from "../src/app/matrixView";
 import { Engine } from "../src/app/engine";
 import { rankTasksWithOptions } from "../src/core/matrix";
 import { Store } from "../src/core/store";
@@ -175,5 +175,45 @@ describe("imp-web-ui audit fixes (#523 #17,#19 matrix)", () => {
     const sg = readFileSync(new URL("../src/app/studyGraphView.ts", import.meta.url), "utf8");
     expect(sg).toContain("State | (() => State)");
     expect(sg).not.toContain("deps.state.tasks");
+  });
+
+  it("source guards: worksheets search re-renders only the list host (input never recreated)", async () => {
+    const { readFileSync } = await import("node:fs");
+    const wv = readFileSync(new URL("../src/app/worksheetsView.ts", import.meta.url), "utf8");
+    expect(wv).toContain("ws-list-host");
+    expect(wv).toContain("function renderListHost()");
+    expect(wv).toContain("listHost.replaceChildren");
+    expect(wv).toContain("allWorksheets");
+    // Search/track handlers must update the host in place, not rely on a
+    // caller full render() that detaches the search <input> (Playwright stale).
+    const idx = wv.indexOf("searchInput.oninput");
+    expect(idx).toBeGreaterThan(-1);
+    expect(wv.slice(idx, idx + 500)).toContain("renderListHost()");
+  });
+
+  it("distinctCourseTones: <=6 courses never share a tone (hash collisions resolved)", () => {
+    // main.ts hash collisions (e.g. Bio/USAAIO/ACT all violet) must be resolved.
+    const hash = (c: string) => { let x = 0; for (const ch of c) x = (x * 31 + ch.charCodeAt(0)) >>> 0; return ["violet", "blue", "green", "orange", "pink", "teal"][x % 6]; };
+    const courses = ["AIME", "PHYSICS", "Bio", "Calc", "USAAIO", "ACT"];
+    const tones = distinctCourseTones(courses, hash);
+    expect(new Set(tones.values()).size).toBe(courses.length);
+    expect(tones.get("AIME")).toBe(hash("AIME")); // first course keeps its hash tone
+    expect(tones.get("USAAIO")).not.toBe(hash("USAAIO")); // violet collision bumped to unused tone
+  });
+
+  it("source guards: linked fresh-token copy + single Revoked badge; study-graph server-vs-local labels", async () => {
+    const { readFileSync } = await import("node:fs");
+    const linked = readFileSync(new URL("../src/app/linkedAccountsView.ts", import.meta.url), "utf8");
+    expect(linked).toContain("freshTokens");
+    expect(linked).toContain("freshTokens.set(account.id, account.token)");
+    expect(linked).toContain("a.token ?? freshTokens.get(a.id)");
+    expect(linked).toContain("await refresh(true)");
+    expect(linked).toContain("linked-account-revoked-badge");
+    expect(linked).not.toContain('revoked ? "Revoked" : "Revoke"');
+    const sg = readFileSync(new URL("../src/app/studyGraphView.ts", import.meta.url), "utf8");
+    expect(sg).toContain("server nodes");
+    expect(sg).toContain("cards show local graph");
+    expect(sg).toContain('kpiCard("Nodes (local)"');
+    expect(sg).toContain('kpiCard("Edges (local)"');
   });
 });

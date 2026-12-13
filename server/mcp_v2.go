@@ -668,15 +668,15 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 						matched = true
 						if op.Date != "" && op.Start != "" {
 							dur := 45 * time.Minute
-							if sT, e1 := time.ParseInLocation(localLayout, b.Start, s.loc); e1 == nil {
-								if eT, e2 := time.ParseInLocation(localLayout, b.End, s.loc); e2 == nil && eT.After(sT) {
+							if sT, e1 := parseLocalInLoc(b.Start, s.loc); e1 == nil {
+								if eT, e2 := parseLocalInLoc(b.End, s.loc); e2 == nil && eT.After(sT) {
 									dur = eT.Sub(sT)
 								}
 							}
-							if ns, e1 := time.ParseInLocation(localLayout, op.Date+"T"+op.Start, s.loc); e1 == nil {
+							if ns, e1 := parseLocalInLoc(op.Date+"T"+op.Start, s.loc); e1 == nil {
 								ne := ns.Add(dur)
 								if op.End != "" {
-									if pe, e2 := time.ParseInLocation(localLayout, op.Date+"T"+op.End, s.loc); e2 == nil && pe.After(ns) {
+									if pe, e2 := parseLocalInLoc(op.Date+"T"+op.End, s.loc); e2 == nil && pe.After(ns) {
 										ne = pe
 									}
 								}
@@ -726,8 +726,8 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 					itemErrors = append(itemErrors, "schedule_block requires date, start, end, and title")
 					continue
 				}
-				ns, e1 := time.ParseInLocation(localLayout, op.Date+"T"+op.Start, s.loc)
-				ne, e2 := time.ParseInLocation(localLayout, op.Date+"T"+op.End, s.loc)
+				ns, e1 := parseLocalInLoc(op.Date+"T"+op.Start, s.loc)
+				ne, e2 := parseLocalInLoc(op.Date+"T"+op.End, s.loc)
 				if e1 != nil || e2 != nil || !ne.After(ns) {
 					itemErrors = append(itemErrors, fmt.Sprintf("invalid schedule_block time range %s %s-%s", op.Date, op.Start, op.End))
 					continue
@@ -1119,7 +1119,7 @@ func (s *Server) toolDailyBriefing(date string) (map[string]any, error) {
 			"course": g.Course, "score": g.Score, "grade": g.Grade,
 		})
 	}
-	targetDay, _ := time.ParseInLocation(dateLayout, ds, s.loc)
+	targetDay, _ := parseDateInLoc(ds, s.loc)
 	holiday := schoolHolidayName(targetDay)
 	visibleEvents := []Event{}
 	for _, ev := range st.Events {
@@ -1175,7 +1175,7 @@ func (s *Server) toolPlanningContext(date string, days int) (map[string]any, err
 	if ds == "" {
 		ds = now.Format(dateLayout)
 	}
-	if _, err := time.ParseInLocation(dateLayout, ds, s.loc); err != nil {
+	if _, err := parseDateInLoc(ds, s.loc); err != nil {
 		return nil, fmt.Errorf("date must be YYYY-MM-DD")
 	}
 	if days <= 0 {
@@ -1232,7 +1232,7 @@ func (s *Server) toolPlanningContext(date string, days int) (map[string]any, err
 		return openTasks[i]["priority_score"].(float64) > openTasks[j]["priority_score"].(float64)
 	})
 	// "Tomorrow" is relative to the requested date ds, not always now+1.
-	baseDay, _ := time.ParseInLocation(dateLayout, ds, s.loc)
+	baseDay, _ := parseDateInLoc(ds, s.loc)
 	tomorrow := baseDay.AddDate(0, 0, 1)
 	tomorrowDate := tomorrow.Format(dateLayout)
 	tomorrowBlocks := []Block{}
@@ -1256,7 +1256,7 @@ func (s *Server) toolPlanningContext(date string, days int) (map[string]any, err
 			"course": g.Course, "score": g.Score, "grade": g.Grade,
 		})
 	}
-	targetDay, _ := time.ParseInLocation(dateLayout, ds, s.loc)
+	targetDay, _ := parseDateInLoc(ds, s.loc)
 	recent := []map[string]any{}
 	for i := len(st.Worksheets) - 1; i >= 0 && len(recent) < 10; i-- {
 		w := st.Worksheets[i]
@@ -1304,7 +1304,7 @@ func (s *Server) toolFindFreeSlots(date string, days, minMinutes int) (map[strin
 	now := s.now()
 	startDay := now
 	if date != "" {
-		if d, err := time.ParseInLocation(dateLayout, date, s.loc); err == nil {
+		if d, err := parseDateInLoc(date, s.loc); err == nil {
 			startDay = d
 		}
 	}
@@ -1391,7 +1391,7 @@ func (s *Server) toolRescheduleMissed(date string) (map[string]any, error) {
 		kept := make([]Block, 0, len(st.Blocks))
 		for _, b := range st.Blocks {
 			if b.Date == ds && b.Status == "planned" && !b.Locked {
-				if eT, eErr := time.ParseInLocation(localLayout, b.End, s.loc); eErr == nil && !eT.After(now) {
+				if eT, eErr := parseLocalInLoc(b.End, s.loc); eErr == nil && !eT.After(now) {
 					cleared = append(cleared, b.Title)
 					continue
 				}

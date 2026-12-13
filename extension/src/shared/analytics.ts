@@ -1,14 +1,10 @@
-import { addLocalDays, formatLocalDate } from "./tracker";
+import { addLocalDays, formatLocalDate, isProductiveCategory } from "./tracker";
 import type {
   BrowserInsights,
   BrowserUsageDay,
   DomainCategory,
   DomainInsightItem,
 } from "./types";
-
-function isProductive(cat: DomainCategory): boolean {
-  return cat === "study" || cat === "research" || cat === "reference";
-}
 
 function formatHourRange(h: number): string {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -118,7 +114,7 @@ export function computeInsights(
     bypassesToday = todayDay.bypasses ?? 0;
     for (const stat of Object.values(todayDay.by_domain ?? {})) {
       const sec = Math.max(0, stat.seconds ?? 0);
-      if (isProductive(stat.category)) {
+      if (isProductiveCategory(stat.category)) {
         todayStudySec += sec;
       } else if (stat.category === "distraction") {
         todayDistSec += sec;
@@ -151,7 +147,7 @@ export function computeInsights(
     for (const [domain, stat] of Object.entries(day.by_domain ?? {})) {
       const sec = Math.max(0, stat.seconds ?? 0);
       const blk = Math.max(0, stat.blocked ?? 0);
-      if (isProductive(stat.category)) {
+      if (isProductiveCategory(stat.category)) {
         weekStudySec += sec;
       } else if (stat.category === "distraction") {
         weekDistSec += sec;
@@ -164,17 +160,13 @@ export function computeInsights(
       });
     }
 
-    for (const [hKey, sec] of Object.entries(day.hourly_study_sec ?? {})) {
-      const h = Number.parseInt(hKey, 10);
-      if (Number.isInteger(h) && h >= 0 && h < 24 && sec > 0) {
-        hourlyStudySec[h] += sec;
-      }
-    }
-
-    for (const [hKey, sec] of Object.entries(day.hourly_dist_sec ?? {})) {
-      const h = Number.parseInt(hKey, 10);
-      if (Number.isInteger(h) && h >= 0 && h < 24 && sec > 0) {
-        hourlyDistSec[h] += sec;
+    for (const [src, dst] of [
+      [day.hourly_study_sec, hourlyStudySec],
+      [day.hourly_dist_sec, hourlyDistSec],
+    ] as const) {
+      for (const [hKey, sec] of Object.entries(src ?? {})) {
+        const h = Number.parseInt(hKey, 10);
+        if (Number.isInteger(h) && h >= 0 && h < 24 && sec > 0) dst[h] += sec;
       }
     }
   }
@@ -197,7 +189,7 @@ export function computeInsights(
 
   for (const [domain, info] of domainMap.entries()) {
     const minutes = Math.round(info.seconds / 60);
-    if (isProductive(info.category)) {
+    if (isProductiveCategory(info.category)) {
       if (minutes > 0) {
         studyItems.push({
           domain,
@@ -235,19 +227,15 @@ export function computeInsights(
   const hourlyStudyMin = hourlyStudySec.map((s) => Math.round(s / 60));
   const hourlyDistractionMin = hourlyDistSec.map((s) => Math.round(s / 60));
 
-  const peakFocusHours = hourlyStudyMin
-    .map((m, h) => ({ m, h, s: hourlyStudySec[h] }))
-    .filter((x) => x.m > 0)
-    .sort((a, b) => b.s - a.s || a.h - b.h)
-    .slice(0, 3)
-    .map((x) => x.h);
-
-  const peakDistractionHours = hourlyDistractionMin
-    .map((m, h) => ({ m, h, s: hourlyDistSec[h] }))
-    .filter((x) => x.m > 0)
-    .sort((a, b) => b.s - a.s || a.h - b.h)
-    .slice(0, 3)
-    .map((x) => x.h);
+  const peakHours = (mins: number[], secs: number[]): number[] =>
+    mins
+      .map((m, h) => ({ m, h, s: secs[h] }))
+      .filter((x) => x.m > 0)
+      .sort((a, b) => b.s - a.s || a.h - b.h)
+      .slice(0, 3)
+      .map((x) => x.h);
+  const peakFocusHours = peakHours(hourlyStudyMin, hourlyStudySec);
+  const peakDistractionHours = peakHours(hourlyDistractionMin, hourlyDistSec);
 
   const insights = buildInsightMessages({
     todayStudyMin,

@@ -12,9 +12,14 @@ import { addDays, fmtDate, fmtLocal, parseLocal, startOfDay } from "../core/time
 import { customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem } from "../core/schedule";
 import { subjectFocus, type Focus } from "../core/grades";
 import { isQuestion, isSmallModel, shapeHint, smallPlan } from "./smallModel";
-import { aheadLines, browserFocusLines, BUDGETS, classNotesLines, decisionLines, estimateTokens, patternLines, fitContext, fitHistory, goalLines, isPlanningRequest, progressDigest, schoolClassLines, studyGraphLines, trendLines, vectorScore, type Depth, type Fitted, type Section } from "./context";
+import { aheadLines, browserFocusLines, BUDGETS, classNotesLines, DAY_NAMES, decisionLines, estimateTokens, openTasks, patternLines, fitContext, fitHistory, goalLines, isPlanningRequest, progressDigest, schoolClassLines, studyGraphLines, trendLines, vectorScore, type Depth, type Fitted, type Section } from "./context";
 import { BREAKDOWN_SCHEMA, checkSteps, templateSteps, type WorkStep } from "./breakdown";
 import { heuristicEstimate, intendedTools, workSignals, matchTasks, ruleParse, TOOL_SPECS, validateCalls, splitClauses, type Estimate, type ToolCall, type ToolName } from "./heuristics";
+
+/** Last 16 usable chat turns, each clipped — the shape every history restore path converges on. */
+const pruneHistory = (msgs: unknown[]): AIMemoryMessage[] => (msgs as AIMemoryMessage[])
+  .filter((m) => !!m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim() !== "")
+  .slice(-16).map((m) => ({ role: m.role, content: m.content.slice(0, 3000) }));
 
 export type Backend = "native" | "transformers" | "webllm";
 export interface ModelInfo {
@@ -297,7 +302,7 @@ export function todaySoFar(state: State, now: Date): string {
 
 /** Context compression: vector-retrieved tasks matching this message, plus the ones due soonest. */
 export function relevantTasks(state: State, text: string, now: Date, max = 7): string {
-  const open = state.tasks.filter((t) => t.status === "open" && !isPianoItem(t));
+  const open = openTasks(state);
   const picked = new Map<string, Task>();
   for (const t of matchTasks(text, open).slice(0, 3)) picked.set(t.id, t);
   if (text.trim()) {
@@ -341,13 +346,12 @@ export function longRangeMilestones(state: State, now: Date, max = 12): string {
 /** The background for one message, as budgeted sections (see context.ts). */
 export function contextSections(state: State, text: string, now: Date, planning: boolean, earlier = ""): Section[] {
   const bucketSummary = state.buckets.filter((b) => b.key !== SCHOOL).map((b) => `${b.key} ${Math.round(b.logged_minutes / 60 * 10) / 10}/${b.target_hours}h`).join(", ");
-  const dn = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-  const ends = Object.entries(state.rules.school_end_by_day ?? {}).map(([d, t]) => `${dn[+d]} ${t}`).join(", ");
-  const goalDays = Object.entries(state.rules.goal_days ?? {}).map(([k, ds]) => `${k} ${ds.map((d) => dn[d]).join("/")}`).join("; ");
+  const ends = Object.entries(state.rules.school_end_by_day ?? {}).map(([d, t]) => `${DAY_NAMES[+d]} ${t}`).join(", ");
+  const goalDays = Object.entries(state.rules.goal_days ?? {}).map(([k, ds]) => `${k} ${ds.map((d) => DAY_NAMES[d]).join("/")}`).join("; ");
   const offDays = (state.rules.no_school_dates ?? []).filter((d) => d >= fmtDate(now)).join(", ");
-  const rulesSummary = `${offDays ? `no school on ${offDays}; ` : ""}school ${state.rules.school_days.map((d) => dn[d]).join("/")} ${state.rules.school_start}-${state.rules.school_end}${ends ? ` (out ${ends})` : ""}, ` +
+  const rulesSummary = `${offDays ? `no school on ${offDays}; ` : ""}school ${state.rules.school_days.map((d) => DAY_NAMES[d]).join("/")} ${state.rules.school_start}-${state.rules.school_end}${ends ? ` (out ${ends})` : ""}, ` +
     `${state.rules.block_min}m blocks, ${state.rules.break_min}m breaks, dinner ${state.rules.dinner_start} (${state.rules.dinner_min}m), sleep ${state.rules.sleep_cutoff}` +
-    `${state.rules.rest_days?.length ? `, rest days ${state.rules.rest_days.map((d) => dn[d]).join("/")}` : ""}${goalDays ? `, goal days: ${goalDays}` : ""}`;
+    `${state.rules.rest_days?.length ? `, rest days ${state.rules.rest_days.map((d) => DAY_NAMES[d]).join("/")}` : ""}${goalDays ? `, goal days: ${goalDays}` : ""}`;
   const goals = goalLines(state, planning ? 12 : 6, now);
   const decisions = decisionLines(state, planning ? 8 : 4);
   const patterns = patternLines(state, now);
@@ -723,10 +727,7 @@ export class LLMClient {
     try {
       const raw = sessionStorage.getItem("studyflow_chat_history");
       const parsed = raw ? JSON.parse(raw) as unknown : [];
-      return Array.isArray(parsed)
-        ? parsed.filter((m): m is AIMemoryMessage => !!m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
-          .slice(-16).map((m) => ({ role: m.role, content: m.content.slice(0, 3000) }))
-        : [];
+      return Array.isArray(parsed) ? pruneHistory(parsed) : [];
     } catch { return []; }
   })();
   /** Tokens and cost of the last relay call (null for browser models and rules). */
@@ -772,18 +773,12 @@ export class LLMClient {
 
   restoreHistory(memory: AIMemoryMessage[] | undefined): void {
     if (memory === undefined) return;
-    this.chatHistory = memory
-      .filter((m) => !!m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string" && m.content.trim() !== "")
-      .slice(-16)
-      .map((m) => ({ role: m.role, content: m.content.slice(0, 3000) }));
+    this.chatHistory = pruneHistory(memory);
     try { sessionStorage.removeItem("studyflow_chat_history"); } catch { /* ignore */ }
   }
 
   private saveHistory(): void {
-    this.chatHistory = this.chatHistory
-      .filter((m) => typeof m.content === "string" && m.content.trim() !== "")
-      .slice(-16)
-      .map((m) => ({ role: m.role, content: m.content.slice(0, 3000) }));
+    this.chatHistory = pruneHistory(this.chatHistory);
     try { sessionStorage.removeItem("studyflow_chat_history"); } catch { /* ignore */ }
   }
 
@@ -836,7 +831,7 @@ export class LLMClient {
   static async nativeStatus(token = ""): Promise<{ ok: boolean; model?: string; context_window?: number; url?: string; cloud?: boolean; fallback?: boolean; auto_route?: string; pool?: string[]; quick_model?: string; plan_model?: string; error?: string }> {
     try {
       const headers: Record<string, string> = token ? { "X-Relay-Token": token } : {};
-      const r = await fetch("/api/llm/status", { headers });
+      const r = await fetch("/api/llm/status", { headers, credentials: "same-origin" });
       if (!r.ok) return { ok: false };
       return await r.json();
     } catch { return { ok: false }; }
@@ -880,7 +875,7 @@ export class LLMClient {
           // 403 round trip — never omit `model` (that falls back to the relay's paid default).
           const paused = modelInfo.deviceModel ? this.paidPausedUntil : 0;
           if (paused) chosen = "openrouter/free";
-          const r = await fetch("/api/llm/chat", { method: "POST", headers, body: JSON.stringify(chosen ? { ...request, model: chosen } : request) });
+          const r = await fetch("/api/llm/chat", { method: "POST", headers, credentials: "same-origin", body: JSON.stringify(chosen ? { ...request, model: chosen } : request) });
           const d = await r.json().catch(() => ({})) as { content?: string; reasoning?: string; error?: string | { message?: string; code?: number | string }; daily_limit?: boolean; model?: string; usage?: Omit<Usage, "model">; notice?: string };
           const errText = typeof d.error === "string" ? d.error : d.error?.message ?? "";
           this.lastNotice = d.notice ?? "";
@@ -1011,26 +1006,14 @@ export class LLMClient {
   /** `cachePrefix`: the leading part of `system` that is the same on every call (reused from the KV cache). */
   private async json(system: string, user: string, maxTokens = 400, cachePrefix = system, schema?: object, history: Array<{ role: "user" | "assistant"; content: string }> = []): Promise<unknown> {
     if (!this.engine) return null;
-    let txt: string;
     this.lastThinking = "";
-    const req = (withFmt: boolean) => ({
-      messages: [{ role: "system", content: system }, ...history, { role: "user", content: user }],
-      temperature: 0.1, max_tokens: this.thinking ? maxTokens + 1024 : maxTokens,
-      ...(withFmt ? { response_format: { type: "json_object" as const } } : {}), enable_thinking: this.thinking, cache_prefix: cachePrefix, purpose: "quick",
-      ...(schema ? { json_schema: JSON.stringify(schema) } : {}),
-    });
     try {
-      txt = await this.engine.chat(req(true));
+      return (await this.jsonCall(system, user, maxTokens, cachePrefix, schema, history)).value;
     } catch (e) {
-      // Some :free models reject response_format (HTTP 400): retry once without it.
-      if (!/response_format|400/i.test(String((e as Error)?.message ?? e))) { this.lastRaw = `ERROR: ${String(e)}`; throw e; }
-      try { txt = await this.engine.chat(req(false)); }
-      catch (e2) { this.lastRaw = `ERROR: ${String(e2)}`; throw e2; }
+      // Some :free models reject response_format (HTTP 400): retry once without it (inside jsonCall).
+      this.lastRaw = `ERROR: ${String(e)}`;
+      throw e;
     }
-    this.lastRaw = txt;
-    const thinkMatch = txt.match(/<think>([\s\S]*?)<\/think>/);
-    this.lastThinking = thinkMatch?.[1]?.trim() ?? "";
-    return parseJSONReply(txt);
   }
 
   /** Same as json() but returns this call's raw text + reasoning (safe against concurrent calls). */
@@ -1333,7 +1316,7 @@ export class LLMClient {
     const parts = splitClauses(text).length;
     const distrusted = new Set(this.distrusted);
     const trusted = (calls: ToolCall[]) => !calls.some((c) => distrusted.has(c.tool));
-    const open = state.tasks.filter((t) => t.status === "open" && !isPianoItem(t));
+    const open = openTasks(state);
     const found = (c: ToolCall) => typeof c.args.task_query !== "string" || matchTasks(c.args.task_query, open).length > 0;
     if (!this.deviceEngine) return null;
     try {

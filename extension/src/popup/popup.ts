@@ -1,4 +1,5 @@
 import {
+  btn,
   browserDisplayName,
   categoryLabel,
   clear,
@@ -8,13 +9,16 @@ import {
   formatMinutes,
   formatRelayTimerText,
   formatSyncAgo,
+  modeLabel,
   isRelayHost,
   openOptionsPage,
   openSafeRelayUrl,
   sanitizeRelayUrlOrFallback,
   sendExtMessage,
+  startLiveTimerTicker,
   svgIcon,
 } from "../shared/dom";
+import { errorMessage } from "../shared/relayClient";
 import type {
   ActiveBypass,
   ActiveTabInfoResponse,
@@ -37,7 +41,7 @@ let currentState: PopupStateResponse | null = null;
 let busy = false;
 let noticeBanner: { tone: "ok" | "warn" | "danger" | "info"; text: string } | null = null;
 let liveTimerEl: HTMLSpanElement | null = null;
-let timerIntervalId: number | null = null;
+let stopLiveTimer: (() => void) | null = null;
 let quickTaskOpen = false;
 let quickTaskDraft: {
   title: string;
@@ -48,22 +52,17 @@ let quickTaskDraft: {
 } | null = null;
 
 function stopLiveTimerTicker(): void {
-  if (timerIntervalId !== null) {
-    window.clearInterval(timerIntervalId);
-    timerIntervalId = null;
-  }
+  stopLiveTimer?.();
+  stopLiveTimer = null;
 }
 
-function startLiveTimerTicker(state: PopupStateResponse): void {
+function startTicker(state: PopupStateResponse): void {
   stopLiveTimerTicker();
   if (state.relay?.timer?.state === "running" && liveTimerEl) {
-    timerIntervalId = window.setInterval(() => {
-      if (liveTimerEl && currentState?.relay?.timer?.state === "running") {
-        liveTimerEl.textContent = formatRelayTimerText(currentState.relay.timer, Date.now());
-      } else {
-        stopLiveTimerTicker();
-      }
-    }, 1000);
+    stopLiveTimer = startLiveTimerTicker(
+      () => currentState?.relay?.timer,
+      () => liveTimerEl
+    );
   }
 }
 
@@ -129,52 +128,14 @@ function categoryBadgeClass(cat: DomainCategory | null): string {
 function buildTimerControls(state: PopupStateResponse): HTMLElement | null {
   const timer = state.relay?.timer;
   if (!timer || (timer.state !== "running" && timer.state !== "paused")) return null;
-  const controls: HTMLElement[] = [];
-  if (timer.state === "running") {
-    controls.push(
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn btn-sm btn-warn",
-          disabled: busy,
-          onClick: () =>
-            void runAction({ type: "CONTROL_TIMER", payload: { action: "pause" } }),
-        },
-        svgIcon("pause", 12),
-        "Pause"
-      )
-    );
-  } else {
-    controls.push(
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn btn-sm btn-ok",
-          disabled: busy,
-          onClick: () =>
-            void runAction({ type: "CONTROL_TIMER", payload: { action: "resume" } }),
-        },
-        svgIcon("play", 12),
-        "Resume"
-      )
-    );
-  }
-  controls.push(
-    el(
-      "button",
-      {
-        type: "button",
-        class: "btn btn-sm btn-danger",
-        disabled: busy,
-        onClick: () =>
-          void runAction({ type: "CONTROL_TIMER", payload: { action: "stop" } }),
-      },
-      svgIcon("ban", 12),
-      "Stop"
-    )
-  );
+  const action = (a: "pause" | "resume" | "stop") =>
+    void runAction({ type: "CONTROL_TIMER", payload: { action: a } });
+  const controls = [
+    timer.state === "running"
+      ? btn("Pause", { class: "btn btn-sm btn-warn", disabled: busy, icon: "pause", iconSize: 12, onClick: () => action("pause") })
+      : btn("Resume", { class: "btn btn-sm btn-ok", disabled: busy, icon: "play", iconSize: 12, onClick: () => action("resume") }),
+    btn("Stop", { class: "btn btn-sm btn-danger", disabled: busy, icon: "ban", iconSize: 12, onClick: () => action("stop") }),
+  ];
   return el(
     "div",
     { class: "timer-controls", role: "group", "aria-label": "Focus timer controls" },
@@ -191,27 +152,22 @@ function buildTopTaskRow(state: PopupStateResponse, task: RelayTask): HTMLElemen
   ];
   if (!isActiveTask && canFocus) {
     right.push(
-      el(
-        "button",
-        {
-          type: "button",
-          class: "btn btn-sm btn-primary focus-btn",
-          disabled: busy,
-          title: `Start focus timer for ${task.title}`,
-          onClick: () =>
-            void runAction({
-              type: "CONTROL_TIMER",
-              payload: {
-                action: "start",
-                task_id: task.id,
-                ...(typeof task.remaining_min === "number" && task.remaining_min > 0
-                  ? { minutes: Math.round(task.remaining_min) }
-                  : {}),
-              },
-            }),
-        },
-        "▶ Focus"
-      )
+      btn("▶ Focus", {
+        class: "btn btn-sm btn-primary focus-btn",
+        disabled: busy,
+        title: `Start focus timer for ${task.title}`,
+        onClick: () =>
+          void runAction({
+            type: "CONTROL_TIMER",
+            payload: {
+              action: "start",
+              task_id: task.id,
+              ...(typeof task.remaining_min === "number" && task.remaining_min > 0
+                ? { minutes: Math.round(task.remaining_min) }
+                : {}),
+            },
+          }),
+      })
     );
   } else if (isActiveTask) {
     right.push(el("span", { class: "badge badge-ok" }, "Focusing"));
@@ -654,12 +610,7 @@ function buildOnTrackBanner(state: PopupStateResponse): HTMLElement {
 }
 
 function buildFocusModeStrip(state: PopupStateResponse): HTMLElement {
-  const modes: Array<{ id: FocusMode; label: string }> = [
-    { id: "study_blocks", label: "Study Blocks" },
-    { id: "strict_study", label: "Strict Only" },
-    { id: "always", label: "Always On" },
-    { id: "off", label: "Off" },
-  ];
+  const modes: FocusMode[] = ["study_blocks", "strict_study", "always", "off"];
 
   const now = Date.now();
   const isPaused = state.settings.pauseUntilMs > now;
@@ -684,20 +635,17 @@ function buildFocusModeStrip(state: PopupStateResponse): HTMLElement {
     el(
       "div",
       { class: "mode-pills", role: "group", "aria-label": "Focus mode" },
-      modes.map((m) =>
+      modes.map((id) =>
         el(
           "button",
           {
             type: "button",
-            class:
-              state.settings.mode === m.id
-                ? "mode-pill is-selected"
-                : "mode-pill",
+            class: state.settings.mode === id ? "mode-pill is-selected" : "mode-pill",
             disabled: busy,
-            "aria-pressed": state.settings.mode === m.id ? "true" : "false",
-            onClick: () => void runAction({ type: "SET_MODE", mode: m.id }),
+            "aria-pressed": state.settings.mode === id ? "true" : "false",
+            onClick: () => void runAction({ type: "SET_MODE", mode: id }),
           },
-          m.label
+          modeLabel(id)
         )
       )
     ),
@@ -804,54 +752,21 @@ function buildThisSiteCard(state: PopupStateResponse): HTMLElement {
         : el(
             "div",
             { class: "site-actions" },
-            el(
-              "button",
-              {
-                type: "button",
-                class: inBlocklist ? "btn btn-sm btn-danger" : "btn btn-sm",
-                disabled: busy,
-                onClick: () =>
-                  void runAction({
-                    type: "QUICK_DOMAIN_ACTION",
-                    domain,
-                    action: "block",
-                  }),
-              },
-              svgIcon("ban", 13),
-              "Block site"
-            ),
-            el(
-              "button",
-              {
-                type: "button",
-                class: inAllowlist ? "btn btn-sm btn-ok" : "btn btn-sm",
-                disabled: busy,
-                onClick: () =>
-                  void runAction({
-                    type: "QUICK_DOMAIN_ACTION",
-                    domain,
-                    action: "allow",
-                  }),
-              },
-              svgIcon("check", 13),
-              "Allow site"
-            ),
-            el(
-              "button",
-              {
-                type: "button",
-                class: "btn btn-sm",
-                disabled: busy || (!inBlocklist && !inAllowlist),
-                onClick: () =>
-                  void runAction({
-                    type: "QUICK_DOMAIN_ACTION",
-                    domain,
-                    action: "reset",
-                  }),
-              },
-              svgIcon("rotate", 13),
-              "Reset"
-            )
+            btn("Block site", {
+              class: inBlocklist ? "btn btn-sm btn-danger" : "btn btn-sm",
+              disabled: busy, icon: "ban",
+              onClick: () => void runAction({ type: "QUICK_DOMAIN_ACTION", domain, action: "block" }),
+            }),
+            btn("Allow site", {
+              class: inAllowlist ? "btn btn-sm btn-ok" : "btn btn-sm",
+              disabled: busy, icon: "check",
+              onClick: () => void runAction({ type: "QUICK_DOMAIN_ACTION", domain, action: "allow" }),
+            }),
+            btn("Reset", {
+              class: "btn btn-sm",
+              disabled: busy || (!inBlocklist && !inAllowlist), icon: "rotate",
+              onClick: () => void runAction({ type: "QUICK_DOMAIN_ACTION", domain, action: "reset" }),
+            })
           )
       : el(
           "p",
@@ -1038,7 +953,7 @@ function renderPopup(state: PopupStateResponse): void {
     buildThisSiteCard(state),
     buildSnapshotCard(state)
   );
-  startLiveTimerTicker(state);
+  startTicker(state);
 }
 
 function renderError(message: string): void {
@@ -1108,7 +1023,7 @@ async function runAction(msg: ExtMessage): Promise<void> {
   } catch (err) {
     noticeBanner = {
       tone: "danger",
-      text: err instanceof Error ? err.message : "Action failed",
+      text: errorMessage(err, "Action failed"),
     };
     if (currentState) renderPopup(currentState);
     else renderError(noticeBanner.text);
@@ -1146,7 +1061,7 @@ async function handleSyncNow(): Promise<void> {
   } catch (err) {
     noticeBanner = {
       tone: "danger",
-      text: err instanceof Error ? err.message : "Sync failed",
+      text: errorMessage(err, "Sync failed"),
     };
   } finally {
     setBusy(false);
@@ -1162,7 +1077,7 @@ async function loadInitial(): Promise<void> {
     renderPopup(currentState);
   } catch (err) {
     renderError(
-      err instanceof Error ? err.message : "Unable to load Study Flow Focus state."
+      errorMessage(err, "Unable to load Study Flow Focus state.")
     );
   } finally {
     setBusy(false);

@@ -1,7 +1,7 @@
 // Checking one chat turn: which calls can be tried on a copy, what a try changed, and whether the
 // AI's words match what really happened. No side effects here; the engine does the running.
 
-import { hm12, parseLocal, fmtDate, addDays } from "../core/time";
+import { hm12, pad, parseLocal, fmtDate, addDays } from "../core/time";
 import { SCHOOL, type Block, type State } from "../core/types";
 import type { ToolCall, ToolName } from "../ai/heuristics";
 import { PERMANENT } from "../ai/memory";
@@ -116,7 +116,7 @@ export function inventedTimes(reply: string, outcomes: Outcome[], said: string, 
       // A duration ("1:30 of work") or a due time echoed from a task is not an invented clock time.
       const raw = sentence.match(/\d{1,2}:\d{2}/)?.[0] ?? "";
       if (/\b(\d+\s*(?:h|hr|hour|min|minute)|duration|of work|work for|long)\b/i.test(sentence) && raw) continue;
-      out.push(hm12(`${from}T${String(Math.floor(opts[0] / 60)).padStart(2, "0")}:${String(opts[0] % 60).padStart(2, "0")}`));
+      out.push(hm12(`${from}T${pad(Math.floor(opts[0] / 60))}:${pad(opts[0] % 60)}`));
     }
   }
   return [...new Set(out)];

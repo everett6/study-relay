@@ -41,6 +41,22 @@ export type RelayResult<T> =
 
 export type FetchLike = typeof fetch;
 
+export function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
+const INVALID_URL_ERROR = "Invalid Relay URL (use https:// or local/Tailscale http://)";
+
+function checkedBaseUrl(
+  relayUrl: string,
+  fetchImpl: FetchLike
+): { baseUrl: string } | { error: string } {
+  const baseUrl = sanitizeRelayUrl(relayUrl);
+  if (!baseUrl) return { error: INVALID_URL_ERROR };
+  if (typeof fetchImpl !== "function") return { error: "Fetch API unavailable" };
+  return { baseUrl };
+}
+
 function isPrivateOrTailscaleHttpHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   if (
@@ -208,33 +224,16 @@ export async function fetchRelayStatus(
   relayToken: string,
   fetchImpl: FetchLike = globalThis.fetch
 ): Promise<RelayResult<RelayStatusSnapshot>> {
-  const baseUrl = sanitizeRelayUrl(relayUrl);
-  if (!baseUrl) {
-    return { ok: false, error: "Invalid Relay URL (use https:// or local/Tailscale http://)" };
-  }
-  if (typeof fetchImpl !== "function") {
-    return { ok: false, error: "Fetch API unavailable" };
-  }
-
-  try {
-    const res = await fetchImpl(`${baseUrl}/api/extension/status`, {
-      method: "GET",
-      headers: buildHeaders(relayToken, false),
-      redirect: "error",
-      signal: timeoutSignal(10_000),
-    });
-    if (!res.ok) {
-      const msg = await parseErrorMessage(res);
-      return { ok: false, error: msg, status: res.status };
-    }
-    const data = await readBoundedJson<RelayStatusSnapshot>(res);
-    return { ok: true, data, status: res.status };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : "Network error reaching Study Relay",
-    };
-  }
+  const checked = checkedBaseUrl(relayUrl, fetchImpl);
+  if ("error" in checked) return { ok: false, error: checked.error };
+  return relayRequest<RelayStatusSnapshot>(
+    checked.baseUrl,
+    relayToken,
+    "/api/extension/status",
+    { method: "GET" },
+    fetchImpl,
+    "Network error reaching Study Relay"
+  );
 }
 
 /**
@@ -247,13 +246,9 @@ export async function pushBrowserUsage(
   fetchImpl: FetchLike = globalThis.fetch,
   idempotencyKey?: string
 ): Promise<RelayResult<PushBrowserUsageResponse>> {
-  const baseUrl = sanitizeRelayUrl(relayUrl);
-  if (!baseUrl) {
-    return { ok: false, error: "Invalid Relay URL (use https:// or local/Tailscale http://)" };
-  }
-  if (typeof fetchImpl !== "function") {
-    return { ok: false, error: "Fetch API unavailable" };
-  }
+  const checked = checkedBaseUrl(relayUrl, fetchImpl);
+  if ("error" in checked) return { ok: false, error: checked.error };
+  const baseUrl = checked.baseUrl;
   // Explicit param wins; otherwise fall back to a payload-carried key. The
   // wire field is exactly `idempotency_key` (server dedupe, #541); the
   // X-Idempotency-Key header carries the same value.
@@ -265,26 +260,14 @@ export async function pushBrowserUsage(
     ? { ...payloadNoAlias, idempotency_key: cleanKey }
     : payloadNoAlias;
 
-  try {
-    const res = await fetchImpl(`${baseUrl}/api/usage/browser`, {
-      method: "POST",
-      headers: buildHeaders(relayToken, true, cleanKey),
-      body: JSON.stringify(bodyPayload),
-      redirect: "error",
-      signal: timeoutSignal(10_000),
-    });
-    if (!res.ok) {
-      const msg = await parseErrorMessage(res);
-      return { ok: false, error: msg, status: res.status };
-    }
-    const data = await readBoundedJson<PushBrowserUsageResponse>(res);
-    return { ok: true, data, status: res.status };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : "Network error syncing browser usage",
-    };
-  }
+  return relayRequest<PushBrowserUsageResponse>(
+    baseUrl,
+    relayToken,
+    "/api/usage/browser",
+    { method: "POST", body: JSON.stringify(bodyPayload), idempotencyKey: cleanKey },
+    fetchImpl,
+    "Network error syncing browser usage"
+  );
 }
 
 export function toBrowserFocusConfig(
@@ -325,19 +308,9 @@ export function sanitizeSourceUrl(rawUrl: string | null | undefined): string {
   return parsed.toString();
 }
 
-function cleanTaskTitle(raw: unknown): string {
+function cleanText(raw: unknown, max: number, collapse = true): string {
   if (typeof raw !== "string") return "";
-  return raw.replace(/\s+/g, " ").trim().slice(0, 200);
-}
-
-function cleanTaskCourse(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  return raw.replace(/\s+/g, " ").trim().slice(0, 80);
-}
-
-function cleanTaskDescription(raw: unknown): string {
-  if (typeof raw !== "string") return "";
-  return raw.trim().slice(0, 1000);
+  return (collapse ? raw.replace(/\s+/g, " ") : raw).trim().slice(0, max);
 }
 
 /** Validate/normalize a quick-capture payload; returns null when unusable. */
@@ -345,12 +318,12 @@ export function normalizeExtensionTaskPayload(
   payload: CreateExtensionTaskPayload
 ): CreateExtensionTaskPayload | null {
   if (!payload || typeof payload !== "object") return null;
-  const title = cleanTaskTitle(payload.title);
+  const title = cleanText(payload.title, 200);
   if (!title) return null;
   const out: CreateExtensionTaskPayload = { title };
-  const course = cleanTaskCourse(payload.course);
+  const course = cleanText(payload.course, 80);
   if (course) out.course = course;
-  const description = cleanTaskDescription(payload.description);
+  const description = cleanText(payload.description, 1000, false);
   if (description) out.description = description;
   if (payload.do_today === true) out.do_today = true;
   const mins = Number(payload.estimated_minutes);
@@ -374,12 +347,10 @@ export function normalizeExtensionTimerPayload(
   const out: ExtensionTimerControlPayload = { action: action as ExtensionTimerAction };
   const cleanId = (v: unknown): string =>
     typeof v === "string" ? v.trim().slice(0, 128) : "";
-  const taskId = cleanId(payload.task_id);
-  if (taskId) out.task_id = taskId;
-  const bucket = cleanId(payload.bucket);
-  if (bucket) out.bucket = bucket;
-  const blockId = cleanId(payload.block_id);
-  if (blockId) out.block_id = blockId;
+  for (const key of ["task_id", "bucket", "block_id"] as const) {
+    const v = cleanId(payload[key]);
+    if (v) out[key] = v;
+  }
   const mins = Number(payload.minutes);
   if (Number.isFinite(mins) && mins > 0) {
     out.minutes = Math.min(24 * 60, Math.max(1, Math.round(mins)));
@@ -390,6 +361,31 @@ export function normalizeExtensionTimerPayload(
   return out;
 }
 
+async function relayRequest<T>(
+  baseUrl: string,
+  relayToken: string,
+  path: string,
+  init: { method: "GET" | "POST"; body?: string; idempotencyKey?: string },
+  fetchImpl: FetchLike,
+  networkFallback: string
+): Promise<RelayResult<T>> {
+  try {
+    const res = await fetchImpl(`${baseUrl}${path}`, {
+      method: init.method,
+      headers: buildHeaders(relayToken, init.method === "POST", init.idempotencyKey),
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      redirect: "error",
+      signal: timeoutSignal(10_000),
+    });
+    if (!res.ok) {
+      return { ok: false, error: await parseErrorMessage(res), status: res.status };
+    }
+    return { ok: true, data: await readBoundedJson<T>(res), status: res.status };
+  } catch (err) {
+    return { ok: false, error: errorMessage(err, networkFallback) };
+  }
+}
+
 async function postExtensionJson<T>(
   baseUrl: string,
   relayToken: string,
@@ -397,26 +393,14 @@ async function postExtensionJson<T>(
   payload: unknown,
   fetchImpl: FetchLike
 ): Promise<RelayResult<T>> {
-  try {
-    const res = await fetchImpl(`${baseUrl}${path}`, {
-      method: "POST",
-      headers: buildHeaders(relayToken, true),
-      body: JSON.stringify(payload),
-      redirect: "error",
-      signal: timeoutSignal(10_000),
-    });
-    if (!res.ok) {
-      const msg = await parseErrorMessage(res);
-      return { ok: false, error: msg, status: res.status };
-    }
-    const data = await readBoundedJson<T>(res);
-    return { ok: true, data, status: res.status };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err instanceof Error ? err.message : "Network error reaching Study Relay",
-    };
-  }
+  return relayRequest<T>(
+    baseUrl,
+    relayToken,
+    path,
+    { method: "POST", body: JSON.stringify(payload) },
+    fetchImpl,
+    "Network error reaching Study Relay"
+  );
 }
 
 /**
@@ -429,13 +413,9 @@ export async function createExtensionTask(
   payload: CreateExtensionTaskPayload,
   fetchImpl: FetchLike = globalThis.fetch
 ): Promise<RelayResult<CreateExtensionTaskResponse>> {
-  const baseUrl = sanitizeRelayUrl(relayUrl);
-  if (!baseUrl) {
-    return { ok: false, error: "Invalid Relay URL (use https:// or local/Tailscale http://)" };
-  }
-  if (typeof fetchImpl !== "function") {
-    return { ok: false, error: "Fetch API unavailable" };
-  }
+  const checked = checkedBaseUrl(relayUrl, fetchImpl);
+  if ("error" in checked) return { ok: false, error: checked.error };
+  const baseUrl = checked.baseUrl;
   const clean = normalizeExtensionTaskPayload(payload);
   if (!clean) {
     return { ok: false, error: "Please enter a task title" };
@@ -460,13 +440,9 @@ export async function controlExtensionTimer(
   payload: ExtensionTimerControlPayload,
   fetchImpl: FetchLike = globalThis.fetch
 ): Promise<RelayResult<ExtensionTimerControlResponse>> {
-  const baseUrl = sanitizeRelayUrl(relayUrl);
-  if (!baseUrl) {
-    return { ok: false, error: "Invalid Relay URL (use https:// or local/Tailscale http://)" };
-  }
-  if (typeof fetchImpl !== "function") {
-    return { ok: false, error: "Fetch API unavailable" };
-  }
+  const checked = checkedBaseUrl(relayUrl, fetchImpl);
+  if ("error" in checked) return { ok: false, error: checked.error };
+  const baseUrl = checked.baseUrl;
   const clean = normalizeExtensionTimerPayload(payload);
   if (!clean) {
     return { ok: false, error: "Invalid timer action" };

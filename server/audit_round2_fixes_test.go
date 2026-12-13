@@ -1025,3 +1025,129 @@ func TestAudit527IdempotencyMultiDateAndConcurrent(t *testing.T) {
 		t.Fatalf("concurrent retries blocked=%d want 8 (3+5, applied once)", got)
 	}
 }
+
+// --- sf_session cookie: cross-device sign-in (Safari ITP / lost localStorage) ---
+
+func sessionCookieOf(t *testing.T, rec *httptest.ResponseRecorder) *http.Cookie {
+	t.Helper()
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == "sf_session" {
+			return c
+		}
+	}
+	return nil
+}
+
+func TestSessionCookieLoginSessionLogoutAndCSRF(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret", RelayUser: "u", RelayPass: "p"})
+	h := s.Routes()
+	wantVal := sessionCookieValue("relay-secret")
+	if wantVal == "relay-secret" || len(wantVal) != 64 {
+		t.Fatalf("cookie value must be a sha256 hex digest, not raw token: %q", wantVal)
+	}
+	// Login sets the cookie (and still returns the token for pairing clients).
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"username":"u","password":"p"}`)))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"token":"relay-secret"`) {
+		t.Fatalf("login: %d %s", rec.Code, rec.Body.String())
+	}
+	c := sessionCookieOf(t, rec)
+	if c == nil || c.Value != wantVal || !c.HttpOnly || c.Path != "/" || c.SameSite != http.SameSiteLaxMode || c.MaxAge != 2592000 {
+		t.Fatalf("login cookie = %+v, want HttpOnly Path=/ SameSite=Lax MaxAge=2592000 value=%s", c, wantVal)
+	}
+	if strings.Contains(rec.Header().Get("Set-Cookie"), "relay-secret") {
+		t.Fatal("Set-Cookie must never contain the raw token")
+	}
+	// Secure only over TLS / forwarded https.
+	recTLS := httptest.NewRecorder()
+	reqTLS := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"username":"u","password":"p"}`))
+	reqTLS.Header.Set("X-Forwarded-Proto", "https")
+	h.ServeHTTP(recTLS, reqTLS)
+	if !strings.Contains(recTLS.Header().Get("Set-Cookie"), "Secure") {
+		t.Fatalf("forwarded-https login must set Secure: %s", recTLS.Header().Get("Set-Cookie"))
+	}
+	// /api/session with header auth sets/refreshes the cookie; without auth it 401s.
+	recS := httptest.NewRecorder()
+	reqS := httptest.NewRequest("POST", "/api/session", nil)
+	reqS.Header.Set("Authorization", "Bearer relay-secret")
+	h.ServeHTTP(recS, reqS)
+	if recS.Code != 200 || sessionCookieOf(t, recS) == nil {
+		t.Fatalf("session(header): %d %s", recS.Code, recS.Body.String())
+	}
+	recNo := httptest.NewRecorder()
+	h.ServeHTTP(recNo, httptest.NewRequest("POST", "/api/session", nil))
+	if recNo.Code != http.StatusUnauthorized {
+		t.Fatalf("session(no auth) = %d, want 401", recNo.Code)
+	}
+	// Cookie-only GET works; cookie-only POST same-origin works; cross-site is rejected.
+	do := func(method, path, origin, fetchSite string) int {
+		r := httptest.NewRequest(method, path, strings.NewReader(`{}`))
+		r.AddCookie(&http.Cookie{Name: "sf_session", Value: wantVal})
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		if fetchSite != "" {
+			r.Header.Set("Sec-Fetch-Site", fetchSite)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, r)
+		return rr.Code
+	}
+	if code := do("GET", "/api/sync", "", ""); code != 200 {
+		t.Fatalf("cookie GET /api/sync = %d, want 200", code)
+	}
+	if code := do("POST", "/api/session", "http://example.com", ""); code != 200 {
+		t.Fatalf("cookie POST /api/session same-origin = %d, want 200", code)
+	}
+	if code := do("POST", "/api/session", "https://evil.example", ""); code != http.StatusForbidden {
+		t.Fatalf("cookie POST cross-origin = %d, want 403", code)
+	}
+	if code := do("POST", "/api/session", "", "cross-site"); code != http.StatusForbidden {
+		t.Fatalf("cookie POST Sec-Fetch-Site=cross-site = %d, want 403", code)
+	}
+	// Header auth is unaffected by a cross-site Origin (CSRF guard is cookie-only).
+	rHdr := httptest.NewRequest("POST", "/api/session", nil)
+	rHdr.Header.Set("Authorization", "Bearer relay-secret")
+	rHdr.Header.Set("Origin", "https://evil.example")
+	rHdr.Header.Set("Sec-Fetch-Site", "cross-site")
+	recHdr := httptest.NewRecorder()
+	h.ServeHTTP(recHdr, rHdr)
+	if recHdr.Code != 200 {
+		t.Fatalf("header POST cross-site = %d, want 200", recHdr.Code)
+	}
+	// Cookie must never authenticate /mcp.
+	rMCP := httptest.NewRequest("POST", "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+	rMCP.AddCookie(&http.Cookie{Name: "sf_session", Value: wantVal})
+	recMCP := httptest.NewRecorder()
+	h.ServeHTTP(recMCP, rMCP)
+	if recMCP.Code != http.StatusUnauthorized {
+		t.Fatalf("cookie /mcp = %d, want 401", recMCP.Code)
+	}
+	// Logout clears the cookie.
+	recL := httptest.NewRecorder()
+	h.ServeHTTP(recL, httptest.NewRequest("POST", "/api/logout", nil))
+	if recL.Code != 200 || !strings.Contains(recL.Header().Get("Set-Cookie"), "Max-Age=-1") {
+		t.Fatalf("logout: %d %q", recL.Code, recL.Header().Get("Set-Cookie"))
+	}
+	// Malformed JSON must produce exactly one JSON error body (no double WriteHeader).
+	for _, tc := range []struct{ path, auth string }{
+		{"/api/discord/post", "Bearer relay-secret"},
+		{"/api/llm/chat", "Bearer relay-secret"},
+		{"/api/presets/apply", "Bearer relay-secret"},
+		{"/oauth/register", ""}, // unauthenticated route
+	} {
+		recBad := httptest.NewRecorder()
+		reqBad := httptest.NewRequest("POST", tc.path, strings.NewReader(`{bad`))
+		if tc.auth != "" {
+			reqBad.Header.Set("Authorization", tc.auth)
+		}
+		h.ServeHTTP(recBad, reqBad)
+		if recBad.Code != 400 || strings.Count(recBad.Body.String(), `"error"`) != 1 {
+			t.Fatalf("malformed %s = %d %q, want single 400 error", tc.path, recBad.Code, recBad.Body.String())
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(recBad.Body.Bytes(), &obj); err != nil {
+			t.Fatalf("malformed %s body is not one JSON object: %v %q", tc.path, err, recBad.Body.String())
+		}
+	}
+}

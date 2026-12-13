@@ -31,6 +31,7 @@ import {
   createExtensionTask,
   fetchRelayStatus,
   pushBrowserUsage,
+  errorMessage,
   sanitizeRelayUrl,
   sanitizeSourceUrl,
   toBrowserFocusConfig,
@@ -43,6 +44,7 @@ import {
   pruneOldPendingDeltas,
   recordDomainBlocked,
   recordDomainBypass,
+  clonePending,
   recordDomainVisit,
 } from "../shared/tracker";
 import {
@@ -108,6 +110,17 @@ interface StoredRuntimeState {
    *  been subtracted following a successful push. */
   pendingSyncIdempotencyKey: string;
 }
+
+// Compile-time drift guard: STORAGE_KEYS fields must exactly match
+// StoredRuntimeState fields, so saveRuntimeState's mapped iteration can
+// never silently persist `undefined` (or skip a new state field).
+type _StorageKeysExact = [keyof typeof STORAGE_KEYS] extends [keyof StoredRuntimeState]
+  ? [keyof StoredRuntimeState] extends [keyof typeof STORAGE_KEYS]
+    ? true
+    : never
+  : never;
+const _storageKeysExact: _StorageKeysExact = true;
+void _storageKeysExact;
 
 const VALID_MODES = new Set<FocusMode>(["study_blocks", "strict_study", "always", "off"]);
 
@@ -177,33 +190,22 @@ function hasEphemeralIncognitoBypass(
   return false;
 }
 
-async function withLock<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = queueTail;
-  let release!: () => void;
-  queueTail = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
+function makeLock(getTail: () => Promise<void>, setTail: (p: Promise<void>) => void) {
+  return async function <T>(fn: () => Promise<T>): Promise<T> {
+    const prev = getTail();
+    let release!: () => void;
+    setTail(new Promise<void>((resolve) => { release = resolve; }));
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
 }
 
-async function withSyncLock<T>(fn: () => Promise<T>): Promise<T> {
-  const prev = syncQueueTail;
-  let release!: () => void;
-  syncQueueTail = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-  }
-}
+const withLock = makeLock(() => queueTail, (p) => { queueTail = p; });
+const withSyncLock = makeLock(() => syncQueueTail, (p) => { syncQueueTail = p; });
 
 function normalizeSettings(raw: Partial<ExtensionSettings> | undefined): ExtensionSettings {
   const merged: ExtensionSettings = {
@@ -224,6 +226,16 @@ function normalizeSettings(raw: Partial<ExtensionSettings> | undefined): Extensi
       : 0;
   merged.syncEnabled = typeof raw?.syncEnabled === "boolean" ? raw.syncEnabled : true;
   return merged;
+}
+
+function strField<T extends string | null>(raw: Record<string, unknown>, key: string, fallback: T): string | T {
+  const v = raw[key];
+  return typeof v === "string" ? v : fallback;
+}
+
+function numField(raw: Record<string, unknown>, key: string): number {
+  const v = raw[key];
+  return typeof v === "number" ? v : 0;
 }
 
 async function loadRuntimeState(
@@ -255,35 +267,17 @@ async function loadRuntimeState(
     ),
     activeBypasses: pruneExpiredBypasses(bypassesRaw, nowMs),
     relayStatus: (raw[STORAGE_KEYS.relayStatus] as RelayStatusSnapshot | null) ?? null,
-    lastBlockedDomain:
-      typeof raw[STORAGE_KEYS.lastBlockedDomain] === "string"
-        ? (raw[STORAGE_KEYS.lastBlockedDomain] as string)
-        : null,
-    lastSyncAtMs:
-      typeof raw[STORAGE_KEYS.lastSyncAtMs] === "number"
-        ? (raw[STORAGE_KEYS.lastSyncAtMs] as number)
-        : 0,
-    lastSyncError:
-      typeof raw[STORAGE_KEYS.lastSyncError] === "string"
-        ? (raw[STORAGE_KEYS.lastSyncError] as string)
-        : "",
+    lastBlockedDomain: strField(raw, STORAGE_KEYS.lastBlockedDomain, null),
+    lastSyncAtMs: numField(raw, STORAGE_KEYS.lastSyncAtMs),
+    lastSyncError: strField(raw, STORAGE_KEYS.lastSyncError, ""),
     idleState:
       raw[STORAGE_KEYS.idleState] === "idle" || raw[STORAGE_KEYS.idleState] === "locked"
         ? (raw[STORAGE_KEYS.idleState] as IdleState)
         : "active",
     configDirty: Boolean(raw[STORAGE_KEYS.configDirty]),
-    configUpdatedAt:
-      typeof raw[STORAGE_KEYS.configUpdatedAt] === "string"
-        ? (raw[STORAGE_KEYS.configUpdatedAt] as string)
-        : "",
-    serverConfigAppliedAt:
-      typeof raw[STORAGE_KEYS.serverConfigAppliedAt] === "string"
-        ? (raw[STORAGE_KEYS.serverConfigAppliedAt] as string)
-        : "",
-    pendingSyncIdempotencyKey:
-      typeof raw[STORAGE_KEYS.pendingSyncIdempotencyKey] === "string"
-        ? (raw[STORAGE_KEYS.pendingSyncIdempotencyKey] as string)
-        : "",
+    configUpdatedAt: strField(raw, STORAGE_KEYS.configUpdatedAt, ""),
+    serverConfigAppliedAt: strField(raw, STORAGE_KEYS.serverConfigAppliedAt, ""),
+    pendingSyncIdempotencyKey: strField(raw, STORAGE_KEYS.pendingSyncIdempotencyKey, ""),
   };
 }
 
@@ -291,25 +285,11 @@ async function saveRuntimeState(api: ExtensionApi, state: StoredRuntimeState): P
   const pruneNowMs = Date.now();
   state.localDays = pruneOldDays(state.localDays, pruneNowMs);
   state.pendingDeltas = pruneOldPendingDeltas(state.pendingDeltas, pruneNowMs);
-  await storageSet(
-    {
-      [STORAGE_KEYS.settings]: state.settings,
-      [STORAGE_KEYS.activeSession]: state.activeSession,
-      [STORAGE_KEYS.localDays]: state.localDays,
-      [STORAGE_KEYS.pendingDeltas]: state.pendingDeltas,
-      [STORAGE_KEYS.activeBypasses]: state.activeBypasses,
-      [STORAGE_KEYS.relayStatus]: state.relayStatus,
-      [STORAGE_KEYS.lastBlockedDomain]: state.lastBlockedDomain,
-      [STORAGE_KEYS.lastSyncAtMs]: state.lastSyncAtMs,
-      [STORAGE_KEYS.lastSyncError]: state.lastSyncError,
-      [STORAGE_KEYS.idleState]: state.idleState,
-      [STORAGE_KEYS.configDirty]: state.configDirty,
-      [STORAGE_KEYS.configUpdatedAt]: state.configUpdatedAt,
-      [STORAGE_KEYS.serverConfigAppliedAt]: state.serverConfigAppliedAt,
-      [STORAGE_KEYS.pendingSyncIdempotencyKey]: state.pendingSyncIdempotencyKey,
-    },
-    api
-  );
+  const items: Record<string, unknown> = {};
+  for (const [field, storageKey] of Object.entries(STORAGE_KEYS) as Array<[keyof StoredRuntimeState, string]>) {
+    items[storageKey] = state[field];
+  }
+  await storageSet(items, api);
 }
 
 async function ensureAlarms(api: ExtensionApi): Promise<void> {
@@ -364,6 +344,43 @@ async function refreshEnforcement(
     api
   );
   await updateBadge(api, state, nowMs);
+}
+
+async function inspectRefreshSave(
+  api: ExtensionApi,
+  state: StoredRuntimeState,
+  nowMs: number,
+  countVisitIfNew?: boolean
+): Promise<void> {
+  const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
+  await inspectAndTrackTab(api, state, activeTab, nowMs, { countVisitIfNew });
+  await refreshEnforcement(api, state, nowMs);
+  await saveRuntimeState(api, state);
+}
+
+async function refreshSave(
+  api: ExtensionApi,
+  state: StoredRuntimeState,
+  nowMs: number
+): Promise<void> {
+  await refreshEnforcement(api, state, nowMs);
+  await saveRuntimeState(api, state);
+}
+
+async function saveAndBadge(
+  api: ExtensionApi,
+  state: StoredRuntimeState,
+  nowMs: number
+): Promise<void> {
+  await saveRuntimeState(api, state);
+  await updateBadge(api, state, nowMs);
+}
+
+function clearActiveSessionIfTab(state: StoredRuntimeState, tabId: number, nowMs: number): void {
+  if (state.activeSession?.tabId === tabId) {
+    flushActiveSessionInState(state, nowMs);
+    state.activeSession = null;
+  }
 }
 
 function buildBlockedPageUrl(
@@ -515,19 +532,9 @@ function clonePendingDeltasMap(
 ): Record<string, PendingDeltas> {
   const out: Record<string, PendingDeltas> = {};
   for (const [dateKey, p] of Object.entries(src)) {
-    const deltas: PendingDeltas["deltas"] = {};
-    for (const [domain, stat] of Object.entries(p.deltas ?? {})) {
-      deltas[domain] = { ...stat };
-    }
-    out[dateKey] = {
-      date: p.date,
-      deltas,
-      hourly_study_sec: { ...(p.hourly_study_sec ?? {}) },
-      hourly_dist_sec: { ...(p.hourly_dist_sec ?? {}) },
-      blocked_attempts: p.blocked_attempts ?? 0,
-      bypasses: p.bypasses ?? 0,
-      bypass_logs: (p.bypass_logs ?? []).map((log) => ({ ...log })),
-    };
+    const cloned = clonePending(p, p.date);
+    cloned.bypass_logs = (p.bypass_logs ?? []).map((log) => ({ ...log }));
+    out[dateKey] = cloned;
   }
   return out;
 }
@@ -636,12 +643,7 @@ async function syncWithRelay(
       const state = await loadRuntimeState(api, nowMs);
       if (!force && !state.settings.syncEnabled) {
         if (options.inspectActiveTab) {
-          const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
-          await inspectAndTrackTab(api, state, activeTab, nowMs, {
-            countVisitIfNew: options.countVisitIfNew,
-          });
-          await refreshEnforcement(api, state, nowMs);
-          await saveRuntimeState(api, state);
+          await inspectRefreshSave(api, state, nowMs, options.countVisitIfNew);
         }
         return { skip: true as const, state, nowMs };
       }
@@ -807,8 +809,7 @@ async function syncWithRelay(
           countVisitIfNew: options.countVisitIfNew,
         });
       }
-      await refreshEnforcement(api, freshState, finishNowMs);
-      await saveRuntimeState(api, freshState);
+      await refreshSave(api, freshState, finishNowMs);
       return { state: freshState, nowMs: finishNowMs };
     });
   });
@@ -1172,10 +1173,7 @@ async function handleMessage(
       if (rulesChanged) {
         markConfigDirty(state, nowMs);
       }
-      const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
-      await inspectAndTrackTab(api, state, activeTab, nowMs);
-      await refreshEnforcement(api, state, nowMs);
-      await saveRuntimeState(api, state);
+      await inspectRefreshSave(api, state, nowMs);
       return {
         shouldSync: state.settings.syncEnabled,
         popupState: state.settings.syncEnabled
@@ -1224,13 +1222,8 @@ async function handleMessage(
           await api.alarms.clear(ALARM_PAUSE);
         }
         markConfigDirty(state, nowMs);
-        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
-        await inspectAndTrackTab(api, state, activeTab, nowMs);
-        await refreshEnforcement(api, state, nowMs);
-        await saveRuntimeState(api, state);
-        if (state.settings.syncEnabled) {
-          fireBackgroundSync(api);
-        }
+        await inspectRefreshSave(api, state, nowMs);
+        if (state.settings.syncEnabled) fireBackgroundSync(api);
         return await buildPopupState(api, state, nowMs);
       }
 
@@ -1251,8 +1244,7 @@ async function handleMessage(
           const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
           await inspectAndTrackTab(api, state, activeTab, nowMs);
         }
-        await refreshEnforcement(api, state, nowMs);
-        await saveRuntimeState(api, state);
+        await refreshSave(api, state, nowMs);
         return await buildPopupState(api, state, nowMs);
       }
 
@@ -1284,13 +1276,8 @@ async function handleMessage(
           );
         }
         markConfigDirty(state, nowMs);
-        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
-        await inspectAndTrackTab(api, state, activeTab, nowMs);
-        await refreshEnforcement(api, state, nowMs);
-        await saveRuntimeState(api, state);
-        if (state.settings.syncEnabled) {
-          fireBackgroundSync(api);
-        }
+        await inspectRefreshSave(api, state, nowMs);
+        if (state.settings.syncEnabled) fireBackgroundSync(api);
         return await buildPopupState(api, state, nowMs);
       }
 
@@ -1371,11 +1358,8 @@ async function handleMessage(
         );
         state.localDays = bypassLogRes.localDays;
         state.pendingDeltas = bypassLogRes.pendingDeltas;
-        await refreshEnforcement(api, state, nowMs);
-        await saveRuntimeState(api, state);
-        if (state.settings.syncEnabled) {
-          fireBackgroundSync(api);
-        }
+        await refreshSave(api, state, nowMs);
+        if (state.settings.syncEnabled) fireBackgroundSync(api);
         return await buildPopupState(api, state, nowMs);
       }
 
@@ -1420,8 +1404,7 @@ async function handleMessage(
           }
           await api.alarms.clear(ALARM_PAUSE);
         }
-        await refreshEnforcement(api, state, nowMs);
-        await saveRuntimeState(api, state);
+        await refreshSave(api, state, nowMs);
         return await buildPopupState(api, state, nowMs);
       }
 
@@ -1467,23 +1450,15 @@ async function handleNavigationUrl(
           // Ignore malformed blocked URL params.
         }
       }
-      if (state.activeSession?.tabId === tabId) {
-        flushActiveSessionInState(state, nowMs);
-        state.activeSession = null;
-      }
-      await saveRuntimeState(api, state);
-      await updateBadge(api, state, nowMs);
+      clearActiveSessionIfTab(state, tabId, nowMs);
+      await saveAndBadge(api, state, nowMs);
       return;
     }
 
     const navDomain = extractDomain(url);
     if (navDomain && isDomainIgnored(navDomain, state.settings)) {
-      if (state.activeSession?.tabId === tabId) {
-        flushActiveSessionInState(state, nowMs);
-        state.activeSession = null;
-      }
-      await saveRuntimeState(api, state);
-      await updateBadge(api, state, nowMs);
+      clearActiveSessionIfTab(state, tabId, nowMs);
+      await saveAndBadge(api, state, nowMs);
       return;
     }
 
@@ -1491,12 +1466,20 @@ async function handleNavigationUrl(
       await inspectAndTrackTab(api, state, { ...tab, id: tabId, url }, nowMs, {
         countVisitIfNew: true,
       });
-    } else if (tab.incognito) {
+    } else {
       // Incognito navigation: ONLY the ephemeral per-tab pass may exempt a
       // tab. Persisted state.activeBypasses (granted from a normal window)
       // must never leak into private browsing — evaluate with no bypasses.
-      if (!hasEphemeralIncognitoBypass(tabId, navDomain, nowMs)) {
-        const decision = evaluateBlock(url, state.settings, state.relayStatus, [], nowMs);
+      const hasIncognitoBypass =
+        tab.incognito && hasEphemeralIncognitoBypass(tabId, navDomain, nowMs);
+      if (!hasIncognitoBypass) {
+        const decision = evaluateBlock(
+          url,
+          state.settings,
+          state.relayStatus,
+          tab.incognito ? [] : state.activeBypasses,
+          nowMs
+        );
         if (decision.blocked && decision.domain) {
           await redirectTabToBlocked(
             api,
@@ -1508,28 +1491,9 @@ async function handleNavigationUrl(
           );
         }
       }
-    } else {
-      const decision = evaluateBlock(
-        url,
-        state.settings,
-        state.relayStatus,
-        state.activeBypasses,
-        nowMs
-      );
-      if (decision.blocked && decision.domain) {
-        await redirectTabToBlocked(
-          api,
-          state,
-          { ...tab, id: tabId, url },
-          decision.domain,
-          decision.reason,
-          nowMs
-        );
-      }
     }
 
-    await saveRuntimeState(api, state);
-    await updateBadge(api, state, nowMs);
+    await saveAndBadge(api, state, nowMs);
   });
 }
 
@@ -1584,13 +1548,12 @@ export function registerBackgroundListeners(api: ExtensionApi): void {
             // Keep existing idleState on failure.
           }
         }
-        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
-        await inspectAndTrackTab(api, state, activeTab, nowMs);
-        await refreshEnforcement(api, state, nowMs);
-      } else if (alarm.name === ALARM_PAUSE || alarm.name.startsWith(ALARM_BYPASS_PREFIX)) {
-        const activeTab = await getActiveFocusedTab(api, { requireFocused: true });
-        await inspectAndTrackTab(api, state, activeTab, nowMs);
-        await refreshEnforcement(api, state, nowMs);
+        await inspectRefreshSave(api, state, nowMs);
+        return;
+      }
+      if (alarm.name === ALARM_PAUSE || alarm.name.startsWith(ALARM_BYPASS_PREFIX)) {
+        await inspectRefreshSave(api, state, nowMs);
+        return;
       }
 
       await saveRuntimeState(api, state);
@@ -1670,7 +1633,7 @@ export function registerBackgroundListeners(api: ExtensionApi): void {
       } catch (err) {
         sendResponse({
           ok: false,
-          error: err instanceof Error ? err.message : "Background handler failed",
+          error: errorMessage(err, "Background handler failed"),
         });
       }
     })();

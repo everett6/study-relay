@@ -6,6 +6,7 @@ import type { CalEvent, ClassNoteNode, CourseContext, TeacherClassProfile, Voice
 import { CONCEPT_RULES, matchConceptIds } from "../core/studyGraph";
 import { h, sheet, toast } from "./dom";
 import { speechSupported } from "./voice";
+import { pad } from "../core/time";
 
 export type { CalEvent, ClassNoteNode, CourseContext, TeacherClassProfile, VoiceSignature };
 
@@ -42,9 +43,7 @@ export function chunkLabel(ms: number): string {
 /** Elapsed recording time as MM:SS (minutes may exceed 59 for a long class). */
 export function formatElapsedTime(totalSeconds: number): string {
   const s = Number.isFinite(totalSeconds) && totalSeconds > 0 ? Math.floor(totalSeconds) : 0;
-  const mm = Math.floor(s / 60);
-  const ss = s % 60;
-  return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+  return `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
 }
 
 /** RMS microphone level (0..1) from time-domain analyser bytes centred on 128. Silence is 0. */
@@ -732,10 +731,6 @@ export const PENDING_SEND_KEY = "class_notes_pending_send";
 
 const CLASSIFY_STOPWORDS = new Set([
   ...NODE_STOPWORDS,
-  "the", "and", "for", "with", "this", "that", "have", "will", "your", "you", "are", "was", "were",
-  "what", "when", "where", "which", "about", "there", "their", "them", "then", "than", "into",
-  "from", "like", "just", "also", "some", "more", "other", "over", "under", "after", "before",
-  "today", "class", "lecture", "going", "gonna", "right", "okay", "yeah", "thing", "things",
   "mr", "mrs", "ms", "dr", "teacher", "professor", "said", "says", "tell", "told", "ask", "asked",
   "know", "think", "want", "need", "make", "made", "take", "took", "get", "got", "one", "two",
   "first", "second", "now", "then", "here", "there", "lets", "let", "us", "page", "chapter",
@@ -1172,10 +1167,12 @@ export function updateTeacherClassProfile(
   return out.slice(0, MAX_TEACHER_PROFILES);
 }
 
+const defaultStorage = (): Storage | null => (typeof localStorage !== "undefined" ? localStorage : null);
+
 /** Persisted profiles (localStorage), falling back to [] when storage is unavailable/corrupt. */
 export function loadTeacherProfiles(storage?: Pick<Storage, "getItem"> | null): TeacherClassProfile[] {
   try {
-    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const store = storage ?? defaultStorage();
     const raw = store?.getItem(PROFILES_KEY);
     return raw ? normalizeTeacherClassProfiles(JSON.parse(raw)) : [];
   } catch {
@@ -1188,7 +1185,7 @@ export function saveTeacherProfiles(
   storage?: Pick<Storage, "setItem"> | null,
 ): void {
   try {
-    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const store = storage ?? defaultStorage();
     store?.setItem(PROFILES_KEY, JSON.stringify(normalizeTeacherClassProfiles(profiles ?? [])));
   } catch { /* quota / private mode: profiles are best-effort */ }
 }
@@ -1196,7 +1193,7 @@ export function saveTeacherProfiles(
 /** Auto-send toggle (ON by default, persisted). */
 export function loadAutoSendEnabled(storage?: Pick<Storage, "getItem"> | null): boolean {
   try {
-    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const store = storage ?? defaultStorage();
     const raw = store?.getItem(AUTO_SEND_KEY);
     return raw === null || raw === undefined ? true : raw !== "0";
   } catch {
@@ -1209,7 +1206,7 @@ export function saveAutoSendEnabled(
   storage?: Pick<Storage, "setItem"> | null,
 ): void {
   try {
-    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const store = storage ?? defaultStorage();
     store?.setItem(AUTO_SEND_KEY, enabled ? "1" : "0");
   } catch { /* best-effort */ }
 }
@@ -1240,6 +1237,9 @@ const MAX_PENDING_PAYLOADS = 5;
 /** Minimum classifier confidence before finishClassAndSendToCloud learns into a teacher profile (audit #524 #6). */
 export const PROFILE_LEARN_CONFIDENCE = 0.5;
 
+/** Transcript distiller shared by the end-of-class pipeline and the notes modal. */
+export type DistillTranscriptFn = (transcript: string, opts: { model: string; className: string }) => Promise<string | { markdown: string; concepts?: string[] }>;
+
 export interface EndOfClassInput {
   text: string;
   className?: string;
@@ -1267,7 +1267,7 @@ export interface EndOfClassInput {
   /** Idempotency key (generated when omitted); a retry with the same key reuses the queued payload. */
   clientId?: string;
   apiFn?: ApiFn;
-  onDistillTranscript?: (transcript: string, opts: { model: string; className: string }) => Promise<string | { markdown: string; concepts?: string[] }>;
+  onDistillTranscript?: DistillTranscriptFn;
   onProfilesChanged?: (profiles: TeacherClassProfile[]) => void;
   onNodesChanged?: (nodes: ClassNoteNode[]) => void;
   storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null;
@@ -1313,7 +1313,7 @@ export function buildOfflineSummary(text: string, nodes: ClassNoteNode[], classN
 type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
 
 function pendingStore(storage?: PendingStorage | Pick<Storage, "getItem"> | Pick<Storage, "setItem" | "removeItem"> | null) {
-  return (storage ?? (typeof localStorage !== "undefined" ? localStorage : null)) as PendingStorage | null;
+  return (storage ?? defaultStorage()) as PendingStorage | null;
 }
 
 function parsePendingPayload(r: Record<string, unknown>): PendingClassNotePayload | null {
@@ -1808,7 +1808,7 @@ export function audioPartFilename(b: Blob, partIndex?: number, partCount?: numbe
   const dot = base.lastIndexOf(".");
   const stem = dot > 0 ? base.slice(0, dot) : base;
   const ext = dot > 0 ? base.slice(dot) : "";
-  return `${stem}-part${String(partIndex + 1).padStart(2, "0")}${ext}`;
+  return `${stem}-part${pad(partIndex + 1)}${ext}`;
 }
 
 /**
@@ -2158,7 +2158,7 @@ export async function transcribeAudioBlob(b: Blob, prompt: string): Promise<stri
   fd.append("file", b, name);
   fd.append("prompt", prompt);
   const t = typeof localStorage !== "undefined" ? localStorage.getItem("relay_token") : null;
-  const r = await fetchWithTimeout("/api/class-notes/transcribe", { method: "POST", body: fd, headers: t ? { "X-Relay-Token": t } : {} });
+  const r = await fetchWithTimeout("/api/class-notes/transcribe", { method: "POST", credentials: "same-origin", body: fd, headers: t ? { "X-Relay-Token": t } : {} });
   const j = await r.json().catch(() => ({})) as { text?: string; error?: string };
   if (!r.ok) throw new Error(j.error ?? `transcriber ${r.status}`);
   return j.text ?? "";
@@ -2178,7 +2178,7 @@ export async function uploadClassAudioBlob(
   fd.append("class", className || "Class");
   if (folderId) fd.append("folder_id", folderId);
   const t = typeof localStorage !== "undefined" ? localStorage.getItem("relay_token") : null;
-  const r = await fetchWithTimeout("/api/class-notes/audio", { method: "POST", body: fd, headers: t ? { "X-Relay-Token": t } : {} });
+  const r = await fetchWithTimeout("/api/class-notes/audio", { method: "POST", credentials: "same-origin", body: fd, headers: t ? { "X-Relay-Token": t } : {} });
   const j = await r.json().catch(() => ({})) as { name?: string; url?: string; error?: string };
   if (!r.ok) throw new Error(j.error ?? `audio upload ${r.status}`);
   return { name: j.name ?? name, url: j.url ?? "" };
@@ -2190,7 +2190,7 @@ export interface ClassNotesDeps {
   /** Add the homework extracted by Summarize & Extract HW as real tasks (wired in main.ts). */
   onAddTasks?: (tasks: ExtractedTask[]) => void | Promise<void>;
   /** Custom distillation; defaults to /api/llm/models + /api/llm/chat via the relay. May also return structured concepts. */
-  onDistillTranscript?: (transcript: string, opts: { model: string; className: string }) => Promise<string | { markdown: string; concepts?: string[] }>;
+  onDistillTranscript?: DistillTranscriptFn;
   apiFn?: ApiFn;
   /** Graph-primed + persisted nodes for this session (wired in main.ts); merged with server nodes. */
   initialNodes?: ClassNoteNode[];
@@ -2611,7 +2611,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       toast("Lecture distilled below.", "ok");
     } catch (e) {
       toast(`Couldn't distill the transcript: ${(e as Error).message}`, "warn");
-      live.textContent = "";
+      live.textContent = `Couldn't distill the transcript: ${(e as Error).message}`;
     } finally { distillBtn.disabled = false; }
   };
   addHwBtn.onclick = async () => {

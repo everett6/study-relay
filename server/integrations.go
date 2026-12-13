@@ -1034,8 +1034,7 @@ func (s *Server) knowledgeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	refresh := q.Get("refresh") == "1" || strings.EqualFold(q.Get("refresh"), "true")
 	out, err := s.knowledgeSnapshot(q.Get("topic"), q.Get("course"), q.Get("q"), refresh)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)

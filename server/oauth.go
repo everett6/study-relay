@@ -167,7 +167,10 @@ func (s *Server) oauthRegisterHTTP(w http.ResponseWriter, r *http.Request) {
 		ClientName   string   `json:"client_name"`
 		RedirectURIs []string `json:"redirect_uris"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in); err != nil || len(in.RedirectURIs) == 0 {
+	if !decodeJSON(w, r, 16<<10, &in, "redirect_uris required") {
+		return
+	}
+	if len(in.RedirectURIs) == 0 {
 		httpError(w, http.StatusBadRequest, "redirect_uris required")
 		return
 	}
@@ -309,8 +312,7 @@ func (s *Server) oauthTokenHTTP(w http.ResponseWriter, r *http.Request) {
 			RefreshToken string `json:"refresh_token"`
 			ClientID     string `json:"client_id"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in); err != nil {
-			httpError(w, http.StatusBadRequest, "bad json")
+		if !decodeJSON(w, r, 16<<10, &in, "bad json") {
 			return
 		}
 		grant, code, redirectURI, verifier, rt, clientID = in.GrantType, in.Code, in.RedirectURI, in.CodeVerifier, in.RefreshToken, in.ClientID

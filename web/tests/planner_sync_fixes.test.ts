@@ -532,21 +532,20 @@ describe("audit #529 #2 clearLocalSession stops in-flight work resurrecting the 
   });
 });
 
-describe("audit #529 #1 unreadable local copy", () => {
+describe("broken IDB cache never blocks sync (relay is source of truth)", () => {
   const g = globalThis as unknown as Record<string, unknown>;
   afterEach(() => { delete g.indexedDB; });
 
-  it("kvGet/kvSet throw when indexedDB exists but is unusable; clean no-op when absent", async () => {
+  it("kvGet is fail-soft when indexedDB exists but is unusable; clean no-op when absent", async () => {
     delete g.indexedDB;
     await expect(kvGet("doc")).resolves.toBeUndefined();
     await expect(kvSet("doc", 1)).resolves.toBeUndefined();
     g.indexedDB = { open: () => { throw new Error("blocked"); } };
-    // idb() caches its promise module-wide; a throwing open() rejects the
-    // cached promise — either way kvGet must reject, not fake an empty store.
-    await expect(kvGet("doc")).rejects.toBeTruthy();
+    // Fail-soft: a blocked/private-mode IDB reads as "nothing cached", never throws.
+    await expect(kvGet("doc")).resolves.toBeUndefined();
   });
 
-  it("load() marks status unreadable and refuses to pull over the local copy", async () => {
+  it("load() still pulls from the relay when IDB is unavailable, and clears stale auth errors", async () => {
     g.indexedDB = { open: () => { throw new Error("blocked"); } };
     let gets = 0;
     const t: Transport = {
@@ -554,14 +553,43 @@ describe("audit #529 #1 unreadable local copy", () => {
       async put() { return { ok: true as const, version: 10 }; },
     };
     const store = new Store(t, true);
+    store.lastError = "RelayError: sync 401"; // stale boot-time auth error
     await store.load();
-    expect((store.status as string)).toBe("unreadable");
-    expect(store.lastError).toMatch(/unreadable/i);
-    expect(gets).toBe(0); // load did not pull over the unreadable copy
-    expect(await store.pull()).toBe(false);
-    expect(gets).toBe(0);
-    expect(store.version).toBe(0);
+    expect(gets).toBeGreaterThan(0); // load pulled despite the broken cache
+    expect(store.version).toBe(9);
+    expect(store.status).toBe("synced");
+    expect(store.lastError).toBe(""); // successful pull cleared the stale 401
+    // Up-to-date poll also clears a stale error (the new-device login bug).
+    store.lastError = "RelayError: sync 401";
+    expect(await store.pull()).toBe(false); // same version: nothing changed
+    expect(store.lastError).toBe("");
+    // Edits still work with a broken cache (persist fails soft, sync continues).
+    store.update((s) => { s.buckets[0].target_hours = 3; });
+    await store.flush();
+    expect(store.state.buckets[0].target_hours).toBe(3);
   });
+
+  it("load() still pulls when the IDB open request hangs forever (no callbacks)", async () => {
+    // A wedged/blocked IDB whose open request never fires must not wedge
+    // load() before pull(): the 3s timeout fails soft to "no cache".
+    // Fresh module so the cached dbPromise from earlier tests can't mask it.
+    const { vi } = await import("vitest");
+    vi.resetModules();
+    const fresh = await import("../src/core/store");
+    g.indexedDB = { open: () => ({}) };
+    const t: Transport = {
+      async get() { return { version: 7, state: defaultState() }; },
+      async put() { return { ok: true as const, version: 8 }; },
+    };
+    const store = new fresh.Store(t, true);
+    const started = Date.now();
+    await store.load();
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(2500); // the timeout really engaged
+    expect(elapsed).toBeLessThan(9000); // two sequential kvGets, each timed out
+    expect(store.version).toBe(7);
+    expect(store.status).toBe("synced");
+  }, 15000);
 });
 
 describe("verify-r3-web residuals (BUG:2/3, RISK:5, GAP:9/10)", () => {

@@ -100,82 +100,68 @@ export interface AssignWorksheetInput {
   cognitive_load?: number;
 }
 
+const relayToken = (): string | null =>
+  typeof localStorage !== "undefined" ? localStorage.getItem("relay_token") : null;
+
 /** Build headers with the relay token from localStorage (browser-safe). */
 export function relayHeaders(extra?: Record<string, string>): Record<string, string> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    ...extra,
-  };
-  if (typeof localStorage !== "undefined") {
-    const token = localStorage.getItem("relay_token");
-    if (token) {
-      headers["X-Relay-Token"] = token;
-    }
-  }
+  const headers: Record<string, string> = { "Content-Type": "application/json", ...extra };
+  const token = relayToken();
+  if (token) headers["X-Relay-Token"] = token;
   return headers;
 }
 
 /** Headers for FormData uploads: token only, NO Content-Type (browser must set multipart boundary). */
 export function relayFormHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {};
-  if (typeof localStorage !== "undefined") {
-    const token = localStorage.getItem("relay_token");
-    if (token) headers["X-Relay-Token"] = token;
-  }
-  return headers;
+  const token = relayToken();
+  return token ? { "X-Relay-Token": token } : {};
 }
 
+const DRIVE_ID = "[A-Za-z0-9_-]{10,128}";
 /** Extract a Drive folder ID from a URL or bare ID string. */
 export function extractDriveFolderId(urlOrId: string): string | null {
   if (!urlOrId) return null;
-  // Bare ID: alphanumeric, hyphen, underscore, 10-128 chars
-  if (/^[A-Za-z0-9_-]{10,128}$/.test(urlOrId)) {
-    return urlOrId;
-  }
-  // drive.google.com/folders/<id>
-  const folderMatch = urlOrId.match(/\/folders\/([A-Za-z0-9_-]{10,128})/);
-  if (folderMatch) return folderMatch[1];
-  // drive.google.com?...id=<id> or &id=<id>
-  const idParamMatch = urlOrId.match(/[?&]id=([A-Za-z0-9_-]{10,128})/);
-  if (idParamMatch) return idParamMatch[1];
-  return null;
+  const m = urlOrId.match(new RegExp(`^(?:(${DRIVE_ID}))$|/folders/(${DRIVE_ID})|[?&]id=(${DRIVE_ID})`));
+  return m?.slice(1).find(Boolean) ?? null;
 }
 
 /** Build a non-empty seed payload for track Drive folders. */
 export function buildTrackDriveSeed(tracks: Track[]): { tracks: Record<string, { folder: string; files: Record<string, string>; days: Record<string, string> }> } {
   const seed: Record<string, { folder: string; files: Record<string, string>; days: Record<string, string> }> = {};
   for (const t of tracks) {
-    if (t.folder) {
-      seed[t.key] = {
-        folder: t.folder,
-        files: { ...t.files },
-        days: {},
-      };
-      for (const d of t.days) {
-        if (d.file) {
-          seed[t.key].days[String(d.day)] = d.file;
-        }
-      }
-    }
+    if (!t.folder) continue;
+    const days: Record<string, string> = {};
+    for (const d of t.days) if (d.file) days[String(d.day)] = d.file;
+    seed[t.key] = { folder: t.folder, files: { ...t.files }, days };
   }
   return { tracks: seed };
 }
 
+async function errorDetail(res: Response): Promise<string> {
+  let detail = "";
+  try {
+    const text = typeof res.clone === "function" ? await res.clone().text() : typeof res.text === "function" ? await res.text() : "";
+    try { const d = JSON.parse(text); detail = d.error || d.message || text; } catch { detail = text; }
+  } catch {
+    try { detail = await res.text(); } catch { /* fall through to json */ }
+  }
+  if (!detail && typeof res.json === "function") {
+    try { const d = await res.json(); detail = d?.error || d?.message || ""; } catch { /* keep empty */ }
+  }
+  return detail;
+}
+
 /** Throw a descriptive Error on non-OK HTTP responses. Reads body text once (no double-read). */
 async function throwOnError(res: Response): Promise<void> {
-  if (!res.ok) {
-    let detail = "";
-    try {
-      const text = typeof res.clone === "function" ? await res.clone().text() : typeof res.text === "function" ? await res.text() : "";
-      try { const data = JSON.parse(text); detail = data.error || data.message || text; } catch { detail = text; }
-    } catch {
-      try { detail = await res.text(); } catch { detail = ""; }
-    }
-    if (!detail && typeof res.json === "function") {
-      try { const data = await res.json(); detail = data?.error || data?.message || ""; } catch { /* keep empty */ }
-    }
-    throw new Error(`${res.status} ${res.statusText}: ${detail}`);
-  }
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}: ${await errorDetail(res)}`);
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  // credentials:"same-origin" so the HttpOnly sf_session cookie authenticates
+  // even when localStorage (relay_token) was wiped by Safari ITP/private mode.
+  const res = await fetch(path, { credentials: "same-origin", ...init });
+  await throwOnError(res);
+  return res.json();
 }
 
 /** Fetch worksheets (with optional filters). */
@@ -189,11 +175,7 @@ export async function fetchWorksheets(opts?: {
   if (opts?.track) params.set("track", opts.track);
   if (opts?.sync) params.set("sync", "true");
   const query = params.toString() ? `?${params.toString()}` : "";
-  const res = await fetch(`/api/worksheets${query}`, {
-    headers: relayHeaders(),
-  });
-  await throwOnError(res);
-  return res.json();
+  return requestJson<WorksheetsResponse>(`/api/worksheets${query}`, { headers: relayHeaders() });
 }
 
 /** Sync worksheets with Drive. */
@@ -202,28 +184,15 @@ export async function syncDriveWorksheets(opts?: {
   pull?: boolean;
   force?: boolean;
 }): Promise<DriveSyncReport> {
-  const res = await fetch("/api/worksheets/sync", {
-    method: "POST",
-    headers: relayHeaders(),
-    body: JSON.stringify({
-      push: opts?.push ?? true,
-      pull: opts?.pull ?? true,
-      force: opts?.force ?? false,
-    }),
+  return requestJson<DriveSyncReport>("/api/worksheets/sync", {
+    method: "POST", headers: relayHeaders(),
+    body: JSON.stringify({ push: opts?.push ?? true, pull: opts?.pull ?? true, force: opts?.force ?? false }),
   });
-  await throwOnError(res);
-  return res.json();
 }
 
 /** Create or update a worksheet. */
 export async function createOrUpdateWorksheet(input: CreateWorksheetInput): Promise<WorksheetItem> {
-  const res = await fetch("/api/worksheets", {
-    method: "POST",
-    headers: relayHeaders(),
-    body: JSON.stringify(input),
-  });
-  await throwOnError(res);
-  return res.json();
+  return requestJson<WorksheetItem>("/api/worksheets", { method: "POST", headers: relayHeaders(), body: JSON.stringify(input) });
 }
 
 /** Upload a worksheet file (multipart/form-data). */
@@ -242,6 +211,7 @@ export async function uploadWorksheetFile(
   if (opts?.format) form.append("format", opts.format);
 
   const res = await fetch("/api/worksheets/upload", {
+    credentials: "same-origin",
     method: "POST",
     headers: relayFormHeaders(), // No Content-Type: let browser set boundary
     body: form,
@@ -252,22 +222,12 @@ export async function uploadWorksheetFile(
 
 /** Assign a worksheet as a task. */
 export async function assignWorksheetAsTask(id: string, input: AssignWorksheetInput): Promise<{ task_id: string; worksheet_id: string }> {
-  const res = await fetch(`/api/worksheets/${id}/assign`, {
-    method: "POST",
-    headers: relayHeaders(),
-    body: JSON.stringify(input),
-  });
-  await throwOnError(res);
-  return res.json();
+  return requestJson(`/api/worksheets/${id}/assign`, { method: "POST", headers: relayHeaders(), body: JSON.stringify(input) });
 }
 
 /** Delete a worksheet item. */
 export async function deleteWorksheetItem(id: string): Promise<void> {
-  const res = await fetch(`/api/worksheets/${id}`, {
-    method: "DELETE",
-    headers: relayHeaders(),
-  });
-  await throwOnError(res);
+  await throwOnError(await fetch(`/api/worksheets/${id}`, { credentials: "same-origin", method: "DELETE", headers: relayHeaders() }));
 }
 
 /** Download a worksheet file (authenticated fetch -> blob -> temporary <a download>). */
@@ -277,6 +237,7 @@ export async function downloadWorksheetFile(
   fallbackName = "worksheet"
 ): Promise<void> {
   const res = await fetch(`/api/worksheets/${id}/download?format=${format}`, {
+    credentials: "same-origin",
     headers: relayHeaders(),
   });
   await throwOnError(res);

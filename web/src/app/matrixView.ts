@@ -188,6 +188,7 @@ function onMatrixKeydown(ev: KeyboardEvent): void {
 function remMinutes(t: Task): number {
   return Math.max(0, (t.human_minutes ?? t.estimated_minutes ?? 30) - (t.logged_minutes ?? 0));
 }
+const round5Min = (m: number): number => Math.round(m / 5) * 5;
 
 /** True when typing in a form control — keyboard shortcuts must not fire then. */
 export function isEditableTarget(target: EventTarget | null): boolean {
@@ -255,6 +256,22 @@ function scheduleBadgeFor(
     return { label: "At risk", tone: "risk" };
   }
   return { label: "Unscheduled", tone: "unscheduled" };
+}
+
+export const COURSE_LOAD_TONES = ["violet", "blue", "teal", "orange", "pink", "green"] as const;
+
+/** Per-render course -> tone map with no duplicates while <=6 courses:
+ *  prefer the caller's hash color when unused, else first unused tone. */
+export function distinctCourseTones(courses: string[], colorFor: (c: string) => string): Map<string, string> {
+  const used = new Set<string>();
+  const out = new Map<string, string>();
+  for (const c of courses) {
+    const preferred = colorFor(c);
+    const tone = !used.has(preferred) ? preferred : (COURSE_LOAD_TONES.find((x) => !used.has(x)) ?? preferred);
+    used.add(tone);
+    out.set(c, tone);
+  }
+  return out;
 }
 
 export function buildMatrixMarkdownSummary(ranked: TaskRank[]): string {
@@ -346,8 +363,8 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
           h(
             "span",
             { class: "small" },
-            h("strong", null, overloadedMin > 15 ? `Overloaded by ${deps.fmtMins(Math.round(overloadedMin / 5) * 5)}` : "Feasible today"),
-            ` · Do now needs ${deps.fmtMins(Math.round(doNowMin / 5) * 5)} vs ${deps.fmtMins(Math.round(deps.freeTodayMinutes / 5) * 5)} free today`,
+            h("strong", null, overloadedMin > 15 ? `Overloaded by ${deps.fmtMins(round5Min(overloadedMin))}` : "Feasible today"),
+            ` · Do now needs ${deps.fmtMins(round5Min(doNowMin))} vs ${deps.fmtMins(round5Min(deps.freeTodayMinutes))} free today`,
             atRiskCount > 0 ? ` · ${atRiskCount} at risk` : "",
           ),
           doNowList[0]
@@ -405,30 +422,11 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
     rerenderResultsInPlace();
   });
 
-  const modeSeg = h(
-    "div",
-    { class: "seg", role: "group", "aria-label": "Matrix map layout" },
-    h(
-      "button",
-      {
-        type: "button",
-        class: viewMode === "grid" ? "on" : "",
-        "aria-pressed": String(viewMode === "grid"),
-        onclick: () => { viewMode = "grid"; deps.render(); },
-      },
-      "4 Quadrants",
-    ),
-    h(
-      "button",
-      {
-        type: "button",
-        class: viewMode === "scatter" ? "on" : "",
-        "aria-pressed": String(viewMode === "scatter"),
-        onclick: () => { viewMode = "scatter"; deps.render(); },
-      },
-      "2D Scatter Map",
-    ),
-  );
+  const segBtn = (val: typeof viewMode, label: string) =>
+    h("button", { type: "button", class: viewMode === val ? "on" : "", "aria-pressed": String(viewMode === val),
+      onclick: () => { viewMode = val; deps.render(); } }, label);
+  const modeSeg = h("div", { class: "seg", role: "group", "aria-label": "Matrix map layout" },
+    segBtn("grid", "4 Quadrants"), segBtn("scatter", "2D Scatter Map"));
 
   const toolbar = h(
     "div",
@@ -600,30 +598,31 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
     : null;
 
   // v2: Course / Goal Load Breakdown Bar (open minutes by course across quadrants)
+  const courseTones = distinctCourseTones(courseLoad.map((r) => r.course), deps.courseColor);
   const courseLoadBar = courseLoad.length
     ? h(
         "div",
         { class: "mx-course-load", "aria-label": "Open minutes by course across quadrants" },
         h("div", { class: "mx-course-load-head" },
           h("b", { class: "small" }, "Course load"),
-          h("span", { class: "muted small" }, `${deps.fmtMins(Math.round(courseLoadTotal / 5) * 5) || "0m"} open across ${courseLoad.length} course${courseLoad.length === 1 ? "" : "s"}`),
+          h("span", { class: "muted small" }, `${deps.fmtMins(round5Min(courseLoadTotal)) || "0m"} open across ${courseLoad.length} course${courseLoad.length === 1 ? "" : "s"}`),
         ),
         h("div", { class: "mx-course-load-track" },
           ...courseLoad.map((row) => {
             const pct = courseLoadTotal > 0 ? Math.max(2, Math.round((row.minutes / courseLoadTotal) * 100)) : 0;
             const parts = QUAD_ORDER.filter((q) => row.byQuadrant[q] > 0)
-              .map((q) => `${QUADRANT[q].label} ${deps.fmtMins(Math.round(row.byQuadrant[q] / 5) * 5) || "0m"}`).join(" · ");
+              .map((q) => `${QUADRANT[q].label} ${deps.fmtMins(round5Min(row.byQuadrant[q])) || "0m"}`).join(" · ");
             return h("div", {
-              class: `mx-course-load-seg tone-${deps.courseColor(row.course)}`,
+              class: `mx-course-load-seg tone-${courseTones.get(row.course)}`,
               style: `width:${pct}%`,
-              title: `${row.course}: ${deps.fmtMins(Math.round(row.minutes / 5) * 5) || "0m"} (${row.count}) — ${parts}`,
-            }, h("span", { class: "mx-course-load-label sr-only" }, `${row.course} ${deps.fmtMins(Math.round(row.minutes / 5) * 5) || "0m"}`));
+              title: `${row.course}: ${deps.fmtMins(round5Min(row.minutes)) || "0m"} (${row.count}) — ${parts}`,
+            }, h("span", { class: "mx-course-load-label sr-only" }, `${row.course} ${deps.fmtMins(round5Min(row.minutes)) || "0m"}`));
           }),
         ),
         h("div", { class: "mx-course-load-legend" },
           ...courseLoad.map((row) => h("span", { class: "mx-course-load-item" },
-            h("span", { class: `mx-course-load-dot tone-${deps.courseColor(row.course)}`, "aria-hidden": "true" }),
-            `${row.course} · ${deps.fmtMins(Math.round(row.minutes / 5) * 5) || "0m"}`,
+            h("span", { class: `mx-course-load-dot tone-${courseTones.get(row.course)}`, "aria-hidden": "true" }),
+            `${row.course} · ${deps.fmtMins(round5Min(row.minutes)) || "0m"}`,
           )),
         ),
       )
@@ -858,7 +857,7 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
             { class: `quad q-${q}` },
             h("header", null,
               h("b", null, QUADRANT[q].label),
-              h("small", null, `${list.length} · ${deps.fmtMins(Math.round(mins / 5) * 5) || "0m"}`),
+              h("small", null, `${list.length} · ${deps.fmtMins(round5Min(mins)) || "0m"}`),
               deps.onQuickAddInQuadrant
                 ? h("button", {
                     type: "button",

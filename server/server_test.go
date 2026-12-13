@@ -952,6 +952,10 @@ func TestPasswordLogin(t *testing.T) {
 	if ok.Code != http.StatusOK || !strings.Contains(ok.Body.String(), "tok-secret-123") {
 		t.Fatalf("expected 200 with token, got %d %s", ok.Code, ok.Body.String())
 	}
+	if sc := ok.Header().Get("Set-Cookie"); !strings.Contains(sc, "sf_session="+sessionCookieValue("tok-secret-123")) ||
+		!strings.Contains(sc, "HttpOnly") || !strings.Contains(sc, "Max-Age=2592000") || strings.Contains(sc, "tok-secret-123") {
+		t.Fatalf("login must set hashed sf_session cookie, got %q", sc)
+	}
 }
 
 func TestEmbeddedPresetsAndBackup(t *testing.T) {

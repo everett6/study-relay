@@ -2,14 +2,14 @@
 // calendar edits in everyday words, read without any AI model.
 
 import type { Bucket } from "../core/types";
-import { fmtDate, parseLocal } from "../core/time";
+import { fmtDate, pad, parseLocal } from "../core/time";
 import { parseDate, resolveBucket, TASK_WORDS, tidy, type ToolCall } from "./heuristics";
 
 const DAYS = "monday|tuesday|wednesday|thursday|friday|saturday|sunday";
 const DAY = String.raw`\b(?:on |this |next )?(?:today|tonight|tomorrow|${DAYS})\b|\b\d{4}-\d{2}-\d{2}\b|\bthis (?:morning|afternoon|evening)\b`;
 const CLOCK = String.raw`(\d{1,2})(?::(\d{2}))?\s*(am|pm)?`;
 const NOT_LEN = String.raw`(?!\s*(?:-\s*)?(?:min|hour|hr|h\b|m\b|%|days?\b|weeks?\b))`;
-const LEN = String.raw`(\d+(?:\.\d+)?|half an|an?)\s*-?\s*(minutes?|mins?|min|m|hours?|hrs?|hr|h)\b`;
+const LEN = String.raw`\b(\d+(?:\.\d+)?|half an|an?)\s*-?\s*(minutes?|mins?|min|m|hours?|hrs?|hr|h)\b`;
 const RANGE = String.raw`(?:\bfrom )?\b${CLOCK}\s*(?:-|–|to|until|till)\s*${CLOCK}${NOT_LEN}(?![\d:])`;
 /** parts of the routine: they're settings, not blocks */
 const ROUTINE = /\b(dinner|school|class(?:es)?|sleep|bed(?:time)?|lunch|breakfast|curfew|cut-?off|breaks?|commute|chores|shower)\b/;
@@ -76,7 +76,7 @@ function clock(h: string, m: string | undefined, mer: string | undefined, w: Whe
   if (H > 23 || M > 59 || (mer && (H > 12 || H < 1))) return null;
   if (mer) H = (H % 12) + (mer === "pm" ? 12 : 0);
   else if (H > 0 && H < 12 && !w.morning && (H <= 7 || w.night || (H <= 9 && !w.weekend))) H += 12;
-  return `${String(H).padStart(2, "0")}:${String(M).padStart(2, "0")}`;
+  return `${pad(H)}:${pad(M)}`;
 }
 function span(m: RegExpMatchArray, w: When): [string, string] | null {
   const e = clock(m[4], m[5], m[6], w);
@@ -86,7 +86,7 @@ function span(m: RegExpMatchArray, w: When): [string, string] | null {
 }
 const plus = (hm: string, min: number): string | null => {
   const v = Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3)) + min;
-  return v < 24 * 60 ? `${String(Math.floor(v / 60)).padStart(2, "0")}:${String(v % 60).padStart(2, "0")}` : null;
+  return v < 24 * 60 ? `${pad(Math.floor(v / 60))}:${pad(v % 60)}` : null;
 };
 /** The student's own capitals for words found in the lower-cased text. */
 const asWritten = (what: string, raw: string): string =>

@@ -447,8 +447,7 @@ func (s *Server) saveIntegrationsConfigHTTP(w http.ResponseWriter, r *http.Reque
 		DriveRootFolder   string `json:"drive_root_folder"`
 		DriveTrackFolders string `json:"drive_track_folders"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 32<<10, &in, "invalid json") {
 		return
 	}
 	updates := map[string]string{}

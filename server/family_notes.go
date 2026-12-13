@@ -113,8 +113,7 @@ func (s *Server) parentTaskHTTP(w http.ResponseWriter, r *http.Request) {
 		Due     string  `json:"due"` // YYYY-MM-DD
 		Minutes float64 `json:"minutes"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 8<<10, &in, "invalid json") {
 		return
 	}
 	in.Title, in.Note = strings.TrimSpace(in.Title), strings.TrimSpace(in.Note)
@@ -124,7 +123,7 @@ func (s *Server) parentTaskHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	a := taskArgs{Title: in.Title, Description: in.Note, Course: "From Mom"}
 	if in.Due != "" {
-		if _, err := time.ParseInLocation("2006-01-02", in.Due, s.loc); err != nil {
+		if _, err := parseDateInLoc(in.Due, s.loc); err != nil {
 			httpError(w, http.StatusBadRequest, "due date must be YYYY-MM-DD")
 			return
 		}
@@ -147,8 +146,7 @@ func (s *Server) parentEventHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct{ Title, Date, Start, End string }
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 4<<10, &in, "invalid json") {
 		return
 	}
 	in.Title = strings.TrimSpace(in.Title)
@@ -156,7 +154,7 @@ func (s *Server) parentEventHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "the appointment needs a title (up to 120 letters)")
 		return
 	}
-	if _, err := time.ParseInLocation("2006-01-02", in.Date, s.loc); err != nil {
+	if _, err := parseDateInLoc(in.Date, s.loc); err != nil {
 		httpError(w, http.StatusBadRequest, "date must be YYYY-MM-DD")
 		return
 	}
@@ -174,9 +172,8 @@ func (s *Server) parentViewHTTP(w http.ResponseWriter, r *http.Request) {
 	if !s.parentGate(w, r) {
 		return
 	}
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	now := s.now()
@@ -822,8 +819,7 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 		ClientID                 string               `json:"client_id"`
 		ClientNoteID             string               `json:"client_note_id"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 512<<10, &in, "invalid json") {
 		return
 	}
 	in.Text = strings.TrimSpace(in.Text)
@@ -841,9 +837,8 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	// Idempotency: a retry with the same client_id/client_note_id returns the
@@ -1010,10 +1005,8 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 // classNotesProfileHTTP saves/updates one confirmed TeacherClassProfile (owner only).
 func (s *Server) classNotesProfileHTTP(w http.ResponseWriter, r *http.Request) {
 	var rawProfile *TeacherClassProfile
-	dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
 	var probe map[string]json.RawMessage
-	if err := dec.Decode(&probe); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 64<<10, &probe, "") {
 		return
 	}
 	if raw, ok := probe["profile"]; ok {
@@ -1046,8 +1039,7 @@ func (s *Server) classNotesProfileHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	s.store.LogAudit("owner", "teacher_profile", clean.ClassName)
@@ -1129,9 +1121,8 @@ func mergeLinkedAccounts(incoming, current []LinkedAccount) []LinkedAccount {
 }
 
 func (s *Server) linkedAccountsHTTP(w http.ResponseWriter, _ *http.Request) {
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	out := []linkedAccountView{}
@@ -1152,8 +1143,7 @@ func (s *Server) linkedAccountCreateHTTP(w http.ResponseWriter, r *http.Request)
 		AutoSchedule    *bool  `json:"auto_schedule"`
 		DefaultCourse   string `json:"default_course"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 8<<10, &in, "invalid json") {
 		return
 	}
 	name := strings.TrimSpace(in.Name)
@@ -1210,8 +1200,7 @@ func (s *Server) linkedAccountRevokeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 		return nil
 	})
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	if !found {
@@ -1260,7 +1249,7 @@ func (s *Server) linkedGate(w http.ResponseWriter, r *http.Request) (*LinkedAcco
 	// Stamp LastUsedAt at most hourly: a store.Update on every ~2-min poll
 	// bumps the document version each time and causes spurious postSync 409s.
 	nowT := s.now()
-	if last, err := time.ParseInLocation(localLayout, acc.LastUsedAt, s.loc); err != nil || nowT.Sub(last) >= time.Hour {
+	if last, err := parseLocalInLoc(acc.LastUsedAt, s.loc); err != nil || nowT.Sub(last) >= time.Hour {
 		now := nowT.Format(localLayout)
 		_, _, _ = s.store.Update(func(st *State) error {
 			for i := range st.LinkedAccounts {
@@ -1284,9 +1273,8 @@ func (s *Server) linkedViewHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	now := s.now()
@@ -1389,8 +1377,7 @@ func (s *Server) linkedTaskHTTP(w http.ResponseWriter, r *http.Request) {
 		Note        string  `json:"note"`
 		Description string  `json:"description"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 8<<10, &in, "invalid json") {
 		return
 	}
 	in.Title = strings.TrimSpace(in.Title)
@@ -1412,7 +1399,7 @@ func (s *Server) linkedTaskHTTP(w http.ResponseWriter, r *http.Request) {
 	dueAt := strings.TrimSpace(in.DueAt)
 	if dueAt == "" && strings.TrimSpace(in.Due) != "" {
 		due := strings.TrimSpace(in.Due)
-		if _, err := time.ParseInLocation("2006-01-02", due, s.loc); err != nil {
+		if _, err := parseDateInLoc(due, s.loc); err != nil {
 			if _, err2 := parseLocal(due, s.loc); err2 != nil {
 				httpError(w, http.StatusBadRequest, "due date must be YYYY-MM-DD")
 				return
@@ -1498,8 +1485,7 @@ func (s *Server) linkedEventHTTP(w http.ResponseWriter, r *http.Request) {
 		Start string `json:"start"`
 		End   string `json:"end"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 4<<10, &in, "invalid json") {
 		return
 	}
 	in.Title = strings.TrimSpace(in.Title)
@@ -1507,7 +1493,7 @@ func (s *Server) linkedEventHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "the appointment needs a title (up to 120 letters)")
 		return
 	}
-	if _, err := time.ParseInLocation("2006-01-02", in.Date, s.loc); err != nil {
+	if _, err := parseDateInLoc(in.Date, s.loc); err != nil {
 		httpError(w, http.StatusBadRequest, "date must be YYYY-MM-DD")
 		return
 	}
@@ -1623,8 +1609,7 @@ func (s *Server) extensionTaskHTTP(w http.ResponseWriter, r *http.Request) {
 		Description string  `json:"description"`
 		Note        string  `json:"note"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 16<<10, &in, "invalid json") {
 		return
 	}
 	in.Title = strings.TrimSpace(in.Title)
@@ -1651,7 +1636,7 @@ func (s *Server) extensionTaskHTTP(w http.ResponseWriter, r *http.Request) {
 		dueAt = strings.TrimSpace(in.Due)
 	}
 	if dueAt != "" {
-		if _, err := time.ParseInLocation("2006-01-02", dueAt, s.loc); err == nil {
+		if _, err := parseDateInLoc(dueAt, s.loc); err == nil {
 			dueAt += "T21:00"
 		} else if _, err := parseLocal(dueAt, s.loc); err != nil {
 			httpError(w, http.StatusBadRequest, "due_at must be YYYY-MM-DD or YYYY-MM-DDTHH:MM")
@@ -1684,8 +1669,7 @@ func (s *Server) extensionTimerHTTP(w http.ResponseWriter, r *http.Request) {
 		BlockID string   `json:"block_id"`
 		Minutes *float64 `json:"minutes"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 8<<10, &in, "invalid json") {
 		return
 	}
 	action := strings.ToLower(strings.TrimSpace(in.Action))
@@ -1702,8 +1686,7 @@ func (s *Server) extensionTimerHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, st, gerr := s.store.Get()
-	if gerr != nil {
-		httpError(w, http.StatusInternalServerError, gerr.Error())
+	if fail500(w, gerr) {
 		return
 	}
 	s.store.LogAudit("extension", "timer_"+action, in.TaskID)
@@ -1826,8 +1809,7 @@ func (s *Server) classNotesFolderHTTP(w http.ResponseWriter, r *http.Request) {
 		Folder   string `json:"folder"`
 		ID       string `json:"id"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 8<<10, &in, "invalid json") {
 		return
 	}
 	folder := strings.TrimSpace(in.FolderID)
@@ -1847,8 +1829,7 @@ func (s *Server) classNotesFolderHTTP(w http.ResponseWriter, r *http.Request) {
 		st.Rules.ClassNotesFolder = folder
 		return nil
 	})
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	s.store.LogAudit("owner", "class_notes_folder", folder)
@@ -1858,9 +1839,8 @@ func (s *Server) classNotesFolderHTTP(w http.ResponseWriter, r *http.Request) {
 // classNotesHistoryHTTP reports recent saved class notes plus the active folder and
 // transcriber/Drive status (owner only).
 func (s *Server) classNotesHistoryHTTP(w http.ResponseWriter, r *http.Request) {
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	mode := "browser"
@@ -1910,8 +1890,7 @@ func (s *Server) classNotesAudioHTTP(w http.ResponseWriter, r *http.Request) {
 			Enabled          *bool `json:"enabled"`
 			SaveAudioToDrive *bool `json:"saveAudioToDrive"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&in); err != nil {
-			httpError(w, http.StatusBadRequest, "invalid json")
+		if !decodeJSON(w, r, 4<<10, &in, "invalid json") {
 			return
 		}
 		enabled := false
@@ -1977,8 +1956,7 @@ func (s *Server) classNotesAudioHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_, st, gerr := s.store.Get()
-	if gerr != nil {
-		httpError(w, http.StatusInternalServerError, gerr.Error())
+	if fail500(w, gerr) {
 		return
 	}
 	folder := s.classNotesFolder(st, reqFolder)

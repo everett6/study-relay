@@ -18,7 +18,7 @@ import { MatrixMapView } from "./app/matrixView";
 import { checkRange, dayCapacity, describeDayCapacity, durationPresetLabel, DURATION_PRESETS, findAutoSlot, freeWindows, hmAdd, isAuthErrorText, isClickJitter, nextFreeSlotForBlock, parsePairingToken, pickBestSlot } from "./app/blocks";
 import { Voice, speechSupported } from "./app/voice";
 import { extractItems, fileFromClipboard, readImage, type Found } from "./app/screenshot";
-import { ICON, confetti, confirmSheet, h, ring, sheet, svg, toast } from "./app/dom";
+import { ICON, btn, closeTopSheet, confetti, confirmSheet, h, hasOpenSheet, ring, sheet, svg, toast } from "./app/dom";
 import { TRACKS, currentDay, dayLink, doneDays, driveFolderUrl, phaseOf, roadmapUrl, setDone, trackFor, type Track, type TrackDay } from "./core/tracks";
 import { renderTaskWorksheetBar, renderWorksheetEditorForm, renderWorksheetsPanel } from "./app/worksheetsView";
 import { assignWorksheetAsTask, buildTrackDriveSeed, createOrUpdateWorksheet, deleteWorksheetItem, downloadWorksheetFile, extractDriveFolderId, fetchWorksheets, syncDriveWorksheets, uploadWorksheetFile, type DriveFolderItem, type DriveStatusInfo, type WorksheetItem } from "./app/worksheetsApi";
@@ -139,6 +139,7 @@ function WorksheetsPanel(_s: State): HTMLElement {
   const allTracks = [...new Set(allWs.map((w) => w.track).filter(Boolean) as string[])];
   return renderWorksheetsPanel({
     worksheets,
+    allWorksheets: allWs,
     allTracks,
     folders: relayFolders(),
     status: wsStatus,
@@ -146,8 +147,10 @@ function WorksheetsPanel(_s: State): HTMLElement {
     query: wsQuery,
     trackFilter: wsTrack,
     busy: wsBusy,
-    onQueryChange: (q) => { wsQuery = q; render(); },
-    onTrackChange: (tr) => { wsTrack = tr; render(); },
+    // worksheetsView filters its .ws-list-host in place per keystroke; only sync
+    // main.ts state here (no full render() — that would detach the search input).
+    onQueryChange: (q) => { wsQuery = q; },
+    onTrackChange: (tr) => { wsTrack = tr; },
     onSync: () => void worksheetAction("Drive sync finished.", () => syncDriveWorksheets({ push: true, pull: true })),
     onUpload: (file) => void worksheetAction(`Uploaded “${file.name}”.`, () => uploadWorksheetFile(file)),
     onOpenNew: () => openWorksheetEditor(),
@@ -277,7 +280,6 @@ app.append(
       h("button", { type: "button", class: "icon-btn mic", "aria-label": "Voice mode", title: "Talk to it", onclick: openVoice }, svg(ICON.mic)),
       h("button", { type: "submit", class: "icon-btn send", "aria-label": "Send" }, svg(ICON.send)))),
   h("div", { id: "spotify-dock", class: "spotify-dock card", hidden: true, "aria-label": "Focus Music" }),
-  h("div", { id: "unreadable-banner" }),
   h("div", { id: "toasts", "aria-live": "polite" }),
   h("div", { id: "overlay" }),
   h("input", { type: "file", id: "file", accept: "image/*", hidden: true, onchange: (e: Event) => {
@@ -325,7 +327,7 @@ function initSpotifyDock() {
   dock.replaceChildren(
     h("div", { class: "spotify-head" },
       h("b", null, "Focus Music"),
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => toggleSpotifyDock(false) }, "Hide")),
+      btn("btn ghost sm", () => toggleSpotifyDock(false) , "Hide")),
     h("div", { class: "chips spotify-presets" },
       ...SPOTIFY_PRESETS.map(([name, url]) =>
         h("button", { type: "button", class: "chip", onclick: () => loadUrl(url) }, name))),
@@ -345,6 +347,8 @@ function toggleSpotifyDock(force?: boolean) {
 
 // the Back button and links to #week / #tasks / #inbox switch tabs too
 addEventListener("hashchange", () => {
+  // Same-tab #pair= navigation (tab already loaded): sign in + close the dialog.
+  if (parsePairingToken(location.hash)) { void applyPairingHash(true); return; }
   const v = location.hash.slice(1) as View;
   if (["today", "week", "board", "tasks", "inbox"].includes(v) && v !== view) { view = v; render(); }
 });
@@ -362,8 +366,7 @@ function renderChrome() {
   document.getElementById("date")!.textContent = t.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
   const dot = document.getElementById("sync")!;
   dot.className = `sync-dot ${store.status}`;
-  dot.title = store.status === "synced" ? "Synced with relay" : store.status === "offline" ? `Offline: changes are saved and will sync (${store.lastError})` : store.status === "error" ? `The relay refused the last save: ${store.lastError}` : (store.status as string) === "unreadable" ? `Local copy unreadable: ${store.lastError || "this browser's local storage could not be read — changes are not being saved locally"}` : "Syncing…";
-  renderUnreadableBanner();
+  dot.title = store.status === "synced" ? "Synced with relay" : store.status === "offline" ? `Offline: changes are saved and will sync (${store.lastError})` : store.status === "error" ? `The relay refused the last save: ${store.lastError}` : "Syncing…";
   const newCount = s.inbox.filter((i) => i.status === "new").length + s.drafts.filter((d) => d.status === "draft" || d.status === "failed").length;
   const badge = document.getElementById("inbox-badge")!;
   badge.textContent = newCount ? String(newCount) : "";
@@ -375,17 +378,6 @@ function renderChrome() {
 }
 
 let offlineAsked = false;
-/** #529 #1: a clear, persistent warning when the local copy can't be read/written. */
-function renderUnreadableBanner(): void {
-  const host = document.getElementById("unreadable-banner");
-  if (!host) return;
-  if ((store.status as string) !== "unreadable") { host.replaceChildren(); return; }
-  host.replaceChildren(h("div", { class: "unreadable-banner card pad", role: "alert" },
-    h("strong", null, "Local copy unreadable. "),
-    h("span", null, "This browser couldn't read or save its local copy of your schedule, so edits may not be kept on this device. Your relay copy is safe — try reloading, or sign in again if this keeps happening."),
-    store.lastError ? h("span", { class: "muted small" }, ` (${store.lastError})`) : null,
-    h("button", { type: "button", class: "btn sm ghost", onclick: () => location.reload() }, "Reload")));
-}
 function askOffline(): void {
   offlineAsked = true;
   let settled = false;
@@ -393,8 +385,8 @@ function askOffline(): void {
   const close = sheet("Changes that never reached the relay", h("div", { class: "stack" },
     h("p", { class: "muted" }, "This device has changes made offline, and the relay changed too. Which copy do you want to keep? Closing this asks again next time."),
     h("div", { class: "row end" },
-      h("button", { class: "btn ghost", onclick: () => pick(false) }, "Keep the relay's"),
-      h("button", { class: "btn primary", onclick: () => pick(true) }, "Use this device's"))),
+      btn("btn ghost", () => pick(false) , "Keep the relay's"),
+      btn("btn primary", () => pick(true) , "Use this device's"))),
     // #523 #6: X/Escape/scrim dismiss leaves it unsettled — re-ask next render.
     { onClose: () => { if (!settled) offlineAsked = false; } });
 }
@@ -421,8 +413,8 @@ function render() {
           h("h1", null, "Sign in to load your schedule"),
           h("p", { class: "muted" }, "Your schedule is saved on the relay — sign in or paste your pair link to load it. Nothing was changed on this device."),
           h("div", { class: "row wrap" },
-            h("button", { type: "button", class: "btn primary", onclick: () => openLoginSheet() }, "Sign in"),
-            h("button", { type: "button", class: "btn ghost", onclick: () => openLoginSheet(true) }, "Paste pairing link")))));
+            btn("btn primary", () => openLoginSheet() , "Sign in"),
+            btn("btn ghost", () => openLoginSheet(true) , "Paste pairing link")))));
       if (!tokenHintShown) {
         tokenHintShown = true;
         openLoginSheet();
@@ -811,7 +803,7 @@ function Today(s: State) {
       (() => { const t = next.kind === "bucket" ? trackFor(next.bucket) : undefined; return t ? TrackSession(s, t) : null; })(),
       h("div", { class: "row" },
         h("button", { class: "btn primary big", onclick: () => engine.timerStart({ blockId: next.id }) }, svg(ICON.play), "Start focus"),
-        h("button", { class: "btn ghost", onclick: () => openBlock(next) }, "Change"))) :
+        btn("btn ghost", () => openBlock(next) , "Change"))) :
       h("section", { class: "card next empty", style: "--i:1" }, h("h2", null, "Nothing else planned today"), h("p", { class: "muted" }, "Enjoy the free time, or tell me what's coming up.")),
     risks.length ? h("section", { class: "card risk", style: "--i:2" },
       h("b", null, "Heads up: "),
@@ -822,7 +814,7 @@ function Today(s: State) {
         h("div", { class: "row", style: "flex-wrap:wrap" },
           h("span", { class: "muted", style: "white-space:nowrap" }, left ? `${fmtMins(left)} of work left` : "All done"),
           addBlockButton("btn sm"),
-          h("button", { class: "btn ghost sm", onclick: openDailyReview }, "Daily review"))),
+          btn("btn ghost sm", openDailyReview, "Daily review"))),
       h("p", { class: "muted small" }, describeDayCapacity(dayCapacity(s, today, t))),
       items.length ? h("ol", { class: "timeline" }, items.map((x) => x.node)) : h("p", { class: "muted" }, "Nothing left on today's plan.")),
     goals.length ? h("section", { class: "card", style: "--i:4" },
@@ -872,7 +864,7 @@ function TrackSession(s: State, t: Track) {
     h("p", { class: "small" }, h("b", null, `${t.labels.lab}: `), d.lab),
     d.drills?.length ? h("ul", { class: "small usaaio-drills" }, d.drills.map((x) => h("li", null, x))) : null,
     h("div", { class: "row wrap" }, ...trackLinks(t, d),
-      h("button", { class: "btn ghost sm", onclick: () => markDay(t, d.day, true) }, `${t.unit} ${d.day} done ✓`)));
+      btn("btn ghost sm", () => markDay(t, d.day, true) , `${t.unit} ${d.day} done ✓`)));
 }
 
 /** Progress card on Today: where the student is in the track. */
@@ -888,7 +880,7 @@ function TrackCard(s: State, t: Track, i: number) {
       h("small", null, `${done}/${n}`)),
     d ? h("p", { class: "small" }, h("b", null, d.theme), h("span", { class: "muted" }, ` · ${phaseOf(t, d.day)?.name ?? ""}`)) : h("p", { class: "small" }, "All done."),
     d ? h("div", { class: "row wrap" }, ...trackLinks(t, d),
-      h("button", { class: "btn ghost sm", onclick: () => markDay(t, d.day, true) }, "Mark done ✓")) : null);
+      btn("btn ghost sm", () => markDay(t, d.day, true) , "Mark done ✓")) : null);
 }
 
 /** Every session of a track with links and done toggles. */
@@ -953,7 +945,7 @@ function BlockRow(b: Block, isNext = false) {
   const draining = b.status === "planned" && sT <= t.getTime() && eT > t.getTime();
   const fill = draining ? Math.max(0, Math.min(1, (t.getTime() - sT) / Math.max(1, eT - sT))) : 0;
   const quick = b.status === "planned" ? h("div", { class: "row wrap", style: "gap:4px" },
-    h("button", { type: "button", class: "btn ghost sm", onclick: (e: Event) => { e.stopPropagation(); engine.timerStart({ blockId: b.id }); } }, "Start Focus"),
+    btn("btn ghost sm", (e: Event) => { e.stopPropagation(); engine.timerStart({ blockId: b.id }); }, "Start Focus"),
     h("button", { type: "button", class: "btn ghost sm", title: "Move to the next free slot", onclick: (e: Event) => {
       e.stopPropagation();
       const slot = nextFreeSlotForBlock(store.state, b.id, now());
@@ -962,9 +954,9 @@ function BlockRow(b: Block, isNext = false) {
       if (err) toast(err, "warn"); else editToast(`Moved to ${slot.date} ${hm12(`${slot.date}T${slot.start}`)} (${slot.note}).`);
     } }, "Next free slot"),
     b.locked
-      ? h("button", { type: "button", class: "btn ghost sm", onclick: (e: Event) => { e.stopPropagation(); const err = engine.editBlock(b.id, { pinned: false }); if (err) toast(err, "warn"); else editToast("Unpinned."); } }, "Unpin")
-      : h("button", { type: "button", class: "btn ghost sm", onclick: (e: Event) => { e.stopPropagation(); const err = engine.editBlock(b.id, { pinned: true }); if (err) toast(err, "warn"); else editToast("Pinned."); } }, "Pin"),
-    h("button", { type: "button", class: "btn ghost sm", onclick: (e: Event) => {
+      ? btn("btn ghost sm", (e: Event) => { e.stopPropagation(); const err = engine.editBlock(b.id, { pinned: false }); if (err) toast(err, "warn"); else editToast("Unpinned."); }, "Unpin")
+      : btn("btn ghost sm", (e: Event) => { e.stopPropagation(); const err = engine.editBlock(b.id, { pinned: true }); if (err) toast(err, "warn"); else editToast("Pinned."); }, "Pin"),
+    btn("btn ghost sm", (e: Event) => {
       e.stopPropagation();
       // Complete through the engine (logs planned minutes, trains CfC, never clobbers
       // another block's running timer). Falls back to a backdated timer if the engine
@@ -987,7 +979,7 @@ function BlockRow(b: Block, isNext = false) {
         engine.finishSession({ energy: "med", outcome: "done" });
       }
       editToast("Done.");
-    } }, "Done")) : null;
+    } , "Done")) : null;
   return h("li", { class: `blk ${color(b)} ${b.status} ${isNext ? "is-next" : ""} ${draining ? "draining" : ""}`, style: draining ? `--fill:${fill.toFixed(3)}` : undefined, tabindex: "0", title: b.title, onclick: () => openBlock(b), onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") openBlock(b); } },
     h("time", null, hm12(b.start)),
     h("div", { class: "blk-body" },
@@ -1039,8 +1031,6 @@ type SlotKind = "study" | "busy" | "event";
 interface SlotForm { title?: string; kind?: SlotKind; goal?: string; taskId?: string; date: string; start: string; end: string; auto?: boolean; durationMin?: number }
 type SlotSaveValue = { title: string; kind: SlotKind; goal: string; taskId: string; date: string; start: string; end: string; dates: string[]; auto: boolean; durationMin: number; previewSummary: string };
 
-const DUR_PRESETS = DURATION_PRESETS;
-
 /** The one form for adding and editing a block or event. `save` returns an error, or null when done. */
 function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; allowAuto?: boolean; ignore?: string[]; action: string; save: (v: SlotSaveValue) => string | null; done: () => void }) {
   const s = store.state;
@@ -1073,7 +1063,7 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
   const startLabel = h("label", null, "Start", start);
   const endLabel = h("label", null, "End", end);
   const exactWrap = h("div", { class: "field-row" }, startLabel, endLabel);
-  const exactToggle = h("button", { type: "button", class: "btn ghost sm", onclick: () => { exactTimes = !exactTimes; drawModes(); } }, "Enter exact HH:MM");
+  const exactToggle = btn("btn ghost sm", () => { exactTimes = !exactTimes; drawModes(); } , "Enter exact HH:MM");
   const modeRow = h("div", { class: "chips", role: "group", "aria-label": "Scheduling mode" });
   const also = new Set<string>();
   const alsoRow = h("div", { class: "chips" });
@@ -1149,7 +1139,7 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
         onclick: () => { manualModeChosen = true; autoMode = false; drawTimeChoices(); drawModes(); check(); } }, "Select time"));
   };
   const drawDurChips = () => {
-    durChips.replaceChildren(...DUR_PRESETS.map((m) =>
+    durChips.replaceChildren(...DURATION_PRESETS.map((m) =>
       h("button", { type: "button", class: `chip ${durationMin === m ? "on" : "off"}`, "aria-pressed": String(durationMin === m),
         onclick: () => {
           durationMin = m;
@@ -1351,11 +1341,11 @@ function openEvent(id: string) {
     const title = h("input", { value: ev.title, maxlength: "80" });
     const from = h("input", { type: "datetime-local", value: ev.start }), to = h("input", { type: "datetime-local", value: ev.end });
     const note = h("p", { class: "slot-note small warn", role: "status" });
-    go = h("button", { type: "button", class: "btn primary", onclick: () => {
+    go = btn("btn primary", () => {
       const err = engine.editEvent(ev.id, { title: title.value, start: from.value.slice(0, 16), end: to.value.slice(0, 16) });
       if (err) { note.textContent = err; return; }
       close(); editToast(`Saved “${ev.title}”.`);
-    } }, "Save");
+    } , "Save");
     body = h("div", { class: "stack slot-form" }, h("label", null, "Name", title), h("label", null, "From", from), h("label", null, "To", to), note);
   }
   const close = sheet(ev.title, h("div", { class: "stack" }, body, h("div", { class: "row end wrap" }, all, remove, go)), { focusSelector: ".sheet-head button" });
@@ -1382,7 +1372,7 @@ function openBlock(b: Block) {
   let close = () => {};
   const own = b.kind === "bucket" ? customTitle(b, store.state.buckets) : null;
   const del = h("button", { type: "button", class: "btn ghost danger", onclick: () => { close(); engine.deleteBlock(b.id); editToast("Removed."); } }, svg(ICON.trash), "Delete");
-  const dup = h("button", { type: "button", class: "btn ghost", onclick: () => {
+  const dup = btn("btn ghost", () => {
     close();
     const dur = mins(b);
     const slot = nextFreeSlotForBlock(store.state, b.id, now());
@@ -1395,7 +1385,7 @@ function openBlock(b: Block) {
       const endStr = hmOf(Math.min(endMin + dur, 24 * 60 - 1));
       openAddBlock({ title: own ?? (b.task_id ? "" : b.bucket === SCHOOL ? b.title : ""), goal: b.bucket, taskId: b.task_id, date: b.date, start: startStr, end: endStr });
     }
-  } }, "Duplicate");
+  } , "Duplicate");
   if (b.status !== "planned") {
     close = sheet(b.title, h("div", { class: "stack" },
       h("p", { class: "muted" }, `${new Date(b.date + "T00:00").toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric" })} · ${hm12(b.start)}–${hm12(b.end)} · ${b.status}`),
@@ -1505,7 +1495,7 @@ function Board(s: State) {
       h("h2", null, "Not on the calendar yet"),
       h("ul", { class: "loose-list" }, loose.map((x) => h("li", null,
         h("div", null, h("b", null, x.title), h("small", { class: "muted" }, ` ${x.course}${x.due_at ? ` · due ${parseLocal(x.due_at).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}` : ""}`)),
-        h("button", { class: "btn ghost sm", onclick: () => void planIt(x) }, "Plan it"))))) : null,
+        btn("btn ghost sm", () => void planIt(x) , "Plan it"))))) : null,
   ];
 }
 
@@ -1667,7 +1657,7 @@ function Week(s: State) {
       h("div", { class: "row", style: "gap:8px;align-items:center;flex-wrap:wrap" },
         h("span", { class: "muted", style: "flex:1 1 240px" }, balance || "Move a block to change the plan"),
         addBlockButton("btn sm", { date: selectedWeekDay === dayKeys[0] ? undefined : selectedWeekDay }),
-        h("button", { type: "button", class: "btn ghost sm", onclick: openProtectedBlocks }, "Protected blocks"))),
+        btn("btn ghost sm", openProtectedBlocks, "Protected blocks"))),
     h("p", { class: "muted small" }, `${describeDayCapacity(dayCapacity(s, selectedWeekDay, t))} · ${scheduleQuality(s, s.blocks, t).summary}`),
     h("section", { class: "week-mobile card", "aria-label": "Daily schedule" },
       h("div", { class: "week-day-picker", role: "tablist", "aria-label": "Choose a day" },
@@ -1859,7 +1849,7 @@ function openDailyReview() {
           h("div", { class: "row wrap", style: "justify-content:space-between" },
             h("span", { class: "small", style: "min-width:0;flex:1 1 180px" }, h("strong", null, t.course || "Task"), `: ${t.title} `, h("span", { class: "muted" }, t.due_at ? `(${t.due_at.replace("T", " ")})` : "(no due date)")),
             h("div", { class: "row" },
-              h("button", { class: "btn ghost sm", onclick: () => { engine.correctEstimate(t.id, (t.human_minutes ?? t.estimated_minutes) + 15); close(); openDailyReview(); } }, "+15m"),
+              btn("btn ghost sm", () => { engine.correctEstimate(t.id, (t.human_minutes ?? t.estimated_minutes) + 15); close(); openDailyReview(); } , "+15m"),
               h("button", { class: "btn ghost sm ok", onclick: () => { engine.markDone(t.id); close(); openDailyReview(); } }, "Done")))))
       : h("p", { class: "muted small" }, "All open deadlines look verified."),
     h("h3", null, "2. Today's planned blocks"),
@@ -1882,8 +1872,8 @@ function openDailyReview() {
       })),
     ] : []),
     h("div", { class: "row end" },
-      h("button", { class: "btn ghost", onclick: () => { close(); openAddTask(); } }, "Add task"),
-      h("button", { class: "btn primary", onclick: () => { close(); toast("Today's plan accepted.", "ok"); } }, "Accept today's plan")),
+      btn("btn ghost", () => { close(); openAddTask(); } , "Add task"),
+      btn("btn primary", () => { close(); toast("Today's plan accepted.", "ok"); } , "Accept today's plan")),
   ));
 }
 
@@ -2108,16 +2098,16 @@ function Tasks(s: State) {
         spare ? h("small", { class: spare.minutes < 0 ? "late" : "muted", title: "Free study time before this deadline, minus all the work due by then" },
           `${spare.minutes < 0 ? `${fmtMins(-spare.minutes)} short` : `${fmtMins(spare.minutes)} to spare`} before ${spare.task.title}`) : null),
       h("div", { class: "row wrap" },
-        hasCleanup ? h("button", { class: "btn ghost sm", onclick: () => { const n = engine.cleanupImportedTasks(); toast(n ? `Cleaned up ${n} duplicate/old task(s).` : "Nothing to clean up.", "ok"); } }, "Clean up") : null,
-        h("button", { class: "btn ghost sm", onclick: (e: Event) => void doCanvasSync(e.currentTarget as HTMLButtonElement) }, svg(ICON.sync), "Sync Canvas"),
+        hasCleanup ? btn("btn ghost sm", () => { const n = engine.cleanupImportedTasks(); toast(n ? `Cleaned up ${n} duplicate/old task(s).` : "Nothing to clean up.", "ok"); } , "Clean up") : null,
+        btn("btn ghost sm", (e: Event) => void doCanvasSync(e.currentTarget as HTMLButtonElement) , svg(ICON.sync), "Sync Canvas"),
         h("div", { class: "seg", role: "group", "aria-label": "Task view" },
           h("button", { type: "button", class: tasksMode === "list" ? "on" : "", "aria-pressed": String(tasksMode === "list"), onclick: () => { tasksMode = "list"; render(); } }, "List"),
           h("button", { type: "button", class: tasksMode === "matrix" ? "on" : "", "aria-pressed": String(tasksMode === "matrix"), onclick: () => { tasksMode = "matrix"; render(); } }, "Matrix"),
           h("button", { type: "button", class: tasksMode === "classwork" ? "on" : "", "aria-pressed": String(tasksMode === "classwork"), onclick: () => { tasksMode = "classwork"; render(); } }, "Classwork"),
           h("button", { type: "button", class: tasksMode === "worksheets" ? "on" : "", "aria-pressed": String(tasksMode === "worksheets"),
             onclick: () => { tasksMode = "worksheets"; if (!wsLoaded) void refreshWorksheets(); else render(); } }, "Worksheets")),
-        h("button", { type: "button", class: "btn ghost sm", onclick: openStudyGraph }, svg(ICON.spark), "Study Graph"),
-        h("button", { class: "btn ghost sm", onclick: openAddTask }, svg(ICON.plus), "Add"))),
+        btn("btn ghost sm", openStudyGraph, svg(ICON.spark), "Study Graph"),
+        btn("btn ghost sm", () => openAddTask(), svg(ICON.plus), "Add"))),
     staleSync && open.some((t) => t.source === "canvas") ? h("section", { class: "card risk", style: "--i:0" },
       h("b", null, "Canvas sync is stale: "),
       h("span", null, lastSync ? `last synced ${ago(lastSync)}. ` : "not synced recently. "),
@@ -2135,8 +2125,8 @@ function Tasks(s: State) {
         h("h2", null, "You're all caught up"),
         h("p", { class: "muted" }, "Add an assignment or sync Canvas when something new comes in."),
         h("div", { class: "row center wrap" },
-          h("button", { class: "btn primary", onclick: openAddTask }, svg(ICON.plus), "Add a task"),
-          h("button", { class: "btn ghost", onclick: (e: Event) => void doCanvasSync(e.currentTarget as HTMLButtonElement) }, svg(ICON.sync), "Sync Canvas"))),
+          btn("btn primary", () => openAddTask(), svg(ICON.plus), "Add a task"),
+          btn("btn ghost", (e: Event) => void doCanvasSync(e.currentTarget as HTMLButtonElement) , svg(ICON.sync), "Sync Canvas"))),
     GradesCard(s),
     estimationInsights(s),
     done.length ? h("details", { class: "card done-list", style: "--i:3" }, h("summary", null, `Recently done (${done.length})`),
@@ -2240,11 +2230,11 @@ function TaskDetail(t: Task, est: number, desc: string) {
             onclick: () => engine.setTaskWorkMode(t.id, m) }, m === "classwork" ? "Classwork" : "Homework"))))),
     h("div", { class: "row wrap" },
       h("button", { class: "btn primary sm", onclick: () => engine.timerStart({ taskId: t.id, bucket: SCHOOL }) }, svg(ICON.play), "Focus now"),
-      h("button", { class: "btn ghost sm", onclick: async () => {
+      btn("btn ghost sm", async () => {
         await breakDownTask(t);
-      } }, "⚡ Break into steps"),
-      h("button", { class: "btn ghost sm", onclick: () => { void openHomeworkDistillSheet(t); } }, svg(ICON.spark), "AI Distill (free)"),
-      h("button", { class: "btn ghost sm", onclick: () => { navigator.vibrate?.([30, 40, 60]); engine.markDone(t.id); confetti(); } }, svg(ICON.check), "Done")));
+      } , "⚡ Break into steps"),
+      btn("btn ghost sm", () => { void openHomeworkDistillSheet(t); } , svg(ICON.spark), "AI Distill (free)"),
+      btn("btn ghost sm", () => { navigator.vibrate?.([30, 40, 60]); engine.markDone(t.id); confetti(); } , svg(ICON.check), "Done")));
 }
 
 // ------------------------------------------------------------------ Grades & subject focus
@@ -2301,12 +2291,12 @@ function openGrade(course: string) {
     h("label", null, "Goal (%)", target),
     h("label", { class: "check" }, ignore, " Leave this class out of planning"),
     h("p", { class: "muted small" }, "Below-goal or slipping classes get extra weekly review blocks and more time on their homework."),
-    h("div", { class: "row end" }, h("button", { class: "btn primary", onclick: () => {
+    h("div", { class: "row end" }, btn("btn primary", () => {
       engine.setGradeIgnore(course, ignore.checked);
       const v = Number(target.value);
       const r = engine.setGradeTarget(course, v >= 50 && v <= 110 && v !== DEFAULT_TARGET ? v : null);
       close(); toast(ignore.checked ? `${course} is left out of planning.` : r.text, "ok");
-    } }, "Save"))));
+    }, "Save"))));
 }
 
 /** Quietly pull grades (one Canvas request) when the saved ones are over 6 hours old. */
@@ -2503,10 +2493,10 @@ function Inbox(s: State) {
     h("div", { class: "card-head pad" }, h("h1", null, "Inbox"),
       h("div", { class: "row wrap" },
         h("button", { class: "btn", onclick: (e: Event) => void pollNow(e.currentTarget as HTMLButtonElement) }, svg(ICON.sync), "Check now"),
-        h("button", { class: "btn ghost", onclick: () => void openConnections() }, "Connect"),
-        h("button", { class: "btn ghost", onclick: (e: Event) => void testConnections(e.currentTarget as HTMLButtonElement) }, svg(ICON.check), "Test"),
-        st.discord_post ? h("button", { class: "btn ghost", onclick: () => void sharePlan() }, svg(ICON.chat), "Share plan") : null,
-        h("button", { class: "btn ghost", onclick: () => openCompose() }, svg(ICON.mail), "New email"),
+        btn("btn ghost", () => void openConnections() , "Connect"),
+        btn("btn ghost", (e: Event) => void testConnections(e.currentTarget as HTMLButtonElement) , svg(ICON.check), "Test"),
+        st.discord_post ? btn("btn ghost", () => void sharePlan() , svg(ICON.chat), "Share plan") : null,
+        btn("btn ghost", () => openCompose() , svg(ICON.mail), "New email"),
         hasApprovable ? h("button", {
           class: "btn primary",
           id: "approve-all-btn",
@@ -2543,8 +2533,8 @@ function Inbox(s: State) {
         h("h2", null, "Your inbox is clear"),
         h("p", { class: "muted" }, "Messages, assignment reminders, and screenshots will collect here when they arrive."),
         h("div", { class: "row center wrap" },
-          h("button", { class: "btn primary", onclick: () => void openConnections() }, "Connect services"),
-          h("button", { class: "btn ghost", onclick: () => openCompose() }, svg(ICON.mail), "New email")))),
+          btn("btn primary", () => void openConnections() , "Connect services"),
+          btn("btn ghost", () => openCompose() , svg(ICON.mail), "New email")))),
   ];
 }
 
@@ -2599,12 +2589,12 @@ function DraftCard(d: State["drafts"][number], i: number) {
     h("label", null, "To", to), h("label", null, "Subject", subj), h("label", null, "Message", body),
     locked ? null : h("div", { class: "row end" },
       h("button", { class: "btn ghost danger sm", onclick: () => engine.deleteDraft(d.id) }, svg(ICON.trash), "Delete"),
-      h("button", { class: "btn primary", onclick: async () => {
+      btn("btn primary", async () => {
         engine.updateDraft(d.id, { to: to.value.trim(), subject: subj.value, body: body.value });
         if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(to.value.trim())) return toast("Add a valid email address first.", "warn");
         if (!(await confirmSheet("Send this email?", `To ${to.value.trim()}: “${subj.value}”. It goes out from your account right away.`, "Send"))) return;
         try { await engine.sendDraft(d.id); toast(`Sent to ${to.value.trim()} ✉️`, "ok"); } catch (e) { toast(`Not sent: ${(e as Error).message}`, "warn"); }
-      } }, svg(ICON.send), "Send")));
+      }, svg(ICON.send), "Send")));
 }
 
 function openCompose() {
@@ -2664,15 +2654,10 @@ async function loadIntegrations() {
 }
 
 // ------------------------------------------------------------------ Study Mode (focus)
-function fmtStopwatch(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
-}
-
-function fmtSplit(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-}
+const fmtClock = (sec: number, pad = true): string => {
+  const s = Math.max(0, Math.floor(sec)), m = String(Math.floor(s / 60));
+  return `${pad ? m.padStart(2, "0") : m}:${String(s % 60).padStart(2, "0")}`;
+};
 
 function subtimerPace(sec: number): "emerald" | "cyan" | "amber" | "coral" {
   const m = sec / 60;
@@ -2696,7 +2681,7 @@ function formatSplitsText(subs: Subtimer[] | undefined, elapsedFn?: (sub: Subtim
   const totalSec = worked.reduce((acc, x) => acc + x.sec, 0);
   const avgMin = (totalSec / worked.length / 60).toFixed(1).replace(/\.0$/, "");
   const parts = worked.map(({ sub, sec }) =>
-    `${sub.label} ${fmtSplit(sec)}${sub.status === "solved" ? " ✓" : sub.status === "review" ? " ?" : ""}`);
+    `${sub.label} ${fmtClock(sec, false)}${sub.status === "solved" ? " ✓" : sub.status === "review" ? " ?" : ""}`);
   return `${parts.join(" · ")} · avg ${avgMin}m`;
 }
 
@@ -2822,10 +2807,10 @@ function renderFocus() {
       const status = sub.status ?? "open";
       pill.className = `subtimer-pill ${isActive ? "active" : ""} ${status === "solved" ? "solved" : status === "review" ? "review" : ""}`;
       pill.querySelector(".subtimer-pill-select")?.setAttribute("aria-pressed", String(isActive));
-      const tn = pill.querySelector(".subtimer-pill-time"); if (tn) tn.textContent = fmtStopwatch(engine.subtimerElapsed(sub));
+      const tn = pill.querySelector(".subtimer-pill-time"); if (tn) tn.textContent = fmtClock(engine.subtimerElapsed(sub));
       const lab = pill.querySelector(".subtimer-pill-label"); if (lab && lab.textContent !== sub.label) lab.textContent = sub.label;
     }
-    const heroTimeEl = focusEl.querySelector("#subtimer-hero-time"); if (heroTimeEl) heroTimeEl.textContent = fmtStopwatch(engine.subtimerElapsed(activeSub));
+    const heroTimeEl = focusEl.querySelector("#subtimer-hero-time"); if (heroTimeEl) heroTimeEl.textContent = fmtClock(engine.subtimerElapsed(activeSub));
     const heroDot = focusEl.querySelector("#subtimer-hero-dot");
     if (heroDot) heroDot.className = `subtimer-dot ${t.state === "running" && activeSub.state === "running" ? "running" : activeSub.state === "done" ? "done" : "paused"}`;
   }
@@ -2882,7 +2867,7 @@ function renderFocus() {
                 title: "Click to rename problem",
                 onclick: () => { editingTarget = { id: activeSub.id, where: "hero" }; renderFocus(); },
               }, activeSub.label),
-          h("span", { id: "subtimer-hero-time", class: "subtimer-hero-time" }, fmtStopwatch(engine.subtimerElapsed(activeSub)))),
+          h("span", { id: "subtimer-hero-time", class: "subtimer-hero-time" }, fmtClock(engine.subtimerElapsed(activeSub)))),
         h("div", { class: "subtimer-hero-actions" },
           h("button", {
             type: "button",
@@ -2949,7 +2934,7 @@ function renderFocus() {
               : status === "review"
                 ? h("span", { class: "subtimer-pill-badge review", "aria-label": "Needs review" }, "?")
                 : null),
-          h("span", { class: "subtimer-pill-time" }, fmtStopwatch(elSec))),
+          h("span", { class: "subtimer-pill-time" }, fmtClock(elSec))),
           h("button", {
             type: "button",
             class: "subtimer-reset",
@@ -2987,13 +2972,13 @@ function renderFocus() {
     const curSubs = curTimer.subtimers ?? [];
     const curActive = curSubs.find((s) => s.id === curTimer.active_subtimer_id) ?? curSubs[0];
     const heroTime = focusEl.querySelector("#subtimer-hero-time");
-    if (heroTime && curActive) heroTime.textContent = fmtStopwatch(engine.subtimerElapsed(curActive));
+    if (heroTime && curActive) heroTime.textContent = fmtClock(engine.subtimerElapsed(curActive));
     for (const sub of curSubs) {
       const pill = focusEl.querySelector<HTMLElement>(`.subtimer-pill[data-sub-id="${CSS.escape(sub.id)}"]`);
       if (!pill) continue;
       const subEl = engine.subtimerElapsed(sub);
       const timeNode = pill.querySelector(".subtimer-pill-time");
-      if (timeNode) timeNode.textContent = fmtStopwatch(subEl);
+      if (timeNode) timeNode.textContent = fmtClock(subEl);
       const paceBar = pill.querySelector<HTMLElement>(".subtimer-pace-bar");
       if (paceBar) {
         paceBar.dataset.pace = subtimerPace(subEl);
@@ -3053,7 +3038,7 @@ function openFinish() {
       h("button", { class: "btn primary big", onclick: () => done("done") }, svg(ICON.check), isTask ? "Finished it" : "Got through it"),
       isTask ? h("div", { class: "row wrap" }, h("span", { class: "muted" }, "Need more time:"),
         ...[15, 30, 60].map((m) => h("button", { class: "btn sm", onclick: () => done("need_more", m) }, `+${m} min`))) : null,
-      h("button", { class: "btn ghost", onclick: () => done("partial") }, "Only got partway"))));
+      btn("btn ghost", () => done("partial") , "Only got partway"))));
 }
 
 // ------------------------------------------------------------------ ask / chat
@@ -3266,7 +3251,7 @@ function renderAttachments() {
     h("img", { src: a.url, alt: "Attached image" }),
     h("div", { class: "attach-actions" },
       h("small", { class: "muted" }, "Sent with your message"),
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => { const f = a.file; dropAttachment(a); void handleImage(f); } }, "Add as tasks")),
+      btn("btn ghost sm", () => { const f = a.file; dropAttachment(a); void handleImage(f); }, "Add as tasks")),
     h("button", { type: "button", class: "icon-btn sm", "aria-label": "Remove image", onclick: () => dropAttachment(a) }, svg(ICON.x)))));
 }
 /** The message plus what was read from the attached images; clears the attachments. */
@@ -3305,8 +3290,8 @@ async function handleImage(file: File) {
     });
     list.append(h("details", null, h("summary", null, "Text I read"), h("pre", null, text.slice(0, 3000))),
       h("div", { class: "row end" },
-        h("button", { class: "btn ghost", onclick: () => { engine.addInbox({ source: "screenshot", from: "Screenshot", subject: found[0]?.title ?? "Screenshot", text: text.slice(0, 3000), tags: [] }); close(); toast("Saved to Inbox.", "ok"); } }, "Save to Inbox"),
-        rows.length ? h("button", { class: "btn primary", onclick: () => {
+        btn("btn ghost", () => { engine.addInbox({ source: "screenshot", from: "Screenshot", subject: found[0]?.title ?? "Screenshot", text: text.slice(0, 3000), tags: [] }); close(); toast("Saved to Inbox.", "ok"); }, "Save to Inbox"),
+        rows.length ? btn("btn primary", () => {
           const tasks: Task[] = [];
           let events = 0;
           for (const r of rows) {
@@ -3319,7 +3304,7 @@ async function handleImage(file: File) {
           }
           if (tasks.length) engine.addTasks(tasks); else engine.replan();
           close(); toast(`Added ${tasks.length} task${tasks.length === 1 ? "" : "s"}${events ? ` and ${events} event${events > 1 ? "s" : ""}` : ""}.`, "ok");
-        } }, "Add selected") : null));
+        }, "Add selected") : null));
   } catch (e) {
     status.textContent = `Couldn't read it: ${(e as Error).message}`;
   }
@@ -3569,7 +3554,7 @@ function openModelSheet() {
       gpuNote.replaceChildren(h("p", null, g.text, relayOk ? " Your relay has a model, so Smart AI can run through it instead." : ""), h("div", { class: "row" },
         g.reason === "insecure" && pub.startsWith("https://") ? h("button", { class: "btn primary sm", onclick: () => goSecure() }, "Open the secure link") : null,
         g.reason === "no-adapter" ? h("button", { class: "btn sm", onclick: () => location.reload() }, "Reload page") : null,
-        relayOk ? h("button", { class: "btn ghost sm", onclick: () => void activateModel("native") }, "Use Relay AI instead") : null));
+        relayOk ? btn("btn ghost sm", () => void activateModel("native") , "Use Relay AI instead") : null));
     });
   }
 
@@ -3591,13 +3576,52 @@ function openModelSheet() {
     autoNote,
     prog,
     h("div", { class: "row end" },
-      h("button", { type: "button", class: "btn ghost", onclick: () => { closeSheet(); void openConnections(); } }, "Configure Relay AI…"),
+      btn("btn ghost", () => { closeSheet(); void openConnections(); }, "Configure Relay AI…"),
       startBtn),
   ), { onClose: () => {
     selectionGeneration++;
     if (modelSheetRefresh === syncSelection) modelSheetRefresh = null;
     clearInterval(unsub);
   } });
+}
+
+/** Best-effort: ask the relay to set/refresh the HttpOnly sf_session cookie (Safari ITP / reloads). */
+function postSessionCookie(path: "/api/session" | "/api/logout"): Promise<void> {
+  const t = localStorage.getItem("relay_token");
+  return fetch(path, { method: "POST", headers: t ? { "X-Relay-Token": t } : {}, credentials: "same-origin" })
+    .then(() => {}).catch(() => {});
+}
+
+/**
+ * Apply a `#pair=<token>` hash: store the token, establish the session cookie,
+ * and (when called after boot) re-load + close any open Sign-in sheet so a
+ * pairing link opened in an already-loaded tab signs in instead of leaving
+ * the dialog stuck. Returns true when a pairing token was consumed.
+ */
+async function applyPairingHash(afterBoot: boolean): Promise<boolean> {
+  const token = parsePairingToken(location.hash);
+  if (!token) return false;
+  localStorage.setItem("relay_token", token);
+  void postSessionCookie("/api/session");
+  history.replaceState(null, "", location.pathname + location.search);
+  if (afterBoot) {
+    store.lastError = "";
+    if (sessionCleared) { try { await store.load(); } catch { /* status/lastError surface failure */ } }
+    else await store.pull();
+    if (store.status === "synced" && !isAuthErrorText(store.lastError)) {
+      sessionCleared = false;
+      tokenHintShown = false;
+      localStorage.setItem("setup_done", "1");
+      if (hasOpenSheet()) closeTopSheet();
+      void loadIntegrations();
+      render();
+    } else {
+      toast("That pairing link didn't verify against the relay. Check it and try again.", "warn");
+    }
+  } else {
+    setTimeout(() => toast("Signed in.", "ok"), 600);
+  }
+  return true;
 }
 
 function openLoginSheet(preferPairing = false) {
@@ -3611,25 +3635,29 @@ function openLoginSheet(preferPairing = false) {
   let settled = false;
   // Only settle AFTER a verified pull; on failure restore any previously-working token.
   const finishSignIn = async (prevToken: string | null) => {
+    // Clear any stale boot 401 BEFORE verifying — otherwise a valid sign-in on a new
+    // device is rejected for the old error. pull()'s false only means "already current".
+    store.lastError = "";
     // After clearLocalSession(), pull() alone is generation-guarded away — load() first
-    // clears the guard/reopens the channel AND already pulls internally (store.load ends
-    // with `await this.pull()`). So when sessionCleared, load() IS the verification pull:
-    // a second pull() would return false ("nothing changed") even on a valid same-version
-    // sign-in and wrongly reject it (#561 BUG:1). Accept on synced status, not pull()'s
-    // changed-flag. Non-cleared sign-ins still verify with an explicit pull().
-    let ok: boolean;
+    // (it re-arms and pulls internally). Verify by synced status, never by pull()'s flag.
     if (sessionCleared) {
       try { await store.load(); } catch { /* status/lastError below surface any failure */ }
-      ok = store.status === "synced";
-    } else {
-      ok = await store.pull();
-    }
-    if (!ok || isAuthErrorText(store.lastError) || store.status !== "synced") {
-      if (prevToken) localStorage.setItem("relay_token", prevToken); else localStorage.removeItem("relay_token");
-      showErr("Sign-in didn't verify against the relay. Check your credentials and try again.");
+    } else await store.pull();
+    const ok = store.status === "synced";
+    if (!ok || isAuthErrorText(store.lastError)) {
+      if (isAuthErrorText(store.lastError) || store.status === "error") {
+        // Genuinely rejected: restore any previously-working token.
+        if (prevToken) localStorage.setItem("relay_token", prevToken); else localStorage.removeItem("relay_token");
+        showErr("Sign-in didn't verify against the relay. Check your credentials and try again.");
+      } else {
+        // Transient (offline/timeout): keep the new token — it may be valid and a
+        // retry will verify; discarding it would strand the device on a stale token.
+        showErr("Couldn't reach the relay to verify your sign-in. Check your connection and try again — your sign-in is saved on this device.");
+      }
       return false;
     }
     settled = true;
+    await postSessionCookie("/api/session");
     sessionCleared = false; // signed in + load()ed: background polling may resume
     tokenHintShown = false; // next auth episode may auto-open the sheet again
     store.lastError = "";
@@ -3654,8 +3682,8 @@ function openLoginSheet(preferPairing = false) {
       let r: Response;
       try {
         r = await fetch("/api/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ username: u, password: p }),
         });
       } catch (err) {
@@ -3671,6 +3699,7 @@ function openLoginSheet(preferPairing = false) {
       }
       const prevToken = localStorage.getItem("relay_token");
       localStorage.setItem("relay_token", j.token);
+      store.lastError = "";
       await finishSignIn(prevToken);
     } finally {
       submitBtn.disabled = false;
@@ -3681,7 +3710,7 @@ function openLoginSheet(preferPairing = false) {
     h("label", null, "Password", passInp),
     errLine,
     h("div", { class: "row end" },
-      h("button", { type: "button", class: "btn ghost", onclick: () => { if (!settled) { tokenHintShown = true; close(); } } }, "Not now"),
+      btn("btn ghost", () => { if (!settled) { tokenHintShown = true; close(); } }, "Not now"),
       submitBtn),
     h("details", { open: preferPairing || undefined },
       h("summary", null, "Paste pairing link or relay token"),
@@ -3751,35 +3780,34 @@ function openGoals() {
       h("summary", null, `${title}: about ${compact(fitted.tokens)} of ${compact(fitted.budget)} tokens`),
       h("ul", { class: "small" }, fitted.sections.map((s) => h("li", null, `${s.name}: ${s.state === "left out" ? "left out" : `${compact(s.tokens)}${s.state === "shortened" ? " (shortened)" : ""}`}`))));
   };
+  const rowList = <T,>(host: HTMLElement, items: T[], empty: string, row: (x: T) => HTMLElement) =>
+    host.replaceChildren(...(items.length ? items.map(row) : [h("p", { class: "muted small" }, empty)]));
   const draw = () => {
     const goals = store.state.goals ?? [];
-    list.replaceChildren(...(goals.length ? goals.map((g) => h("div", { class: "row", style: "justify-content:space-between" },
+    rowList(list, goals, "Nothing saved yet. Add one here, or tell the assistant “my goal is …”.", (g) => h("div", { class: "row", style: "justify-content:space-between" },
       h("span", null, `${g.kind === "note" ? "Preference: " : ""}${g.text}${g.by ? ` (by ${g.by})` : ""}`,
         g.kind === "goal" ? h("span", { class: "muted small" }, goalPace(store.state, g, new Date()).replace(/^ \[|\]$/g, " ")) : null),
-      h("button", { type: "button", class: "btn ghost sm", "aria-label": `Remove ${g.text}`, onclick: () => {
+      btn("btn ghost sm", () => {
         store.update((st) => { st.goals = (st.goals ?? []).filter((x) => x.id !== g.id); });
         draw();
-      } }, "Remove")))
-      : [h("p", { class: "muted small" }, "Nothing saved yet. Add one here, or tell the assistant “my goal is …”.")]));
+      }, "Remove")));
     const decisions = store.state.decisions ?? [];
-    kept.replaceChildren(...(decisions.length ? decisions.slice().reverse().map((d) => h("div", { class: "row", style: "justify-content:space-between" },
+    rowList(kept, decisions.slice().reverse(), "None yet. When you change weekly hours, goal days or your routine in chat or through your assistant, it's kept here so later plans respect it.", (d) => h("div", { class: "row", style: "justify-content:space-between" },
       h("span", { class: "small" }, `${d.date} · ${d.did}${d.said === MCP_SAID ? " · via your assistant" : ""}`),
-      h("button", { type: "button", class: "btn ghost sm", "aria-label": `Forget ${d.did}`, onclick: () => {
+      btn("btn ghost sm", () => {
         store.update((st) => { st.decisions = (st.decisions ?? []).filter((x) => x !== d && !(x.key && x.key === d.key)); });
         draw();
-      } }, "Forget")))
-      : [h("p", { class: "muted small" }, "None yet. When you change weekly hours, goal days or your routine in chat or through your assistant, it's kept here so later plans respect it.")]));
+      }, "Forget")));
     const notes = store.state.ai_notes ?? [];
     const label = { profile: "About you", lesson: "Lesson", slang: "Your word" } as const;
-    learned.replaceChildren(...(notes.length ? notes.slice().sort((a, b) => a.kind.localeCompare(b.kind) || b.date.localeCompare(a.date)).map((n) =>
+    rowList(learned, notes.slice().sort((a, b) => a.kind.localeCompare(b.kind) || b.date.localeCompare(a.date)), "Nothing yet. It learns when you correct it, use your own words for things, or say “remember …”.", (n) =>
       h("div", { class: "row", style: "justify-content:space-between" },
         h("span", { class: "small" }, h("strong", null, `${label[n.kind]}: `), n.kind === "slang" ? `“${n.term}” = ${n.meaning}` : n.text,
           n.source === "auto" ? h("span", { class: "muted" }, " · from a correction") : null),
-        h("button", { type: "button", class: "btn ghost sm", "aria-label": `Forget ${n.text}`, onclick: () => {
+        btn("btn ghost sm", () => {
           store.update((st) => { st.ai_notes = (st.ai_notes ?? []).filter((x) => x.id !== n.id); });
           draw();
-        } }, "Forget")))
-      : [h("p", { class: "muted small" }, "Nothing yet. It learns when you correct it, use your own words for things, or say “remember …”.")]));
+        }, "Forget")));
     const trend = trendLines(store.state, now());
     trendBox.replaceChildren(trend ? h("pre", { class: "small", style: "white-space:pre-wrap;margin:0;font-family:inherit" }, trend)
       : h("p", { class: "muted small" }, "No finished study sessions logged yet."));
@@ -3859,7 +3887,7 @@ function buildProtectedSection() {
           h("span", { class: "muted small" }, item.detail)),
         item.id
           ? h("div", { class: "row", style: "gap:4px;flex:none" },
-            h("button", { type: "button", class: "btn ghost sm", onclick: () => openEvent(item.id!) }, "Edit"),
+            btn("btn ghost sm", () => openEvent(item.id!) , "Edit"),
             h("button", { type: "button", class: "btn ghost sm danger", onclick: () => {
               engine.deleteEvent(item.id!);
               renderProtected();
@@ -3869,7 +3897,7 @@ function buildProtectedSection() {
   };
   renderProtected();
   const addRow = h("div", { class: "row wrap" }, unavailTitle, unavailDate, unavailStart, unavailEnd,
-    h("button", { type: "button", class: "btn ghost sm", onclick: () => {
+    btn("btn ghost sm", () => {
       if (!unavailDate.value || !unavailStart.value || !unavailEnd.value) return;
       store.update((st) => {
         st.events.push({ id: uid(), title: unavailTitle.value.trim() || "Unavailable", kind: "blackout", start: `${unavailDate.value}T${unavailStart.value}`, end: `${unavailDate.value}T${unavailEnd.value}` });
@@ -3878,7 +3906,7 @@ function buildProtectedSection() {
       unavailTitle.value = "";
       renderProtected();
       toast("Unavailable time blocked and preserved on replans.", "ok");
-    } }, "Block time"));
+    }, "Block time"));
   return { protectedList, addRow };
 }
 
@@ -4002,7 +4030,6 @@ function openSettings() {
     h("div", { class: "row wrap" },
       h("button", { type: "button", class: "btn", onclick: () => { close(); openGoals(); } }, "Your goals and what the AI sees…"),
       h("button", { type: "button", class: "btn", onclick: () => { close(); openStudyGraph(); } }, svg(ICON.spark), "Study Graph")),
-    h("h3", null, "Linked contributor accounts"),
     linkedAccountsSection({ apiFn: api }),
     h("h3", null, "Mom's account (legacy)"),
     parentLinkSection(),
@@ -4023,23 +4050,24 @@ function openSettings() {
           });
         },
       }, "Focus Extension & Website Insights…"),
-      h("button", { type: "button", class: "btn ghost", onclick: () => { close(); void openSetupWizard(); } }, "Setup Wizard")),
+      btn("btn ghost", () => { close(); void openSetupWizard(); }, "Setup Wizard")),
     h("label", null, "Canvas calendar feed (fallback)", ics),
     h("label", { class: "toggle" }, motion, h("span", null, "Animations")),
     h("div", { class: "row wrap", style: "justify-content:space-between" },
       h("div", { class: "row" },
-        h("button", { type: "button", class: "btn ghost sm", onclick: () => { const n = engine.clearSampleData(); toast(n ? `Cleared ${n} sample task(s).` : "No sample data found.", "ok"); } }, "Clear sample data"),
-        h("button", { type: "button", class: "btn ghost sm", onclick: () => {
+        btn("btn ghost sm", () => { const n = engine.clearSampleData(); toast(n ? `Cleared ${n} sample task(s).` : "No sample data found.", "ok"); }, "Clear sample data"),
+        btn("btn ghost sm", () => {
+          void postSessionCookie("/api/logout");
           localStorage.removeItem("relay_token");
           sessionCleared = true; // boot 5s poll/visibility pull must not resurrect the cleared copy
-          try { void Promise.resolve((store as unknown as { clearLocalSession?: () => Promise<void> | void }).clearLocalSession?.()).catch(() => {}); } catch { /* helper optional */ }
+          void store.clearLocalSession().catch(() => {});
           // #523 #7: mark shown BEFORE the explicit open so the queued rAF render()'s auth
           // branch never stacks a second identical login sheet on top of this one.
           tokenHintShown = true;
           close();
           render();
           openLoginSheet();
-        } }, "Sign out"),
+        }, "Sign out"),
         h("button", { type: "button", class: "btn ghost sm danger", onclick: async () => {
           if (!(await confirmSheet("Reset all data?", "Clears all tasks, blocks, sessions and AI usage to start fresh. The activity log and the daily backups (7 days) stay on the relay.", "Reset everything"))) return;
           try {
@@ -4047,7 +4075,7 @@ function openSettings() {
             location.reload();
           } catch (err) { toast(`Reset failed: ${(err as Error).message}`, "warn"); }
         } }, "Reset all")),
-      h("button", { class: "btn primary", onclick: () => {
+      btn("btn primary", () => {
       localStorage.setItem("ics_url", ics.value.trim());
       localStorage.setItem("motion", motion.checked ? "on" : "off");
       document.documentElement.dataset.motion = motion.checked ? "on" : "off";
@@ -4069,7 +4097,7 @@ function openSettings() {
         engine.replanInto(st);
       });
       close(); toast("Saved.", "ok"); void store.pull();
-    } }, "Save"))), { wide: true, className: "settings-sheet" });
+    } , "Save"))), { wide: true, className: "settings-sheet" });
 }
 
 async function openConnections() {
@@ -4512,7 +4540,7 @@ async function openConnections() {
     h("div", { class: "connections-actions" },
       h("p", { class: "connections-security-note" }, svg(ICON.check), " Secrets are saved only on your relay server and never sent back to this browser."),
       h("div", { class: "row end" },
-        h("button", { type: "button", class: "btn ghost", onclick: () => close() }, "Cancel"),
+        btn("btn ghost", () => close() , "Cancel"),
         h("button", { type: "submit", class: "btn primary" }, "Save & Test"))),
   ), { wide: true, className: "connections-sheet", focusSelector: "#connection-tab-ai" });
 }
@@ -4555,13 +4583,13 @@ async function openSetupWizard() {
         h("label", null, "School preset", presetSel),
         h("label", null, "Sleep cutoff", sleepInp),
         h("div", { class: "row end" },
-          h("button", { type: "button", class: "btn ghost", onclick: () => { localStorage.setItem("setup_done", "1"); close(); } }, "Skip"),
-          h("button", { type: "button", class: "btn primary", onclick: async () => {
+          btn("btn ghost", () => { localStorage.setItem("setup_done", "1"); close(); } , "Skip"),
+          btn("btn primary", async () => {
             try { await api("/api/presets/apply", { id: presetSel.value }); }
             catch (e) { toast(`Couldn't apply the preset: ${(e as Error).message}`, "warn"); return; }
             store.update((st) => { const v = sleepInp.value; st.rules.sleep_cutoff = v && v >= "18:00" ? v : "22:30"; engine.replanInto(st); });
             step = 2; draw();
-          } }, "Next")));
+          } , "Next")));
     } else if (step === 2) {
       body.replaceChildren(
         h("p", { class: "muted small" }, "Step 2 of 3 · Connect Canvas"),
@@ -4569,21 +4597,21 @@ async function openSetupWizard() {
         h("label", null, "Canvas API Token", canvasTok),
         h("div", { class: "row" }, testBtn, testOut),
         h("div", { class: "row end" },
-          h("button", { type: "button", class: "btn ghost", onclick: () => { step = 1; draw(); } }, "Back"),
-          h("button", { type: "button", class: "btn primary", onclick: async () => {
+          btn("btn ghost", () => { step = 1; draw(); } , "Back"),
+          btn("btn primary", async () => {
             if (canvasTok.value.trim()) {
               if (!(await saveCanvas())) return;
             }
             step = 3; draw();
-          } }, "Next")));
+          } , "Next")));
     } else {
       body.replaceChildren(
         h("p", { class: "muted small" }, "Step 3 of 3 · Optional Integrations (Discord, Email, AI)"),
         h("p", { class: "small" }, "You can connect Discord, Gmail, or OpenRouter/Ollama anytime in Settings → Connections."),
         h("div", { class: "row wrap" },
-          h("button", { type: "button", class: "btn ghost", onclick: () => { close(); void openConnections(); } }, "Configure Discord / Email / AI…")),
+          btn("btn ghost", () => { close(); void openConnections(); } , "Configure Discord / Email / AI…")),
         h("div", { class: "row end" },
-          h("button", { type: "button", class: "btn primary", onclick: async () => {
+          btn("btn primary", async () => {
             localStorage.setItem("setup_done", "1");
             close();
             await loadIntegrations();
@@ -4609,7 +4637,7 @@ async function openSetupWizard() {
     });
   }
             if (integrations.canvas_server_token) void doCanvasSync();
-          } }, "Finish")));
+          }, "Finish")));
     }
   };
   draw();
@@ -4621,14 +4649,7 @@ let tokenHintShown = false;
 /** True between Sign out (clearLocalSession) and the next successful sign-in's store.load():
  *  background pulls stay gated so the cleared session can't be resurrected (#529 #2 wiring). */
 let sessionCleared = false;
-{
-  const m = location.hash.match(/^#pair=([A-Za-z0-9_-]{16,128})$/);
-  if (m) {
-    localStorage.setItem("relay_token", m[1]);
-    history.replaceState(null, "", location.pathname + location.search);
-    setTimeout(() => toast("Signed in.", "ok"), 600);
-  }
-}
+void applyPairingHash(false);
 store.subscribe(() => {
   if (lastRenderedRevision === store.revision) renderChrome();
   else render();

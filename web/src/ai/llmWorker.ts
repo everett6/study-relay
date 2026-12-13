@@ -4,13 +4,10 @@
 //   {id, type:"chat", request} -> {id, ok, content}
 //   {id, type:"cached", model} -> {id, ok, cached}
 import { CreateMLCEngine, hasModelInCache, type MLCEngine } from "@mlc-ai/web-llm";
+import { installWorkerErrorReporter, workerPost as post } from "./workerBoot";
 
 let engine: MLCEngine | null = null;
-const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
-self.addEventListener("unhandledrejection", (ev) => {
-  ev.preventDefault();
-  post({ type: "error", error: String(ev.reason || "unhandled worker rejection") });
-});
+installWorkerErrorReporter();
 
 self.onmessage = async (e: MessageEvent) => {
   const { id, type } = e.data as { id: number; type: string };

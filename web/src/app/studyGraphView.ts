@@ -315,55 +315,26 @@ function layoutSubgraph(
   return pos;
 }
 
+function kpiCard(label: string, value: string, sub: string, extra?: HTMLElement, warn = false): HTMLElement {
+  return h("div", { class: `sg-kpi-card${warn ? " has-warn" : ""}` },
+    h("span", { class: "sg-kpi-label" }, label),
+    h("strong", { class: "sg-kpi-value" }, value),
+    ...(extra ? [extra] : []),
+    h("small", { class: "muted" }, sub));
+}
+
 function renderKpiStrip(graph: StudyGraph): HTMLElement {
   const { stats } = graph;
   const totalEdges = Math.max(0, stats.edgeCount);
   const extractedPct = totalEdges > 0 ? Math.round((stats.extractedEdges / totalEdges) * 100) : 0;
-
-  return h(
-    "section",
-    { class: "sg-kpis", "aria-label": "Study graph statistics" },
-    h(
-      "div",
-      { class: "sg-kpi-card" },
-      h("span", { class: "sg-kpi-label" }, "Nodes"),
-      h("strong", { class: "sg-kpi-value" }, String(stats.nodeCount)),
-      h("small", { class: "muted" }, `${stats.clusterCount} subject cluster${stats.clusterCount === 1 ? "" : "s"}`),
-    ),
-    h(
-      "div",
-      { class: "sg-kpi-card" },
-      h("span", { class: "sg-kpi-label" }, "Edges"),
-      h("strong", { class: "sg-kpi-value" }, String(stats.edgeCount)),
-      h("small", { class: "muted" }, `${stats.extractedEdges} extracted · ${stats.inferredEdges} inferred`),
-      h(
-        "div",
-        { class: "sg-ratio-bar", title: `${extractedPct}% extracted vs ${100 - extractedPct}% inferred` },
-        h("span", { class: "sg-ratio-extracted", style: `width:${extractedPct}%` }),
-      ),
-    ),
-    h(
-      "div",
-      { class: "sg-kpi-card" },
-      h("span", { class: "sg-kpi-label" }, "Concepts"),
-      h("strong", { class: "sg-kpi-value" }, String(stats.conceptCount)),
-      h("small", { class: "muted" }, "Indexed skills & prereqs"),
-    ),
-    h(
-      "div",
-      { class: "sg-kpi-card" },
-      h("span", { class: "sg-kpi-label" }, "High-ROI Bridges"),
-      h("strong", { class: "sg-kpi-value" }, String(graph.bridges.length)),
-      h("small", { class: "muted" }, "Weakness → practice chains"),
-    ),
-    h(
-      "div",
-      { class: `sg-kpi-card ${stats.weaknessCount > 0 ? "has-warn" : ""}` },
-      h("span", { class: "sg-kpi-label" }, "Weaknesses Linked"),
-      h("strong", { class: "sg-kpi-value" }, String(stats.weaknessCount)),
-      h("small", { class: "muted" }, "Grades, flags, logs & splits"),
-    ),
-  );
+  return h("section", { class: "sg-kpis", "aria-label": "Study graph statistics" },
+    kpiCard("Nodes (local)", String(stats.nodeCount), `${stats.clusterCount} subject cluster${stats.clusterCount === 1 ? "" : "s"}`),
+    kpiCard("Edges (local)", String(stats.edgeCount), `${stats.extractedEdges} extracted · ${stats.inferredEdges} inferred`,
+      h("div", { class: "sg-ratio-bar", title: `${extractedPct}% extracted vs ${100 - extractedPct}% inferred` },
+        h("span", { class: "sg-ratio-extracted", style: `width:${extractedPct}%` }))),
+    kpiCard("Concepts", String(stats.conceptCount), "Indexed skills & prereqs"),
+    kpiCard("High-ROI Bridges", String(graph.bridges.length), "Weakness → practice chains"),
+    kpiCard("Weaknesses Linked", String(stats.weaknessCount), "Grades, flags, logs & splits", undefined, stats.weaknessCount > 0));
 }
 
 function renderContextLine(line: string): HTMLElement {
@@ -1430,7 +1401,10 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     .then((rep) => {
       if (rep?.stats && typeof rep.stats.node_count === "number") {
         syncBadge.className = "sg-sync-pill ok small";
-        syncBadge.textContent = `Relay verified · ${rep.stats.node_count} nodes · ${rep.stats.edge_count ?? 0} edges`;
+        const sn = rep.stats.node_count, se = rep.stats.edge_count ?? 0;
+        syncBadge.textContent = sn === graph.stats.nodeCount && se === graph.stats.edgeCount
+          ? `Relay verified · ${sn} nodes · ${se} edges`
+          : `Relay verified · ${sn} server nodes · ${se} server edges (cards show local graph: ${graph.stats.nodeCount} nodes · ${graph.stats.edgeCount} edges)`;
       } else {
         syncBadge.className = "sg-sync-pill muted small";
         syncBadge.textContent = "Local graph ready";

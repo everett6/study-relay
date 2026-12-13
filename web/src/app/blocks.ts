@@ -3,7 +3,7 @@
 
 import { SCHOOL, type Block, type CalEvent, type State, type Task } from "../core/types";
 import { aimeGapOk, customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem } from "../core/schedule";
-import { atMin, fmtDate, fmtLocal, isoDow, minutesBetween, parseLocal, startOfDay } from "../core/time";
+import { atMin, fmtDate, fmtLocal, isoDow, minutesBetween, pad, parseLocal, startOfDay } from "../core/time";
 import { resolveBucket, resolveTarget } from "../ai/heuristics";
 
 export interface RangeCheck {
@@ -36,7 +36,8 @@ export function checkRange(st: State, date: string, start: string, end: string, 
   for (const f of fixedSpans(st.rules, startOfDay(s), events)) if (!isHiddenHold(f) && s < f.e && e > f.s) hits.push({ title: f.title.replace(/ \(hard cutoff\)/, ""), from: f.s });
   for (const b of st.blocks) {
     if (ignore.has(b.id) || b.deleted_at || b.date !== date || b.status === "missed" || (!b.locked && b.status !== "done")) continue;
-    if (s < parseLocal(b.end) && e > parseLocal(b.start)) hits.push({ title: `${b.title} (${b.status === "done" ? "done" : "kept"})`, from: parseLocal(b.start) });
+    const bs = parseLocal(b.start);
+    if (s < parseLocal(b.end) && e > bs) hits.push({ title: `${b.title} (${b.status === "done" ? "done" : "kept"})`, from: bs });
   }
   hits.sort((a, b) => a.from.getTime() - b.from.getTime());
   const fit = hits.length ? Math.max(0, minutesBetween(s, hits[0].from)) : minutesBetween(s, e);
@@ -193,8 +194,8 @@ const GOAL_WINDOW_RANGES: Record<string, readonly [number, number]> = {
   evening: [17 * 60, 24 * 60],
 };
 
-const hhmm = (d: Date): string =>
-  `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+const hhmm = (d: Date): string => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const toBusySpans = (list: Block[]): [Date, Date][] => list.map((b) => [parseLocal(b.start), parseLocal(b.end)]);
 
 export type AutoSlotResult =
   | { start: string; end: string; quiet: boolean; note: string }
@@ -342,9 +343,8 @@ export function freeWindows(st: State, date: string, now: Date = new Date()): Fr
   const rules = { ...st.rules, rest_days: [] };
   const active = st.blocks.filter((b) => !b.deleted_at && b.date === date && b.status !== "missed");
   const hard = active.filter((b) => b.locked || b.status === "done");
-  const toBusy = (list: Block[]): [Date, Date][] => list.map((b) => [parseLocal(b.start), parseLocal(b.end)]);
-  let ivs = freeIntervals(rules, day, events, toBusy(active), now);
-  if (!ivs.length) ivs = freeIntervals(rules, day, events, toBusy(hard), now);
+  let ivs = freeIntervals(rules, day, events, toBusySpans(active), now);
+  if (!ivs.length) ivs = freeIntervals(rules, day, events, toBusySpans(hard), now);
   return ivs
     .map((iv) => ({ start: hhmm(iv.s), end: hhmm(iv.e), minutes: minutesBetween(iv.s, iv.e) }))
     .filter((w) => w.minutes >= 15);

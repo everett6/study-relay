@@ -9,6 +9,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/hex"
@@ -151,6 +152,96 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// decodeJSON reads one bounded JSON value from r.Body. On error it writes a
+// 400 with msg (default "invalid json") and reports false.
+func decodeJSON(w http.ResponseWriter, r *http.Request, limit int64, v any, msg string) bool {
+	if err := json.NewDecoder(io.LimitReader(r.Body, limit)).Decode(v); err != nil {
+		if msg == "" {
+			msg = "invalid json"
+		}
+		httpError(w, http.StatusBadRequest, msg)
+		return false
+	}
+	return true
+}
+
+// parseDateInLoc / parseLocalInLoc are the repeated ParseInLocation calls.
+func parseDateInLoc(s string, loc *time.Location) (time.Time, error) {
+	return time.ParseInLocation(dateLayout, s, loc)
+}
+func parseLocalInLoc(s string, loc *time.Location) (time.Time, error) {
+	return time.ParseInLocation(localLayout, s, loc)
+}
+
+// getState loads the store document or writes a 500; reports false on error.
+func (s *Server) getState(w http.ResponseWriter) (int64, *State, bool) {
+	v, st, err := s.store.Get()
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return 0, nil, false
+	}
+	return v, st, true
+}
+
+// fail500 writes a 500 for err and reports true if err != nil (early-return guard).
+func fail500(w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return false
+	}
+	httpError(w, http.StatusInternalServerError, err.Error())
+	return true
+}
+
+// --- sf_session cookie: cross-device sign-in when localStorage is lost ---
+// The value is a domain-separated SHA-256 digest of the relay token, never
+// the raw token, so a leaked cookie value cannot be replayed as the token.
+const sessionCookieName = "sf_session"
+
+func sessionCookieValue(token string) string {
+	sum := sha256.Sum256([]byte("study-relay/sf_session/v1\x00" + token))
+	return hex.EncodeToString(sum[:])
+}
+
+func sessionCookieSecure(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+func (s *Server) setSessionCookie(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Token == "" {
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: sessionCookieName, Value: sessionCookieValue(s.cfg.Token),
+		Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: sessionCookieSecure(r),
+		MaxAge: 2592000})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	// Go renders MaxAge<0 as "Max-Age=0"; emit -1 literally so clients/tests see deletion.
+	w.Header().Add("Set-Cookie", sessionCookieName+"=; Path=/; HttpOnly; SameSite=Lax; Max-Age=-1"+
+		map[bool]string{true: "; Secure", false: ""}[sessionCookieSecure(r)])
+}
+
+func (s *Server) hasSessionCookie(r *http.Request) bool {
+	if s.cfg.Token == "" {
+		return false
+	}
+	c, err := r.Cookie(sessionCookieName)
+	return err == nil && subtle.ConstantTimeCompare([]byte(c.Value), []byte(sessionCookieValue(s.cfg.Token))) == 1
+}
+
+// cookieCSRFOK guards cookie-only state-changing requests: a present Origin
+// must be same-host, and Sec-Fetch-Site must not be cross-site.
+func cookieCSRFOK(r *http.Request) bool {
+	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+		return false
+	}
+	if o := r.Header.Get("Origin"); o != "" {
+		u, err := url.Parse(o)
+		return err == nil && u.Host == r.Host
+	}
+	return true
+}
+
 // Routes wires every endpoint.
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
@@ -220,6 +311,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /oauth/authorize", s.oauthAuthorizeHTTP)
 	mux.HandleFunc("POST /oauth/token", s.mcpCORS(s.oauthTokenHTTP))
 	mux.HandleFunc("POST /api/login", s.loginHTTP)
+	mux.HandleFunc("POST /api/session", s.sessionHTTP)
+	mux.HandleFunc("POST /api/logout", s.logoutHTTP)
 	mux.HandleFunc("GET /parent", s.parentPageHTTP)
 	mux.HandleFunc("POST /api/parent/task", s.parentTaskHTTP)
 	mux.HandleFunc("GET /api/parent/link", s.auth(s.parentLinkStatusHTTP))
@@ -261,13 +354,18 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 				got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			}
 			// An OAuth sign-in is for the tools only, not the whole relay.
-			ok := subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1 ||
+			headerOK := subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1 ||
 				(strings.HasPrefix(r.URL.Path, "/mcp") && s.verifyOAuthToken(got, "oat"))
-			if !ok {
+			cookieOK := !strings.HasPrefix(r.URL.Path, "/mcp") && s.hasSessionCookie(r)
+			if !headerOK && !cookieOK {
 				if strings.HasPrefix(r.URL.Path, "/mcp") {
 					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, externalBaseURL(r)))
 				}
 				httpError(w, http.StatusUnauthorized, "missing or bad relay token")
+				return
+			}
+			if !headerOK && cookieOK && isStateChanging(r.Method) && !cookieCSRFOK(r) {
+				httpError(w, http.StatusForbidden, "cross-site request rejected")
 				return
 			}
 		} else if !s.localRequest(r) {
@@ -276,6 +374,14 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+func isStateChanging(m string) bool {
+	switch m {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
 }
 
 func loopbackHost(host string) bool {
@@ -366,9 +472,8 @@ func (s *Server) originCheck(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) getSync(w http.ResponseWriter, r *http.Request) {
 	// Single Get: version and document always pair (no Version-then-Get TOCTOU).
-	v, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	v, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	if r.URL.Query().Get("since") == strconv.FormatInt(v, 10) {
@@ -394,9 +499,8 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "body must be {base_version, state}")
 		return
 	}
-	v, cur, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	v, cur, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	if v != body.BaseVersion {
@@ -494,8 +598,7 @@ func (s *Server) loginHTTP(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 4096, &body, "") {
 		return
 	}
 	ok, wait := s.login.try(s.clock(), func() bool { return s.passwordOK(body.Username, body.Password) })
@@ -507,7 +610,37 @@ func (s *Server) loginHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
+	s.setSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "token": s.cfg.Token})
+}
+
+// sessionHTTP establishes/refreshes sf_session from header auth or an
+// already-valid cookie (e.g. after #pair= / manual token pairing).
+func (s *Server) sessionHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Token == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	got := r.Header.Get("X-Relay-Token")
+	if got == "" {
+		got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	headerOK := subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1
+	if !headerOK && !s.hasSessionCookie(r) {
+		httpError(w, http.StatusUnauthorized, "missing or bad relay token")
+		return
+	}
+	if !headerOK && !cookieCSRFOK(r) { // cookie-only POST: same CSRF rule as auth()
+		httpError(w, http.StatusForbidden, "cross-site request rejected")
+		return
+	}
+	s.setSessionCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) logoutHTTP(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookie(w, r)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
@@ -609,7 +742,10 @@ func (s *Server) sendDraftHTTP(w http.ResponseWriter, r *http.Request) {
 		Subject string `json:"subject"`
 		Body    string `json:"body"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body); err != nil || body.DraftID == "" {
+	if !decodeJSON(w, r, 64<<10, &body, "draft_id required") {
+		return
+	}
+	if body.DraftID == "" {
 		httpError(w, http.StatusBadRequest, "draft_id required")
 		return
 	}
@@ -672,7 +808,10 @@ func (s *Server) discordPostHTTP(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Content string `json:"content"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil || strings.TrimSpace(body.Content) == "" {
+	if !decodeJSON(w, r, 16<<10, &body, "content required") {
+		return
+	}
+	if strings.TrimSpace(body.Content) == "" {
 		httpError(w, http.StatusBadRequest, "content required")
 		return
 	}
@@ -684,9 +823,8 @@ func (s *Server) discordPostHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) studyGraphHTTP(w http.ResponseWriter, r *http.Request) {
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	q := strings.TrimSpace(r.URL.Query().Get("q"))

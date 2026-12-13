@@ -5,10 +5,12 @@ import { parseBlockEdit } from "./blockWords";
 import { WEEKDAY_RE } from "./memory";
 import { targetFrom } from "../core/grades";
 import type { Bucket, Category, Rules, Task, TaskType } from "../core/types";
-import { addDays, fmtDate } from "../core/time";
+import { addDays, fmtDate, pad } from "../core/time";
 import { splitChunks } from "../core/schedule";
 
 export const TASK_TYPE: Record<Category, TaskType> = { homework: "HW", quiz: "Quiz", test: "Exam", project: "Project", lab: "Lab" };
+/** Minutes-since-midnight as "HH:MM" (the one formatting every time parser converges on). */
+const hmStr = (mins: number): string => `${pad(Math.floor(mins / 60))}:${pad(mins % 60)}`;
 const BASE_MIN: Record<Category, number> = { homework: 35, quiz: 40, test: 120, project: 150, lab: 75 };
 const BASE_LOAD: Record<Category, number> = { homework: 3, quiz: 3, test: 5, project: 4, lab: 3 };
 const QUANT = ["math", "calculus", "physics", "chemistry", "statistics", "precalc", "algebra"];
@@ -328,7 +330,7 @@ export function parseTime(text: string, evening = false): string | null {
   // "before 5" / "at 6 tonight" are evening times. Morning contexts must say am (or pass
   // evening=false with an hour > 7, which stays AM). This is the documented ambiguity rule.
   else if (!mer && h >= 1 && h < 12 && (h <= 7 || evening)) h += 12; // "before 5" on a school day = 5 PM; h=0 stays 00 (12 AM)
-  return `${String(h).padStart(2, "0")}:${String(mi).padStart(2, "0")}`;
+  return hmStr(h * 60 + mi);
 }
 
 export function parseDate(text: string, today: Date): string | null {
@@ -461,6 +463,7 @@ export function parseWorkList(text: string, now: Date, forced = false): { items:
   if (!forced) {
     if (!/\b(finish(?:ing)?|do(?:ing)?|work(?:ing)? on|get(?:ting)? (?:done|through)|knock out|tackle|study(?:ing)?|add|schedule|plan|put)\b/.test(t)) return null;
     if (/\b(move|push|cancel|remove|delete|email|e-mail|drop|skip|instead|before|after \d|mark|done with|finished)\b/.test(t)) return null;
+    if (/\badd (?:a )?task\b/.test(t) && /\bdue\b/.test(t)) return null; // "add task X due tomorrow" creates a task (parseCommon), it isn't planning work
     if (!new RegExp(`\\b(${DAY_WORDS})\\b`).test(t) && !/\b(add|schedule|put)\b.*\b(calendar|blocks?)\b/.test(t)) return null;
   }
   const date = parseDate(t, now);
@@ -479,7 +482,8 @@ export function parseWorkList(text: string, now: Date, forced = false): { items:
       minutes = Math.round(Number(mm[1]) * (mm[2].startsWith("h") ? 60 : 1));
       part = part.replace(mm[0], " ");
     }
-    const what = part.replace(/\b(?:also|finish(?:ing)?|do(?:ing)?|work(?:ing)? on|get(?:ting)? (?:done|through)|knock out|tackle|study(?:ing)?|for|my|the|some|a|an|of|with)\b/g, " ")
+    const what = part.replace(/\s+due\s+(?:on\s+|by\s+)?(?:today|tonight|tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{4}-\d{2}-\d{2})\s*$/i, " ")
+      .replace(/\b(?:also|finish(?:ing)?|do(?:ing)?|work(?:ing)? on|get(?:ting)? (?:done|through)|knock out|tackle|study(?:ing)?|for|my|the|some|a|an|of|with)\b/g, " ")
       .replace(/[()]/g, " ").replace(/\s+/g, " ").trim();
     if (what.length > 1) items.push({ what, minutes });
   }
@@ -581,7 +585,7 @@ export function parseCommon(text: string, now: Date, buckets: Pick<Bucket, "key"
   }
   // a weekly dismissal change ("on wednesdays i get out at 1:30"); a single day's early release is not one
   if ((m = t.match(/\bschool start(?: time)? (?:to|is|at) (\d{1,2})(?::(\d{2}))?\s*(am)?\b/) ?? (/\b(every|always|from now on|weekdays|each day|regular|usual|normal)\b/.test(t) ? t.match(/\bschool (?:starts|begins|will start) (?:at )?(\d{1,2})(?::(\d{2}))?\s*(am)?\b/) : null))) {
-    calls.push({ tool: "set_schedule", args: { school_start: `${m[1].padStart(2, "0")}:${m[2] ?? "00"}` } });
+    calls.push({ tool: "set_schedule", args: { school_start: `${pad(Number(m[1]))}:${m[2] ?? "00"}` } });
   }
   if ((m = t.match(/\b(?:school (?:ends|gets out|lets out)|i get out(?: of school)?)\s+(?:early )?(?:on [a-z]+ )?at (\d{1,2})(?::(\d{2}))?\s*(am|pm)?/))) {
     const end = spoken(m[1], m[2], m[3]);
@@ -620,6 +624,24 @@ export function parseCommon(text: string, now: Date, buckets: Pick<Bucket, "key"
   if (lighter !== heavier) calls.push({ tool: "set_workload", args: { level: lighter ? "lighter" : "heavier", date: /\b(today|tonight|tomorrow)\b/.test(t) ? dayOf(t) : null } });
   if ((m = t.match(new RegExp(`^(?:the |my )?(.+?) (?:is (?:now )?due|(?:got|was|has been) extended (?:to|until)|(?:deadline|due date) (?:is now|moved to|got moved to|changed to)) (?:on |next |this )?(today|tomorrow|${ALL_DAYS})(?: now| instead)?[.!]?$`)))) {
     calls.push({ tool: "set_due", args: { task_query: m[1], date: dayOf(m[2])!, time: null } });
+  }
+  // "I have math homework due tomorrow 45m" / "add task bio worksheet due tomorrow 30m":
+  // a NEW dated task (not set_due, which moves an existing one; not add_exam, below).
+  // The trailing duration is optional and becomes the estimate; course comes from the
+  // bucket the title names, else null (the engine then uses its default course).
+  if ((m = t.match(new RegExp(`^(?:add task |add a task |i have |i've got |i got |there's |there is )?(?:a |an |my |the )?(.+?) due (?:on |by )?(today|tonight|tomorrow|${ALL_DAYS}|\\d{4}-\\d{2}-\\d{2})(?:\\s+for\\s+(\\d+(?:\\.\\d+)?\\s*-?\\s*(?:minutes?|mins?|min|hours?|hrs?|hr|h)|an hour and a half|half an hour|a couple(?: of)? hours|an hour)|(\\s+\\d+(?:\\.\\d+)?\\s*-?\\s*(?:minutes?|mins?|min|m|hours?|hrs?|hr|h)))?[.!]?$`)))
+    && !/\b(?:test|exam|midterm|final|quiz)\b/.test(m[1])
+    && !/^(?:is|was|got|has been|deadline|due date)\b/.test(m[1].trim())
+    && !calls.some((c) => c.tool === "set_due")) {
+    const dur = m[3] ?? m[4];
+    const dm = dur?.trim().match(/^(\d+(?:\.\d+)?)\s*-?\s*(minutes?|mins?|min|m|hours?|hrs?|hr|h)$/)
+      ?? dur?.trim().match(/^(an hour and a half|half an hour|a couple(?: of)? hours|an hour)$/);
+    const mins = dm && /^\d/.test(dm[1]) ? Math.round(Number(dm[1]) * (/^h/.test(dm[2]) ? 60 : 1))
+      : dm ? (/half an hour/.test(dm[1]) ? 30 : /and a half/.test(dm[1]) ? 90 : /couple/.test(dm[1]) ? 120 : 60) : null;
+    const title = m[1].replace(/\s+/g, " ").trim();
+    const due = dayOf(m[2]);
+    if (due && title.length >= 2 && title.length <= 160 && (mins == null || (mins >= 5 && mins <= 1200)))
+      calls.push({ tool: "add_task", args: { title, due_date: due, estimated_minutes: mins, course: resolveBucket(title, buckets), work_mode: null, description: null } });
   }
   const cap = (x: string) => x.replace(/^\w/, (c) => c.toUpperCase());
   const when = `today|tonight|tomorrow|(?:on |this |next )?(?:${ALL_DAYS})`;
@@ -661,11 +683,11 @@ export function parseHabit(text: string): ToolCall | null {
     const ap2 = range[6] ?? range[3];
     const s1 = hr(range[1], range[3] ?? ap2) * 60 + Number(range[2] ?? 0), e1 = hr(range[4], ap2) * 60 + Number(range[5] ?? 0);
     if (e1 <= s1 || e1 - s1 > 120) return null;
-    start = `${String(Math.floor(s1 / 60)).padStart(2, "0")}:${String(s1 % 60).padStart(2, "0")}`;
+    start = hmStr(s1);
     fixedMin = e1 - s1;
   } else if (at) {
     const s1 = hr(at[1], at[3]) * 60 + Number(at[2] ?? 0);
-    start = `${String(Math.floor(s1 / 60)).padStart(2, "0")}:${String(s1 % 60).padStart(2, "0")}`;
+    start = hmStr(s1);
   }
   const plain = range ? text.replace(range[0], " ") : at ? text.replace(new RegExp(at[0], "i"), " ") : text;
   const stop = /^(?:(?:please|pls|can you|could you|u can|ok|okay|yo)\s+)*(stop|quit|remove|delete|cancel|no more|drop|get rid of)\b(?!-)/.test(t.trim()) || /\bno more\b/.test(t);
@@ -834,7 +856,7 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
       calls.push({ tool: "mark_done", args: { task_query: m[1] } });
       continue;
     }
-    if (!/^\s*(why|what|when|how|is|are|does|did|should)\b/.test(c) && (m = c.match(/(?:(?:i have|i've got|i got|there(?:'s| is)|attending|i'm going to|going to|add)\s+(?:a|an|my|the)?\s*)?(.+?)\s+(?:(?:tonight|today|tomorrow|this evening|(?:on\s+)?(?:mon|tue|wed|thu|fri|sat|sun)\w*)\s+)?(?:at|from)?\s*(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s+(?:to|until|till|-)\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)?(?:\s+(?:tonight|today|tomorrow))?)$/))) {
+    if (!/^\s*(why|what|when|how|is|are|does|did|should)\b/.test(c) && (m = c.match(/(?:(?:i have|i've got|i got|there(?:'s| is)|attending|i'm going to|going to|add)\s+(?:a|an|my|the)?\s*)?(.+?)\s+(?:(?:tonight|today|tomorrow|this evening|(?:on\s+)?(?:mon|tue|wed|thu|fri|sat|sun)\w*)\s+)?(?:at|from)?\s*(\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s+(?:tonight|today|tomorrow))?(?:\s+(?:to|until|till|-)\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)?(?:\s+(?:tonight|today|tomorrow))?(?:\s+for\s+(?:\d+(?:\.\d+)?\s*-?\s*(?:minutes?|mins?|min|hours?|hrs?|hr|h)\b|an hour and a half|half an hour|a couple(?: of)? hours|an hour))?)$/))) {
       const title = m[1].replace(/\b(tonight|today|tomorrow|this evening|event|on|from|at|(?:mon|tue|wed|thu|fri|sat|sun)\w*)\b/g, "").trim() || "Event";
       const span = m[2].split(/\s+(?:to|until|till|-)\s+/);
       const hasMer = /\b(am|pm|a\.m\.|p\.m\.)/i.test(m[2]);
@@ -843,10 +865,23 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
       const edit = /^(?:re-?schedule|move|push|shift|change|switch|rename|call|end|start|stop|extend|shorten|delete|remove|cancel|bring|slide|make|cut)\b/i.test(title);
       if (start && !edit && (hasMer || /\b(at|from|tonight|today|tomorrow)\b/.test(c))) {
         const end = span[1] ? parseTime(span[1], true) : null;
+        // "at 6pm today for 1 hour": no explicit end, so the stated duration sets it
+        // (an explicit range end above always wins; out-of-day ends fall back to null).
+        let durEnd: string | null = null;
+        if (!span[1] && start) {
+          const num = m[2].match(/\bfor\s+(\d+(?:\.\d+)?)\s*-?\s*(minutes?|mins?|min|hours?|hrs?|hr|h)\b\s*$/);
+          const word = m[2].match(/\bfor\s+(an hour and a half|half an hour|a couple(?: of)? hours|an hour)\s*$/);
+          const mins = num ? Math.round(Number(num[1]) * (/^h/.test(num[2]) ? 60 : 1))
+            : word ? (/half an hour/.test(word[1]) ? 30 : /and a half/.test(word[1]) ? 90 : /couple/.test(word[1]) ? 120 : 60) : null;
+          if (mins != null && mins >= 5 && mins <= 720) {
+            const e = Number(start.slice(0, 2)) * 60 + Number(start.slice(3)) + mins;
+            if (e < 24 * 60) durEnd = hmStr(e);
+          }
+        }
         if (end && Number(end.slice(0, 2)) < Number(start.slice(0, 2)) && Number(start.slice(0, 2)) >= 12) {
           // e.g. "4 to 6pm": start got +12, or "7 to 10pm"
         }
-        calls.push({ tool: "add_event", args: { title: title.replace(/\b\w/g, (x) => x.toUpperCase()), date: d, start, end } });
+        calls.push({ tool: "add_event", args: { title: title.replace(/\b\w/g, (x) => x.toUpperCase()), date: d, start, end: end ?? durEnd } });
       }
     }
   }
@@ -914,10 +949,10 @@ export function validateCalls(raw: unknown): ToolCall[] {
     if (m) {
       let h = Number(m[1]) % 12;
       if (m[3].toLowerCase() === "p") h += 12;
-      return `${String(h).padStart(2, "0")}:${m[2]}`;
+      return `${pad(h)}:${m[2]}`;
     }
     const m2 = v.trim().match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
-    return m2 ? `${m2[1].padStart(2, "0")}:${m2[2]}` : v;
+    return m2 ? `${pad(Number(m2[1]))}:${m2[2]}` : v;
   };
   for (const c of list as Record<string, unknown>[]) {
     const tool = (c?.tool ?? c?.name) as ToolName;
@@ -980,7 +1015,7 @@ export function validateCalls(raw: unknown): ToolCall[] {
         args.what ??= args.title ?? args.target;
         if (args.end == null && isTime(args.start) && Number(args.minutes) >= 5) {
           const e = Number(String(args.start).slice(0, 2)) * 60 + Number(String(args.start).slice(3)) + Math.round(Number(args.minutes));
-          args.end = `${String(Math.floor(e / 60)).padStart(2, "0")}:${String(e % 60).padStart(2, "0")}`;
+          args.end = hmStr(e);
         }
         if (!["study", "busy", "event"].includes(String(args.kind))) args.kind = "study";
         return typeof args.what === "string" && !!args.what.trim() && isTime(args.start) && isTime(args.end) && String(args.start) < String(args.end)

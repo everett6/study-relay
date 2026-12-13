@@ -29,14 +29,27 @@ function append(el: Node, kids: Child[]) {
   }
 }
 
+/** Shorthand for a plain <button type="button"> with a class + click handler. */
+export function btn(cls: string, onclick: (e: Event) => void, ...kids: Child[]): HTMLButtonElement {
+  return h("button", { type: "button", class: cls, onclick }, ...kids);
+}
+
 export function svg(markup: string): HTMLElement {
   const s = document.createElement("span");
   s.className = "ico";
-  s.innerHTML = markup;
+  // Build the (trusted, static) icon markup with createElementNS — no HTML parsing.
+  // Headless environments without DOMParser (unit tests) get an empty span.
+  if (typeof DOMParser !== "undefined") {
+    // Null-namespace <svg> from DOMParser renders blank: ensure xmlns is present.
+    const withNs = /<svg\b[^>]*\bxmlns=/.test(markup) ? markup : markup.replace(/<svg\b/, '<svg xmlns="http://www.w3.org/2000/svg"');
+    const parsed = new DOMParser().parseFromString(withNs, "image/svg+xml");
+    const node = parsed.documentElement;
+    if (node && node.tagName.toLowerCase() === "svg" && !parsed.querySelector("parsererror")) s.appendChild(document.importNode(node, true));
+  }
   return s;
 }
 
-const P = (d: string) => `<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
+const P = (d: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`;
 export const ICON = {
   sun: P('<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>'),
   board: P('<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16M15 4v16"/>'),
@@ -209,6 +222,14 @@ export function sheet(title: string, body: Node, opts: { wide?: boolean; classNa
   requestAnimationFrame(() => {
     if (closed) return; // closed before this frame ran (quick close/reopen): never steal focus
     try {
+      // Long panels (Settings/Connections): open scrolled to top with Close focused
+      // so the header is visible and the sheet never jumps down to a mid-page input.
+      const longSheet = !opts.focusSelector && card.scrollHeight > card.clientHeight + 24;
+      if (longSheet) {
+        card.scrollTop = 0;
+        const closeBtn = card.querySelector<HTMLElement>(".sheet-head .icon-btn");
+        if (closeBtn) { closeBtn.focus({ preventScroll: true }); return; }
+      }
       const target = (opts.focusSelector ? card.querySelector(opts.focusSelector) : null)
         ?? card.querySelector("input,textarea,button.primary")
         ?? card;
@@ -217,6 +238,13 @@ export function sheet(title: string, body: Node, opts: { wide?: boolean; classNa
   });
   return close;
 }
+
+/** True while any sheet is open. */
+export function hasOpenSheet(): boolean { return sheetStack.length > 0; }
+
+/** Close the topmost open sheet (no-op when none). Used e.g. when a pairing
+ *  link arrives in the same tab while the Sign-in sheet is open. */
+export function closeTopSheet(): void { sheetStack[sheetStack.length - 1]?.close(); }
 
 export function confirmSheet(title: string, message: string, yes: string): Promise<boolean> {
   return new Promise((resolve) => {
@@ -261,15 +289,18 @@ export function confetti(): void {
 export function ring(frac: number, size = 120, stroke = 12, cls = ""): SVGSVGElement {
   const r = (size - stroke) / 2, C = 2 * Math.PI * r;
   const f = Math.max(0, Math.min(1, frac));
-  const wrap = document.createElement("span");
-  wrap.innerHTML = `<svg class="ring ${cls}" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" aria-hidden="true">
-    <circle class="ring-bg" cx="${size / 2}" cy="${size / 2}" r="${r}" stroke-width="${stroke}" fill="none"/>
-    <circle class="ring-fg" cx="${size / 2}" cy="${size / 2}" r="${r}" stroke-width="${stroke}" fill="none"
-      stroke-dasharray="${C}" stroke-dashoffset="${C}" data-target="${C * (1 - f)}" transform="rotate(-90 ${size / 2} ${size / 2})" stroke-linecap="round"/></svg>`;
-  const el = wrap.firstElementChild as SVGSVGElement;
+  const mk = (tag: string, attrs: Record<string, string>) => {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  };
+  const svgEl = mk("svg", { class: `ring ${cls}`, width: String(size), height: String(size), viewBox: `0 0 ${size} ${size}`, "aria-hidden": "true" });
+  svgEl.append(
+    mk("circle", { class: "ring-bg", cx: String(size / 2), cy: String(size / 2), r: String(r), "stroke-width": String(stroke), fill: "none" }),
+    mk("circle", { class: "ring-fg", cx: String(size / 2), cy: String(size / 2), r: String(r), "stroke-width": String(stroke), fill: "none", "stroke-dasharray": String(C), "stroke-dashoffset": String(C), "data-target": String(C * (1 - f)), transform: `rotate(-90 ${size / 2} ${size / 2})`, "stroke-linecap": "round" }),
+  );
   requestAnimationFrame(() => requestAnimationFrame(() => {
-    const fg = el.querySelector(".ring-fg") as SVGCircleElement;
-    fg.style.strokeDashoffset = fg.dataset.target!;
+    (svgEl.querySelector(".ring-fg") as SVGCircleElement).style.strokeDashoffset = (svgEl.querySelector(".ring-fg") as SVGCircleElement).dataset.target!;
   }));
-  return el;
+  return svgEl as SVGSVGElement;
 }

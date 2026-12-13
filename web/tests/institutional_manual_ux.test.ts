@@ -216,14 +216,32 @@ describe("main.ts shell regression guards (source scan)", () => {
     expect(src).not.toContain("if (isTouch && !ghostShown) return;");
     expect(src).toContain("touch drag-select was dead");
   });
-  it("surfaces an unreadable local copy in the chrome (#529 #1)", () => {
-    expect(src).toContain('id: "unreadable-banner"');
-    expect(src).toContain("renderUnreadableBanner()");
-    expect(src).toContain('(store.status as string) !== "unreadable"');
-    expect(src).toContain("Local copy unreadable.");
-    expect(src).toContain('role: "alert"');
+  it("signs in cleanly across devices with a session cookie (unreadable lockout removed)", () => {
+    // The old #529 #1 unreadable-banner lockout is gone: IDB is a best-effort cache
+    // (store.cacheUnavailable) and must never block sign-in/sync. Instead pin the
+    // cross-device sign-in contract: clear stale auth errors before verifying,
+    // accept a same-version pull (synced + non-auth error), and keep the browser
+    // signed in via the HttpOnly cookie endpoints.
+    expect(src).not.toContain("unreadable-banner");
+    expect(src).not.toContain("renderUnreadableBanner");
+    expect(src).not.toContain('"unreadable"');
+    expect(src).toContain('store.lastError = "";');
+    expect(src).toContain('const ok = store.status === "synced";');
+    expect(src).toContain('postSessionCookie("/api/session")');
+    expect(src).toContain('postSessionCookie("/api/logout")');
+    expect(src).toContain('credentials: "same-origin"');
+    expect(src).toContain("Sign in to load your schedule");
   });
   it("keeps zero innerHTML in the shell", () => {
     expect(src).not.toContain("innerHTML");
+  });
+  it("renders SVG icons in the SVG namespace (xmlns guard)", () => {
+    const fs = require("fs") as typeof import("fs");
+    const path = require("path") as typeof import("path");
+    const domSrc = fs.readFileSync(path.join(process.cwd(), "src/app/dom.ts"), "utf8") as string;
+    // DOMParser("image/svg+xml") needs xmlns or icons render blank (null namespace).
+    expect(domSrc).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(domSrc).not.toContain("innerHTML");
+    expect(domSrc).toContain("closeTopSheet");
   });
 });

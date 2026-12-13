@@ -26,6 +26,8 @@ export const BUILTIN_SLANG: Record<string, string> = {
 const today = (now = new Date()) => fmtDate(now);
 const uid = () => Math.random().toString(36).slice(2, 10);
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9/ ]+/g, " ").replace(/\s+/g, " ").trim();
+/** One-line, whitespace-collapsed, length-clipped text for prompt lines. */
+export const clipText = (s: string, n: number): string => s.replace(/\s+/g, " ").trim().slice(0, n);
 
 /** Add (or refresh) a note. Same slang term or nearly the same text = one note, with more hits.
  *  Each kind is capped; the least-used, oldest notes go first, so memory stays small and sharp. */
@@ -105,7 +107,7 @@ const worthless = (n: { kind: AINote["kind"]; text: string }): boolean => n.kind
 /** A note pinned to a day that has passed ("Today (2026-11-20) is a Friday") misleads later chats. */
 export function isStaleNote(text: string, now?: Date): boolean {
   if (!now) return false;
-  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const today = fmtDate(now);
   const dates = text.match(/\d{4}-\d{2}-\d{2}/g) ?? [];
   return dates.length > 0 && /\b(today|tonight|tomorrow|is a (mon|tues|wednes|thurs|fri|satur|sun)day)\b/i.test(text)
     && dates.every((d) => d < today);
@@ -140,8 +142,7 @@ export function isCorrection(text: string): boolean {
 
 /** A lesson the app writes itself from a correction (the model is asked to write a better one). */
 export function autoLesson(prevAsk: string, prevDid: string, correction: string): string {
-  const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
-  return `Asked "${clip(prevAsk, 140)}", you did: ${clip(prevDid, 140) || "nothing"}. The student said that was wrong: "${clip(correction, 160)}".`;
+  return `Asked "${clipText(prevAsk, 140)}", you did: ${clipText(prevDid, 140) || "nothing"}. The student said that was wrong: "${clipText(correction, 160)}".`;
 }
 
 // ------------------------------------------------------------------ grounding
@@ -232,7 +233,7 @@ export const WEEKDAY_RE = /\b(sun|mon|tue|wed|thu|fri|sat)(?:day|s|nesday|sday|r
 function dayFrom(text: string, now: Date): string | null {
   const t = text.toLowerCase();
   const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-  const iso = (x: Date) => `${x.getFullYear()}-${String(x.getMonth() + 1).padStart(2, "0")}-${String(x.getDate()).padStart(2, "0")}`;
+  const iso = fmtDate;
   const m = t.match(/\d{4}-\d{2}-\d{2}/);
   if (m) return m[0];
   if (/\b(tomorrow|tmr|tmrw|tom+or+ow)\b/.test(t)) { d.setDate(d.getDate() + 1); return iso(d); }

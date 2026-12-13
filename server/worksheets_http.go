@@ -65,9 +65,8 @@ func (s *Server) worksheetsStatus() map[string]any {
 func (s *Server) listWorksheetsHTTP(w http.ResponseWriter, r *http.Request) {
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	track := strings.TrimSpace(r.URL.Query().Get("track"))
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	out := []Worksheet{}
@@ -92,8 +91,7 @@ func (s *Server) listWorksheetsHTTP(w http.ResponseWriter, r *http.Request) {
 // POST /api/worksheets — create or update, render, push, optionally assign.
 func (s *Server) createWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 	var in CreateWorksheetInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 4<<20, &in, "invalid json") {
 		return
 	}
 	res, err := s.createOrUpdateWorksheet(r.Context(), in, in.ID != "")
@@ -108,8 +106,7 @@ func (s *Server) createWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) updateWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var in CreateWorksheetInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 4<<20, &in, "invalid json") {
 		return
 	}
 	in.ID = id
@@ -466,8 +463,7 @@ func (s *Server) uploadWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = s.pushWorksheet(r.Context(), id) // a failure is saved on the worksheet and retried by the sync
 	}
 	out, err := s.worksheetResult(id)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -480,9 +476,8 @@ func (s *Server) downloadWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 	if format == "" {
 		format = "pdf"
 	}
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	item := worksheetByID(st, id)
@@ -491,8 +486,7 @@ func (s *Server) downloadWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v, err := s.worksheetVault()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	ext := worksheetExt(format)
@@ -545,8 +539,7 @@ func (s *Server) downloadWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) assignWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var in AssignWorksheetInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 64<<10, &in, "invalid json") {
 		return
 	}
 	var taskID string
@@ -567,8 +560,7 @@ func (s *Server) syncWorksheetsHTTP(w http.ResponseWriter, r *http.Request) {
 	cctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
 	res, err := s.syncDriveAll(cctx)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
@@ -583,8 +575,7 @@ func (s *Server) seedWorksheetsHTTP(w http.ResponseWriter, r *http.Request) {
 			Days   map[string]string `json:"days"`
 		} `json:"tracks"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 1<<20, &in, "invalid json") {
 		return
 	}
 	added := 0
@@ -663,8 +654,7 @@ func (s *Server) addFolderHTTP(w http.ResponseWriter, r *http.Request) {
 		Name     string `json:"name"`
 		FolderID string `json:"folder_id"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
-		httpError(w, http.StatusBadRequest, "invalid json")
+	if !decodeJSON(w, r, 64<<10, &in, "invalid json") {
 		return
 	}
 	fid := drivevault.ExtractFolderID(in.FolderID)
@@ -698,8 +688,7 @@ func (s *Server) addFolderHTTP(w http.ResponseWriter, r *http.Request) {
 		st.DriveFolders = append(st.DriveFolders, folder)
 		return nil
 	})
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	// Sync straight away when the folder is readable.
@@ -734,8 +723,7 @@ func (s *Server) deleteWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	if v, err := s.worksheetVault(); err == nil {

@@ -906,7 +906,7 @@ func (s *Server) toolGetSchedule(date string) (map[string]any, error) {
 	now := s.now()
 	day := now
 	if date != "" {
-		d, err := time.ParseInLocation(dateLayout, date, s.loc)
+		d, err := parseDateInLoc(date, s.loc)
 		if err != nil {
 			return nil, fmt.Errorf("date must be YYYY-MM-DD")
 		}
@@ -1413,7 +1413,7 @@ func (s *Server) toolWeekOverview(startDate string, days int) (map[string]any, e
 	now := s.now()
 	day := now
 	if startDate != "" {
-		d, err := time.ParseInLocation(dateLayout, startDate, s.loc)
+		d, err := parseDateInLoc(startDate, s.loc)
 		if err != nil {
 			return nil, fmt.Errorf("start_date must be YYYY-MM-DD")
 		}
@@ -1433,8 +1433,8 @@ func (s *Server) toolWeekOverview(startDate string, days int) (map[string]any, e
 		for _, b := range st.Blocks {
 			if b.Date == ds {
 				blks = append(blks, b)
-				if sT, err1 := time.ParseInLocation(localLayout, b.Start, s.loc); err1 == nil {
-					if eT, err2 := time.ParseInLocation(localLayout, b.End, s.loc); err2 == nil {
+				if sT, err1 := parseLocalInLoc(b.Start, s.loc); err1 == nil {
+					if eT, err2 := parseLocalInLoc(b.End, s.loc); err2 == nil {
 						mins += int(eT.Sub(sT).Minutes())
 					}
 				}
@@ -1569,19 +1569,19 @@ func (s *Server) toolManageBlock(a blockArgs) (map[string]any, error) {
 			if a.Date == "" || a.Start == "" {
 				return fmt.Errorf("date and start (HH:MM) are required for move")
 			}
-			ns, err := time.ParseInLocation(localLayout, a.Date+"T"+a.Start, s.loc)
+			ns, err := parseLocalInLoc(a.Date+"T"+a.Start, s.loc)
 			if err != nil {
 				return fmt.Errorf("invalid date or start time")
 			}
 			dur := 45 * time.Minute
-			if oldS, err1 := time.ParseInLocation(localLayout, b.Start, s.loc); err1 == nil {
-				if oldE, err2 := time.ParseInLocation(localLayout, b.End, s.loc); err2 == nil && oldE.After(oldS) {
+			if oldS, err1 := parseLocalInLoc(b.Start, s.loc); err1 == nil {
+				if oldE, err2 := parseLocalInLoc(b.End, s.loc); err2 == nil && oldE.After(oldS) {
 					dur = oldE.Sub(oldS)
 				}
 			}
 			ne := ns.Add(dur)
 			if a.End != "" {
-				parsedEnd, err := time.ParseInLocation(localLayout, a.Date+"T"+a.End, s.loc)
+				parsedEnd, err := parseLocalInLoc(a.Date+"T"+a.End, s.loc)
 				if err != nil || !parsedEnd.After(ns) {
 					return fmt.Errorf("invalid end time")
 				}

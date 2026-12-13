@@ -6,6 +6,12 @@ import type { WorksheetItem, DriveFolderItem, DriveStatusInfo, CreateWorksheetIn
 /** Options for the main worksheets panel */
 export interface WorksheetsPanelOpts {
   worksheets: WorksheetItem[];
+  /** Unfiltered worksheets for in-place search/track filtering. When given,
+   *  typing in the search box (or changing the track select) re-renders ONLY
+   *  the list host — the search <input> is never detached/recreated, so
+   *  Playwright fill()/typing and focus/caret survive every keystroke.
+   *  Falls back to filtering `worksheets` itself when omitted. */
+  allWorksheets?: WorksheetItem[];
   /** Unfiltered track names for the Track <select>. When omitted, tracks are
    *  derived from `worksheets` (which callers may have already filtered). */
   allTracks?: string[];
@@ -48,6 +54,19 @@ export interface WorksheetEditorFormOpts {
 // Drive folder ID regex for URL validation
 const DRIVE_ID_REGEX = /^[A-Za-z0-9_-]{10,128}$/;
 const DRIVE_URL_REGEX = /^https:\/\/(drive\.google\.com|docs\.google\.com)\//;
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string> = {}): SVGElementTagNameMap[K] {
+  const e = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  return e;
+}
+function btn(label: string, cls: string, onclick: () => void): HTMLButtonElement {
+  const b = el("button", label, cls); b.onclick = onclick; return b;
+}
+function field(label: string, input: HTMLElement): HTMLLabelElement {
+  const l = el("label", "", "field"); l.textContent = label; l.append(input); return l;
+}
 
 /** Safe helper to create an element with text content */
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string, className?: string): HTMLElementTagNameMap[K] {
@@ -141,21 +160,8 @@ export function renderWorksheetsPanel(opts: WorksheetsPanelOpts): HTMLElement {
   const headerCard = el("section", "", "card");
   const headerHead = el("div", "", "card-head");
 
-  // Mode badge
-  let modeText = "Local Vault";
-  let modeClass = "pill";
-  if (status) {
-    if (status.read && status.write) {
-      modeText = "Google Drive ↔ Study Flow";
-      modeClass = "pill ok";
-    } else if (status.read) {
-      modeText = "Read-only (Drive)";
-      modeClass = "pill warn";
-    } else {
-      modeText = "Local Vault";
-      modeClass = "pill";
-    }
-  }
+  const [modeText, modeClass] = status?.read && status.write ? ["Google Drive ↔ Study Flow", "pill ok"]
+    : status?.read ? ["Read-only (Drive)", "pill warn"] : ["Local Vault", "pill"];
   const modeBadge = el("span", modeText, modeClass);
 
   // Last sync
@@ -167,11 +173,8 @@ export function renderWorksheetsPanel(opts: WorksheetsPanelOpts): HTMLElement {
   // Action buttons row
   const actions = el("div", "", "row wrap");
   
-  // Sync button
-  const syncBtn = el("button", "", "btn primary");
-  syncBtn.textContent = "Sync Drive";
+  const syncBtn = btn("Sync Drive", "btn primary", opts.onSync);
   syncBtn.disabled = busy;
-  syncBtn.onclick = opts.onSync;
   actions.append(syncBtn);
 
   // Hidden file input for upload
@@ -188,23 +191,11 @@ export function renderWorksheetsPanel(opts: WorksheetsPanelOpts): HTMLElement {
   };
   actions.append(fileInput);
 
-  // Upload button
-  const uploadBtn = el("button", "", "btn ghost");
-  uploadBtn.textContent = "+ Upload";
-  uploadBtn.onclick = () => fileInput.click();
-  actions.append(uploadBtn);
-
-  // Link Folder button
-  const linkFolderBtn = el("button", "", "btn ghost");
-  linkFolderBtn.textContent = "+ Link Folder";
-  linkFolderBtn.onclick = opts.onLinkFolder;
-  actions.append(linkFolderBtn);
-
-  // New Worksheet button
-  const newBtn = el("button", "", "btn primary");
-  newBtn.textContent = "+ New Worksheet";
-  newBtn.onclick = opts.onOpenNew;
-  actions.append(newBtn);
+  actions.append(
+    btn("+ Upload", "btn ghost", () => fileInput.click()),
+    btn("+ Link Folder", "btn ghost", opts.onLinkFolder),
+    btn("+ New Worksheet", "btn primary", opts.onOpenNew),
+  );
 
   headerHead.append(modeBadge, syncInfo, actions);
   headerCard.append(headerHead);
@@ -250,20 +241,28 @@ export function renderWorksheetsPanel(opts: WorksheetsPanelOpts): HTMLElement {
   const filterCard = el("section", "", "card");
   const filterRow = el("div", "", "row wrap");
   
-  // Search input
-  const searchLabel = el("label", "", "field");
-  searchLabel.textContent = "Search";
+  // In-place filtering: keep the full (unfiltered) list locally so typing
+  // never needs a full caller render() that would recreate this <input>.
+  const allWorksheets = opts.allWorksheets ?? worksheets;
+  let liveQuery = query;
+  let liveTrack = trackFilter;
+  const applyFilter = (list: WorksheetItem[]): WorksheetItem[] => list.filter((w) =>
+    (!liveQuery || `${w.title} ${w.subtitle ?? ""} ${w.course ?? ""} ${w.track ?? ""}`.toLowerCase().includes(liveQuery.toLowerCase()))
+    && (!liveTrack || w.track === liveTrack));
+
   const searchInput = el("input", "", "");
   searchInput.type = "search";
   searchInput.placeholder = "Filter worksheets…";
   searchInput.value = query;
-  searchInput.oninput = (e) => opts.onQueryChange((e.target as HTMLInputElement).value);
-  searchLabel.append(searchInput);
-  filterRow.append(searchLabel);
+  searchInput.oninput = (e) => {
+    liveQuery = (e.target as HTMLInputElement).value;
+    // Notify caller (keeps wsQuery state for navigation) but do NOT rely on
+    // its render(): re-render only the list host in place.
+    opts.onQueryChange(liveQuery);
+    renderListHost();
+  };
+  filterRow.append(field("Search", searchInput));
 
-  // Track filter
-  const trackLabel = el("label", "", "field");
-  trackLabel.textContent = "Track";
   const trackSelect = el("select", "", "");
   const allTracksOpt = el("option", "All tracks", "");
   allTracksOpt.value = "";
@@ -279,62 +278,53 @@ export function renderWorksheetsPanel(opts: WorksheetsPanelOpts): HTMLElement {
     trackSelect.append(opt);
   }
   trackSelect.value = trackFilter;
-  trackSelect.onchange = (e) => opts.onTrackChange((e.target as HTMLSelectElement).value);
-  trackLabel.append(trackSelect);
-  filterRow.append(trackLabel);
+  trackSelect.onchange = (e) => {
+    liveTrack = (e.target as HTMLSelectElement).value;
+    opts.onTrackChange(liveTrack);
+    renderListHost();
+  };
+  filterRow.append(field("Track", trackSelect));
 
   filterCard.append(filterRow);
   root.append(filterCard);
 
-  // ---- Worksheet List ----
+  // ---- Worksheet List (host re-rendered in place on search/track change) ----
   const listCard = el("section", "", "card");
   const listHead = el("div", "", "card-head");
-  listHead.append(el("h3", `Worksheets (${worksheets.length})`));
+  const countEl = el("h3", "");
+  listHead.append(countEl);
   listCard.append(listHead);
+  const listHost = el("div", "", "ws-list-host");
+  listCard.append(listHost);
 
-  if (worksheets.length === 0) {
-    const empty = el("div", "", "empty-state");
-    const emptyIcon = el("div", "", "empty-icon");
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("width", "26");
-    svg.setAttribute("height", "26");
-    // Build SVG using createElementNS to avoid innerHTML
-    const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    path.setAttribute("d", "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z");
-    const polyline = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
-    polyline.setAttribute("points", "14 2 14 8 20 8");
-    const line1 = document.createElementNS("http://www.w3.org/2000/svg", "line");
-    line1.setAttribute("x1", "16");
-    line1.setAttribute("y1", "13");
-    line1.setAttribute("x2", "8");
-    line1.setAttribute("y2", "13");
-    const line2 = document.createElementNS("http://www.w3.org/2000/svg", "line");
-    line2.setAttribute("x1", "16");
-    line2.setAttribute("y1", "17");
-    line2.setAttribute("x2", "8");
-    line2.setAttribute("y2", "17");
-    const line3 = document.createElementNS("http://www.w3.org/2000/svg", "line");
-    line3.setAttribute("x1", "10");
-    line3.setAttribute("y1", "9");
-    line3.setAttribute("x2", "8");
-    line3.setAttribute("y2", "9");
-    svg.append(path, polyline, line1, line2, line3);
-    emptyIcon.append(svg);
-    empty.append(
-      emptyIcon,
-      el("h2", "No worksheets yet"),
-      el("p", "Upload a file, link a Drive folder, or create a new worksheet to get started.")
-    );
-    listCard.append(empty);
-  } else {
-    const list = el("div", "", "stack");
-    for (const w of worksheets) {
-      const card = renderWorksheetCard(w, opts);
-      list.append(card);
+  function renderListHost(): void {
+    const filtered = applyFilter(allWorksheets);
+    countEl.textContent = `Worksheets (${filtered.length})`;
+    if (filtered.length === 0) {
+      const empty = el("div", "", "empty-state");
+      const emptyIcon = el("div", "", "empty-icon");
+      const svg = svgEl("svg", { viewBox: "0 0 24 24", width: "26", height: "26" });
+      svg.append(
+        svgEl("path", { d: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" }),
+        svgEl("polyline", { points: "14 2 14 8 20 8" }),
+        svgEl("line", { x1: "16", y1: "13", x2: "8", y2: "13" }),
+        svgEl("line", { x1: "16", y1: "17", x2: "8", y2: "17" }),
+        svgEl("line", { x1: "10", y1: "9", x2: "8", y2: "9" }),
+      );
+      emptyIcon.append(svg);
+      empty.append(
+        emptyIcon,
+        el("h2", "No worksheets yet"),
+        el("p", "Upload a file, link a Drive folder, or create a new worksheet to get started.")
+      );
+      listHost.replaceChildren(empty);
+    } else {
+      const list = el("div", "", "stack");
+      for (const w of filtered) list.append(renderWorksheetCard(w, opts));
+      listHost.replaceChildren(list);
     }
-    listCard.append(list);
   }
+  renderListHost();
 
   root.append(listCard);
   return root;
@@ -401,28 +391,13 @@ function renderWorksheetCard(w: WorksheetItem, opts: WorksheetsPanelOpts): HTMLE
   actions.style.gap = "8px";
   actions.style.marginTop = "12px";
 
-  // Download buttons
-  if (w.has_pdf || w.format?.toLowerCase() === "pdf" || w.mime_type?.includes("pdf")) {
-    const dlPdf = el("button", "Download PDF", "btn ghost sm");
-    dlPdf.onclick = () => opts.onDownload(w, "pdf");
-    actions.append(dlPdf);
-  }
-  if (w.has_md) {
-    const dlMd = el("button", "MD", "btn ghost sm");
-    dlMd.onclick = () => opts.onDownload(w, "md");
-    actions.append(dlMd);
-  }
-  if (w.has_html) {
-    const dlHtml = el("button", "HTML", "btn ghost sm");
-    dlHtml.onclick = () => opts.onDownload(w, "html");
-    actions.append(dlHtml);
-  }
-  // Generic download for other formats
-  if (!w.has_pdf && !w.has_md && !w.has_html && (w.drive_file_id || w.download_url || w.local_ext)) {
-    const dlOrig = el("button", "Download", "btn ghost sm");
-    dlOrig.onclick = () => opts.onDownload(w, "orig");
-    actions.append(dlOrig);
-  }
+  const dl: [boolean, string, "pdf" | "md" | "html" | "orig"][] = [
+    [!!(w.has_pdf || w.format?.toLowerCase() === "pdf" || w.mime_type?.includes("pdf")), "Download PDF", "pdf"],
+    [!!w.has_md, "MD", "md"],
+    [!!w.has_html, "HTML", "html"],
+    [!w.has_pdf && !w.has_md && !w.has_html && !!(w.drive_file_id || w.download_url || w.local_ext), "Download", "orig"],
+  ];
+  for (const [show, label, fmt] of dl) if (show) actions.append(btn(label, "btn ghost sm", () => opts.onDownload(w, fmt)));
 
   // Drive link
   if (w.drive_url && isValidDriveUrl(w.drive_url)) {
@@ -432,11 +407,7 @@ function renderWorksheetCard(w: WorksheetItem, opts: WorksheetsPanelOpts): HTMLE
 
   // Edit button (when editable)
   const editable = !!(w.content || w.has_md || (w.problems && w.problems.length > 0));
-  if (editable) {
-    const editBtn = el("button", "Edit", "btn ghost sm");
-    editBtn.onclick = () => opts.onEdit(w);
-    actions.append(editBtn);
-  }
+  if (editable) actions.append(btn("Edit", "btn ghost sm", () => opts.onEdit(w)));
 
   // Assign / Assigned
   if (w.assigned_task_id) {
@@ -488,10 +459,7 @@ function renderWorksheetCard(w: WorksheetItem, opts: WorksheetsPanelOpts): HTMLE
     actions.append(assignWrap);
   }
 
-  // Remove button
-  const removeBtn = el("button", "Remove", "btn danger sm");
-  removeBtn.onclick = () => opts.onDelete(w);
-  actions.append(removeBtn);
+  actions.append(btn("Remove", "btn danger sm", () => opts.onDelete(w)));
 
   card.append(actions);
   return card;
@@ -538,30 +506,16 @@ export function renderWorksheetEditorForm(opts: WorksheetEditorFormOpts): HTMLEl
   const form = el("form", "", "stack");
   form.style.gap = "16px";
 
-  // Title
-  const titleLabel = el("label", "", "field");
-  titleLabel.textContent = "Title *";
   const titleInput = el("input", "", "");
-  titleInput.type = "text";
-  titleInput.required = true;
-  titleInput.value = initial.title || "";
-  titleInput.placeholder = "Worksheet title";
-  titleLabel.append(titleInput);
-  form.append(titleLabel);
+  titleInput.type = "text"; titleInput.required = true;
+  titleInput.value = initial.title || ""; titleInput.placeholder = "Worksheet title";
+  form.append(field("Title *", titleInput));
 
-  // Course
-  const courseLabel = el("label", "", "field");
-  courseLabel.textContent = "Course";
   const courseInput = el("input", "", "");
   courseInput.type = "text";
-  courseInput.value = initial.course || "";
-  courseInput.placeholder = "e.g., AP Physics, Calculus BC";
-  courseLabel.append(courseInput);
-  form.append(courseLabel);
+  courseInput.value = initial.course || ""; courseInput.placeholder = "e.g., AP Physics, Calculus BC";
+  form.append(field("Course", courseInput));
 
-  // Folder / Track selector
-  const folderLabel = el("label", "", "field");
-  folderLabel.textContent = "Folder / Track";
   const folderSelect = el("select", "", "");
   const selectFolderOpt = el("option", "Select folder (optional)", "");
   selectFolderOpt.value = "";
@@ -585,22 +539,13 @@ export function renderWorksheetEditorForm(opts: WorksheetEditorFormOpts): HTMLEl
   } else if (initial.drive_folder_id) {
     folderSelect.value = initial.drive_folder_id;
   }
-  folderLabel.append(folderSelect);
-  form.append(folderLabel);
+  form.append(field("Folder / Track", folderSelect));
 
-  // Subtitle
-  const subtitleLabel = el("label", "", "field");
-  subtitleLabel.textContent = "Subtitle";
   const subtitleInput = el("input", "", "");
   subtitleInput.type = "text";
-  subtitleInput.value = initial.subtitle || "";
-  subtitleInput.placeholder = "Brief description";
-  subtitleLabel.append(subtitleInput);
-  form.append(subtitleLabel);
+  subtitleInput.value = initial.subtitle || ""; subtitleInput.placeholder = "Brief description";
+  form.append(field("Subtitle", subtitleInput));
 
-  // Problems / Markdown content
-  const contentLabel = el("label", "", "field");
-  contentLabel.textContent = "Problems / Markdown Content";
   const contentTextarea = el("textarea", "", "");
   contentTextarea.rows = 12;
   contentTextarea.placeholder = `Enter problems as numbered list or full Markdown:
@@ -614,8 +559,7 @@ export function renderWorksheetEditorForm(opts: WorksheetEditorFormOpts): HTMLEl
 
 Or write full Markdown with headings, code blocks, math ($$...$$), etc.`;
   contentTextarea.value = initial.content || "";
-  contentLabel.append(contentTextarea);
-  form.append(contentLabel);
+  form.append(field("Problems / Markdown Content", contentTextarea));
 
   // Helper text
   const helper = el("p", "Use \"1. Problem\" lines for auto-parsing, or write full Markdown. Problems are extracted for the problem bank.", "muted small");
@@ -647,24 +591,15 @@ Or write full Markdown with headings, code blocks, math ($$...$$), etc.`;
   assignDetails.style.gap = "12px";
   assignDetails.hidden = true;
 
-  const dueLabel = el("label", "", "field");
-  dueLabel.textContent = "Due Date";
   const dueInput = el("input", "", "");
   dueInput.type = "datetime-local";
   dueInput.value = initial.due_at ? initial.due_at.slice(0, 16) : "";
-  dueLabel.append(dueInput);
-  assignDetails.append(dueLabel);
+  assignDetails.append(field("Due Date", dueInput));
 
-  const minutesLabel = el("label", "", "field");
-  minutesLabel.textContent = "Est. Minutes";
   const minutesInput = el("input", "", "");
-  minutesInput.type = "number";
-  minutesInput.min = "5";
-  minutesInput.max = "480";
-  minutesInput.step = "5";
+  minutesInput.type = "number"; minutesInput.min = "5"; minutesInput.max = "480"; minutesInput.step = "5";
   minutesInput.value = String(initial.estimated_minutes || 30);
-  minutesLabel.append(minutesInput);
-  assignDetails.append(minutesLabel);
+  assignDetails.append(field("Est. Minutes", minutesInput));
 
   form.append(assignDetails);
 

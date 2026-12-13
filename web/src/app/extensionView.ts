@@ -158,13 +158,11 @@ export function computeLocalBrowserInsights(usage?: BrowserUsage | null, now = n
       }
     }
 
-    for (const [hrKey, rawSec] of Object.entries(day.hourly_study_sec ?? {})) {
-      const hr = Number(hrKey);
-      if (Number.isInteger(hr) && hr >= 0 && hr < 24) hourlyStudySec[hr] += Math.max(0, Number(rawSec) || 0);
-    }
-    for (const [hrKey, rawSec] of Object.entries(day.hourly_dist_sec ?? {})) {
-      const hr = Number(hrKey);
-      if (Number.isInteger(hr) && hr >= 0 && hr < 24) hourlyDistSec[hr] += Math.max(0, Number(rawSec) || 0);
+    for (const [src, dst] of [[day.hourly_study_sec, hourlyStudySec], [day.hourly_dist_sec, hourlyDistSec]] as const) {
+      for (const [hrKey, rawSec] of Object.entries(src ?? {})) {
+        const hr = Number(hrKey);
+        if (Number.isInteger(hr) && hr >= 0 && hr < 24) dst[hr] += Math.max(0, Number(rawSec) || 0);
+      }
     }
   }
 
@@ -238,13 +236,15 @@ export function computeLocalBrowserInsights(usage?: BrowserUsage | null, now = n
   };
 }
 
-function fmtHours(minutes: number): string {
-  return `${(minutes / 60).toFixed(1)} h`;
-}
+const fmtHours = (minutes: number): string => `${(minutes / 60).toFixed(1)} h`;
+const fmtMinCompact = (minutes: number): string => (minutes >= 60 ? fmtHours(minutes) : `${minutes} m`);
 
-function fmtMinCompact(minutes: number): string {
-  if (minutes >= 60) return `${(minutes / 60).toFixed(1)} h`;
-  return `${minutes} m`;
+function statCard(label: string, value: string, sub: string, extra?: HTMLElement): HTMLElement {
+  return h("div", { class: "ext-stat-card" },
+    h("span", { class: "ext-stat-label" }, label),
+    h("strong", { class: "ext-stat-value" }, value),
+    ...(extra ? [extra] : []),
+    h("small", { class: "muted" }, sub));
 }
 
 function fmtHourList(hours: number[]): string {
@@ -381,25 +381,20 @@ export function openExtensionSheet(deps: ExtensionSheetDeps): void {
     const totalWeekMin = insights.week_study_min + insights.week_distraction_min;
     const studySplitPct = totalWeekMin > 0 ? Math.round((insights.week_study_min / totalWeekMin) * 100) : 0;
 
+    const scoreVal = (s: number | null) => (s !== null ? `${s}%` : "—");
     const kpiGrid = h("div", { class: "ext-stats-grid" },
-      h("div", { class: "ext-stat-card" },
-        h("span", { class: "ext-stat-label" }, "Today Focus Score"),
-        h("strong", { class: "ext-stat-value" }, insights.today_focus_score !== null ? `${insights.today_focus_score}%` : "—"),
-        h("small", { class: "muted" }, `${fmtMinCompact(insights.today_study_min)} study · ${fmtMinCompact(insights.today_distraction_min)} distraction`)),
-      h("div", { class: "ext-stat-card" },
-        h("span", { class: "ext-stat-label" }, "7-Day Focus Score"),
-        h("strong", { class: "ext-stat-value" }, insights.week_focus_score !== null ? `${insights.week_focus_score}%` : "—"),
-        h("small", { class: "muted" }, `${fmtHours(insights.week_study_min)} study · ${fmtHours(insights.week_distraction_min)} dist`)),
+      statCard("Today Focus Score", scoreVal(insights.today_focus_score),
+        `${fmtMinCompact(insights.today_study_min)} study · ${fmtMinCompact(insights.today_distraction_min)} distraction`),
+      statCard("7-Day Focus Score", scoreVal(insights.week_focus_score),
+        `${fmtHours(insights.week_study_min)} study · ${fmtHours(insights.week_distraction_min)} dist`),
       h("div", { class: "ext-stat-card" },
         h("span", { class: "ext-stat-label" }, "Study vs. Distraction (7d)"),
         h("strong", { class: "ext-stat-value ext-stat-pair" }, `${fmtHours(insights.week_study_min)} / ${fmtHours(insights.week_distraction_min)}`),
         h("div", { class: "ext-split-bar", "aria-hidden": "true" },
           h("i", { class: "ext-split-study", style: `width:${totalWeekMin > 0 ? studySplitPct : 0}%` })),
         h("small", { class: "muted" }, totalWeekMin > 0 ? `${studySplitPct}% study share` : "No browsing tracked yet")),
-      h("div", { class: "ext-stat-card" },
-        h("span", { class: "ext-stat-label" }, "Blocked & Bypasses"),
-        h("strong", { class: "ext-stat-value" }, `${insights.blocked_week} blocked`),
-        h("small", { class: "muted" }, `${insights.blocked_today} today · ${insights.bypasses_week} bypass${insights.bypasses_week === 1 ? "" : "es"} (${insights.bypasses_today} today)`)));
+      statCard("Blocked & Bypasses", `${insights.blocked_week} blocked`,
+        `${insights.blocked_today} today · ${insights.bypasses_week} bypass${insights.bypasses_week === 1 ? "" : "es"} (${insights.bypasses_today} today)`));
 
     const domainsGrid = h("div", { class: "ext-domains-grid" },
       h("div", { class: "ext-card" },

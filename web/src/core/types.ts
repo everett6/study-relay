@@ -355,7 +355,6 @@ export interface AIMemoryMessage {
   content: string;
 }
 
-/** Something the student wants over months, or a lasting preference. The AI plans around these. */
 /** A lasting change the student asked for in chat, kept so later plans respect it. */
 export interface ChatDecision { date: string; said: string; did: string; key?: string }
 

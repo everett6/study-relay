@@ -120,7 +120,10 @@ func (s *Server) applyPresetHTTP(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ID string `json:"id"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&body); err != nil || body.ID == "" {
+	if !decodeJSON(w, r, 4<<10, &body, "preset id required") {
+		return
+	}
+	if body.ID == "" {
 		httpError(w, http.StatusBadRequest, "preset id required")
 		return
 	}
@@ -205,17 +208,15 @@ func (s *Server) auditHTTP(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 	entries, err := s.store.ListAudit(limit)
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"audit": entries})
 }
 
 func (s *Server) exportJSONHTTP(w http.ResponseWriter, _ *http.Request) {
-	v, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	v, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	entries, _ := s.store.ListAudit(200)
@@ -238,9 +239,8 @@ func csvSafe(v string) string {
 }
 
 func (s *Server) exportCSVHTTP(w http.ResponseWriter, _ *http.Request) {
-	_, st, err := s.store.Get()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	_, st, ok := s.getState(w)
+	if !ok {
 		return
 	}
 	s.store.LogAudit("http", "export_csv", fmt.Sprintf("tasks=%d sessions=%d", len(st.Tasks), len(st.Sessions)))
@@ -353,8 +353,7 @@ func (s *Server) buildDigest() (map[string]any, error) {
 
 func (s *Server) counselorDigestHTTP(w http.ResponseWriter, _ *http.Request) {
 	d, err := s.buildDigest()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, d)
@@ -362,8 +361,7 @@ func (s *Server) counselorDigestHTTP(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) transcriptHTTP(w http.ResponseWriter, r *http.Request) {
 	d, err := s.buildDigest()
-	if err != nil {
-		httpError(w, http.StatusInternalServerError, err.Error())
+	if fail500(w, err) {
 		return
 	}
 	if r.URL.Query().Get("format") == "json" {

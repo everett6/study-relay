@@ -4,6 +4,7 @@
 import { AutoModelForCausalLM, AutoTokenizer, env, Tensor, type PreTrainedModel, type PreTrainedTokenizer } from "@huggingface/transformers";
 import type * as ort from "onnxruntime-web/webgpu";
 import { detectWebGPUConfig, generateLowVram, lowVramSessionOptions, type CachedState, type LowVramSession } from "./ortLlm";
+import { installWorkerErrorReporter, workerPost } from "./workerBoot";
 
 env.allowLocalModels = false;
 if (env.backends?.onnx?.wasm) {
@@ -19,11 +20,8 @@ let maxPromptTokens = 1536;
 // 4 slots fit in the memory budget of 2 uncompressed slots, covering planner, estimate, extract, and summarize.
 const prefixCache = new Map<string, { ids: number[]; state?: CachedState }>();
 const PREFIX_SLOTS = 4;
-const post = (m: unknown) => (self as unknown as Worker).postMessage(m);
-self.addEventListener("unhandledrejection", (ev) => {
-  ev.preventDefault();
-  post({ type: "error", error: String(ev.reason || "unhandled worker rejection") });
-});
+const post = workerPost;
+installWorkerErrorReporter();
 
 // combine per-file download progress into one 0..1 number
 const files = new Map<string, { loaded: number; total: number }>();

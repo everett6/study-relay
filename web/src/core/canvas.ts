@@ -251,7 +251,7 @@ export function proxyFetcher(base = "", token?: string): Fetcher {
     const relay = localStorage.getItem("relay_token");
     if (relay) headers["X-Relay-Token"] = relay;
     if (token) headers.Authorization = `Bearer ${token}`;
-    const r = await fetch(`${base}/api/canvas/proxy`, { method: "POST", headers, body: JSON.stringify(body) });
+    const r = await fetch(`${base}/api/canvas/proxy`, { method: "POST", headers, credentials: "same-origin", body: JSON.stringify(body) });
     const text = await r.text();
     let json: unknown = null;
     try { json = JSON.parse(text); } catch { /* ICS or error page */ }
@@ -280,7 +280,6 @@ export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]
   const submitted: string[] = []; // task ids already turned in
   const fetchedCourses: string[] = []; // courses whose assignment list was actually read (authoritative)
   const noteSubmitted = (list: RawAssignment[]) => { for (const a of list) if (isSubmitted(a)) submitted.push(`canvas-${a.id}`); };
-  let fetchedCount = 0;
   for (const c of courses) {
     let list: RawAssignment[];
     try {
@@ -290,19 +289,19 @@ export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]
     } catch {
       continue; // per-course failure: not authoritative — never substitute [] as if Canvas returned nothing
     }
-    fetchedCount++;
     fetchedCourses.push(cleanCourse(c.name));
     tasks.push(...parseAssignments(c, list, now));
     noteSubmitted(list);
   }
   // If every active course failed, this sync read nothing: fail loudly instead of
   // letting callers treat an empty task list as "Canvas has no work".
-  if (courses.length > 0 && fetchedCount === 0) throw new Error("Canvas assignments unavailable for every course");
+  if (courses.length > 0 && fetchedCourses.length === 0) throw new Error("Canvas assignments unavailable for every course");
   // past work, for zeros and missing assignments (one or two pages per class).
   // A single course failing (e.g. 403) must not discard flags already gathered:
   // continue and mark the result partial instead of breaking out of the loop.
   let flags: FlagIn[] | null = [];
   let flagsPartial = false;
+  const seenIds = new Set(tasks.map((t) => t.id));
   for (const c of courses) {
     const past = await getAll<RawAssignment>(f, `/api/v1/courses/${c.id}/assignments?include[]=submission&include[]=submission_comments&bucket=past&order_by=-due_at&per_page=50`, 2)
       .catch(() => null);
@@ -312,8 +311,7 @@ export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]
     // Recent (<3d) unsubmitted past work still belongs in `tasks` (parseAssignments drops
     // anything older): otherwise fetchedCourses would wrongly dismiss overdue tasks.
     // Dedupe against the future-bucket tasks already collected for this course.
-    const seenIds = new Set(tasks.map((t) => t.id));
-    for (const t of parseAssignments(c, past, now)) if (!seenIds.has(t.id)) tasks.push(t);
+    for (const t of parseAssignments(c, past, now)) if (!seenIds.has(t.id)) { tasks.push(t); seenIds.add(t.id); }
   }
   if (flagsPartial) flags = null; // couldn't read everything: keep the saved list as is
   // Best-effort syllabus/modules snapshot: a 403/404 here must never fail the assignment sync.

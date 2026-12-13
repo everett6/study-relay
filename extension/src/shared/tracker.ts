@@ -36,15 +36,8 @@ export function formatLocalDateTime(nowMs: number): string {
 
 export function addLocalDays(nowMs: number, deltaDays: number): number {
   const d = new Date(nowMs);
-  return new Date(
-    d.getFullYear(),
-    d.getMonth(),
-    d.getDate() + deltaDays,
-    d.getHours(),
-    d.getMinutes(),
-    d.getSeconds(),
-    d.getMilliseconds()
-  ).getTime();
+  d.setDate(d.getDate() + deltaDays);
+  return d.getTime();
 }
 
 export function emptyUsageDay(date: string): BrowserUsageDay {
@@ -79,19 +72,23 @@ export function isDomainIgnored(
   return domainMatchesAny(domain, settings.ignoredDomains);
 }
 
-function isProductiveCategory(cat: DomainCategory): boolean {
+export function isProductiveCategory(cat: DomainCategory): boolean {
   return cat === "study" || cat === "research" || cat === "reference";
+}
+
+function cloneStatsMap(
+  src: Record<string, DomainUsageStat> | undefined
+): Record<string, DomainUsageStat> {
+  const out: Record<string, DomainUsageStat> = {};
+  for (const [k, v] of Object.entries(src ?? {})) out[k] = { ...v };
+  return out;
 }
 
 function cloneDay(day: BrowserUsageDay | undefined, date: string): BrowserUsageDay {
   if (!day) return emptyUsageDay(date);
-  const byDomain: Record<string, DomainUsageStat> = {};
-  for (const [k, v] of Object.entries(day.by_domain ?? {})) {
-    byDomain[k] = { ...v };
-  }
   return {
     date,
-    by_domain: byDomain,
+    by_domain: cloneStatsMap(day.by_domain),
     hourly_study_sec: { ...(day.hourly_study_sec ?? {}) },
     hourly_dist_sec: { ...(day.hourly_dist_sec ?? {}) },
     blocked_attempts: day.blocked_attempts ?? 0,
@@ -100,15 +97,11 @@ function cloneDay(day: BrowserUsageDay | undefined, date: string): BrowserUsageD
   };
 }
 
-function clonePending(p: PendingDeltas | undefined, date: string): PendingDeltas {
+export function clonePending(p: PendingDeltas | undefined, date: string): PendingDeltas {
   if (!p) return emptyPendingDeltas(date);
-  const deltas: Record<string, DomainUsageStat> = {};
-  for (const [k, v] of Object.entries(p.deltas ?? {})) {
-    deltas[k] = { ...v };
-  }
   return {
     date,
-    deltas,
+    deltas: cloneStatsMap(p.deltas),
     hourly_study_sec: { ...(p.hourly_study_sec ?? {}) },
     hourly_dist_sec: { ...(p.hourly_dist_sec ?? {}) },
     blocked_attempts: p.blocked_attempts ?? 0,
@@ -125,6 +118,17 @@ function recentDateKeys(nowMs: number, keepDays: number): Set<string> {
   return validDates;
 }
 
+function pruneByDate<T>(
+  rec: Record<string, T>,
+  nowMs: number,
+  keepDays: number
+): Record<string, T> {
+  const validDates = recentDateKeys(nowMs, keepDays);
+  const out: Record<string, T> = {};
+  for (const [key, v] of Object.entries(rec)) if (validDates.has(key)) out[key] = v;
+  return out;
+}
+
 /**
  * Keep only the most recent `keepDays` calendar days in local history.
  */
@@ -133,14 +137,7 @@ export function pruneOldDays(
   nowMs: number,
   keepDays = LOCAL_HISTORY_DAYS
 ): Record<string, BrowserUsageDay> {
-  const validDates = recentDateKeys(nowMs, keepDays);
-  const out: Record<string, BrowserUsageDay> = {};
-  for (const [key, day] of Object.entries(days)) {
-    if (validDates.has(key)) {
-      out[key] = day;
-    }
-  }
-  return out;
+  return pruneByDate(days, nowMs, keepDays);
 }
 
 /**
@@ -153,14 +150,7 @@ export function pruneOldPendingDeltas(
   nowMs: number,
   keepDays = LOCAL_HISTORY_DAYS
 ): Record<string, PendingDeltas> {
-  const validDates = recentDateKeys(nowMs, keepDays);
-  const out: Record<string, PendingDeltas> = {};
-  for (const [key, pending] of Object.entries(pendingDeltas)) {
-    if (validDates.has(key)) {
-      out[key] = pending;
-    }
-  }
-  return out;
+  return pruneByDate(pendingDeltas, nowMs, keepDays);
 }
 
 export function pruneExpiredBypasses(
@@ -294,104 +284,31 @@ export function flushSessionSeconds(
   nowMs: number,
   settings: ExtensionSettings
 ): FlushResult {
-  if (!session) {
-    return {
-      localDays,
-      pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs),
-      session: null,
-      flushedSec: 0,
-    };
+  const pruned = pruneOldPendingDeltas(pendingDeltas, nowMs);
+  if (!session) return { localDays, pendingDeltas: pruned, session: null, flushedSec: 0 };
+  if (nowMs < session.lastTickMs || isDomainIgnored(session.domain, settings)) {
+    return { localDays, pendingDeltas: pruned, session: { ...session, lastTickMs: nowMs }, flushedSec: 0 };
   }
-
-  if (nowMs < session.lastTickMs) {
-    return {
-      localDays,
-      pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs),
-      session: { ...session, lastTickMs: nowMs },
-      flushedSec: 0,
-    };
-  }
-
-  if (isDomainIgnored(session.domain, settings)) {
-    return {
-      localDays,
-      pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs),
-      session: { ...session, lastTickMs: nowMs },
-      flushedSec: 0,
-    };
-  }
-
   const rawSec = Math.floor((nowMs - session.lastTickMs) / 1000);
-  if (rawSec <= 0) {
-    return {
-      localDays,
-      pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs),
-      session,
-      flushedSec: 0,
-    };
-  }
+  if (rawSec <= 0) return { localDays, pendingDeltas: pruned, session, flushedSec: 0 };
 
   const flushedSec = Math.min(MAX_TICK_FLUSH_SEC, rawSec);
-  const nextTickMs =
-    rawSec >= MAX_TICK_FLUSH_SEC ? nowMs : session.lastTickMs + flushedSec * 1000;
-
+  const nextTickMs = rawSec >= MAX_TICK_FLUSH_SEC ? nowMs : session.lastTickMs + flushedSec * 1000;
   const category = classifyDomain(session.domain, settings);
 
   // Split at local hour/midnight boundaries so seconds elapsed before
   // midnight are credited to the start day/hour, not all to nowMs.
-  const segments = splitFlushSegments(nowMs, flushedSec);
   const nextDays: Record<string, BrowserUsageDay> = { ...localDays };
   const nextPending: Record<string, PendingDeltas> = { ...pendingDeltas };
-
-  for (const segment of segments) {
+  for (const segment of splitFlushSegments(nowMs, flushedSec)) {
     const day = cloneDay(nextDays[segment.dateKey], segment.dateKey);
-    const existingStat = day.by_domain[session.domain] ?? {
-      category,
-      seconds: 0,
-      visits: 0,
-      blocked: 0,
-    };
-    day.by_domain[session.domain] = {
-      category,
-      seconds: existingStat.seconds + segment.seconds,
-      visits: existingStat.visits,
-      blocked: existingStat.blocked,
-    };
-
-    if (isProductiveCategory(category)) {
-      day.hourly_study_sec = day.hourly_study_sec ?? {};
-      day.hourly_study_sec[segment.hourKey] =
-        (day.hourly_study_sec[segment.hourKey] ?? 0) + segment.seconds;
-    } else if (category === "distraction") {
-      day.hourly_dist_sec = day.hourly_dist_sec ?? {};
-      day.hourly_dist_sec[segment.hourKey] =
-        (day.hourly_dist_sec[segment.hourKey] ?? 0) + segment.seconds;
-    }
-    day.by_domain = capDomainStats(day.by_domain, MAX_DOMAINS_PER_DAY, session.domain);
-    nextDays[segment.dateKey] = day;
-
     const pending = clonePending(nextPending[segment.dateKey], segment.dateKey);
-    const pStat = pending.deltas[session.domain] ?? {
-      category,
-      seconds: 0,
-      visits: 0,
-      blocked: 0,
-    };
-    pending.deltas[session.domain] = {
-      category,
-      seconds: pStat.seconds + segment.seconds,
-      visits: pStat.visits,
-      blocked: pStat.blocked,
-    };
-
-    if (isProductiveCategory(category)) {
-      pending.hourly_study_sec[segment.hourKey] =
-        (pending.hourly_study_sec[segment.hourKey] ?? 0) + segment.seconds;
-    } else if (category === "distraction") {
-      pending.hourly_dist_sec[segment.hourKey] =
-        (pending.hourly_dist_sec[segment.hourKey] ?? 0) + segment.seconds;
-    }
+    bumpBoth(day.by_domain, pending.deltas, session.domain, category, "seconds", segment.seconds);
+    creditHourly(day, category, segment);
+    creditHourly(pending, category, segment);
+    day.by_domain = capDomainStats(day.by_domain, MAX_DOMAINS_PER_DAY, session.domain);
     pending.deltas = capDomainStats(pending.deltas, MAX_DOMAINS_PER_DAY, session.domain);
+    nextDays[segment.dateKey] = day;
     nextPending[segment.dateKey] = pending;
   }
 
@@ -403,6 +320,69 @@ export function flushSessionSeconds(
   };
 }
 
+function bumpBoth(
+  dayMap: Record<string, DomainUsageStat>,
+  pendingMap: Record<string, DomainUsageStat>,
+  domain: string,
+  category: DomainCategory,
+  field: "seconds" | "visits" | "blocked",
+  delta: number
+): void {
+  for (const map of [dayMap, pendingMap]) {
+    const cur = map[domain] ?? { category, seconds: 0, visits: 0, blocked: 0 };
+    map[domain] = { ...cur, category, [field]: cur[field] + delta };
+  }
+}
+
+function creditHourly(
+  holder: { hourly_study_sec?: Record<string, number>; hourly_dist_sec?: Record<string, number> },
+  category: DomainCategory,
+  segment: FlushSegment
+): void {
+  const key = isProductiveCategory(category)
+    ? "hourly_study_sec"
+    : category === "distraction"
+      ? "hourly_dist_sec"
+      : null;
+  if (!key) return;
+  holder[key] = holder[key] ?? {};
+  holder[key]![segment.hourKey] = (holder[key]![segment.hourKey] ?? 0) + segment.seconds;
+}
+
+function ignoredResult(
+  localDays: Record<string, BrowserUsageDay>,
+  pendingDeltas: Record<string, PendingDeltas>,
+  nowMs: number
+): { localDays: Record<string, BrowserUsageDay>; pendingDeltas: Record<string, PendingDeltas> } {
+  return { localDays, pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs) };
+}
+
+function recordStatBump(
+  localDays: Record<string, BrowserUsageDay>,
+  pendingDeltas: Record<string, PendingDeltas>,
+  domain: string,
+  settings: ExtensionSettings,
+  nowMs: number,
+  field: "visits" | "blocked"
+): { localDays: Record<string, BrowserUsageDay>; pendingDeltas: Record<string, PendingDeltas> } {
+  if (!domain || isDomainIgnored(domain, settings)) return ignoredResult(localDays, pendingDeltas, nowMs);
+  const dateKey = formatLocalDate(nowMs);
+  const category = classifyDomain(domain, settings);
+  const day = cloneDay(localDays[dateKey], dateKey);
+  const pending = clonePending(pendingDeltas[dateKey], dateKey);
+  bumpBoth(day.by_domain, pending.deltas, domain, category, field, 1);
+  day.by_domain = capDomainStats(day.by_domain, MAX_DOMAINS_PER_DAY, domain);
+  pending.deltas = capDomainStats(pending.deltas, MAX_DOMAINS_PER_DAY, domain);
+  if (field === "blocked") {
+    day.blocked_attempts += 1;
+    pending.blocked_attempts += 1;
+  }
+  return {
+    localDays: pruneOldDays({ ...localDays, [dateKey]: day }, nowMs),
+    pendingDeltas: pruneOldPendingDeltas({ ...pendingDeltas, [dateKey]: pending }, nowMs),
+  };
+}
+
 export function recordDomainVisit(
   localDays: Record<string, BrowserUsageDay>,
   pendingDeltas: Record<string, PendingDeltas>,
@@ -410,26 +390,7 @@ export function recordDomainVisit(
   settings: ExtensionSettings,
   nowMs: number
 ): { localDays: Record<string, BrowserUsageDay>; pendingDeltas: Record<string, PendingDeltas> } {
-  if (!domain || isDomainIgnored(domain, settings)) {
-    return { localDays, pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs) };
-  }
-  const dateKey = formatLocalDate(nowMs);
-  const category = classifyDomain(domain, settings);
-
-  const day = cloneDay(localDays[dateKey], dateKey);
-  const stat = day.by_domain[domain] ?? { category, seconds: 0, visits: 0, blocked: 0 };
-  day.by_domain[domain] = { ...stat, category, visits: stat.visits + 1 };
-  day.by_domain = capDomainStats(day.by_domain, MAX_DOMAINS_PER_DAY, domain);
-
-  const pending = clonePending(pendingDeltas[dateKey], dateKey);
-  const pStat = pending.deltas[domain] ?? { category, seconds: 0, visits: 0, blocked: 0 };
-  pending.deltas[domain] = { ...pStat, category, visits: pStat.visits + 1 };
-  pending.deltas = capDomainStats(pending.deltas, MAX_DOMAINS_PER_DAY, domain);
-
-  return {
-    localDays: pruneOldDays({ ...localDays, [dateKey]: day }, nowMs),
-    pendingDeltas: pruneOldPendingDeltas({ ...pendingDeltas, [dateKey]: pending }, nowMs),
-  };
+  return recordStatBump(localDays, pendingDeltas, domain, settings, nowMs, "visits");
 }
 
 export function recordDomainBlocked(
@@ -439,28 +400,7 @@ export function recordDomainBlocked(
   settings: ExtensionSettings,
   nowMs: number
 ): { localDays: Record<string, BrowserUsageDay>; pendingDeltas: Record<string, PendingDeltas> } {
-  if (!domain || isDomainIgnored(domain, settings)) {
-    return { localDays, pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs) };
-  }
-  const dateKey = formatLocalDate(nowMs);
-  const category = classifyDomain(domain, settings);
-
-  const day = cloneDay(localDays[dateKey], dateKey);
-  const stat = day.by_domain[domain] ?? { category, seconds: 0, visits: 0, blocked: 0 };
-  day.by_domain[domain] = { ...stat, category, blocked: stat.blocked + 1 };
-  day.by_domain = capDomainStats(day.by_domain, MAX_DOMAINS_PER_DAY, domain);
-  day.blocked_attempts += 1;
-
-  const pending = clonePending(pendingDeltas[dateKey], dateKey);
-  const pStat = pending.deltas[domain] ?? { category, seconds: 0, visits: 0, blocked: 0 };
-  pending.deltas[domain] = { ...pStat, category, blocked: pStat.blocked + 1 };
-  pending.deltas = capDomainStats(pending.deltas, MAX_DOMAINS_PER_DAY, domain);
-  pending.blocked_attempts += 1;
-
-  return {
-    localDays: pruneOldDays({ ...localDays, [dateKey]: day }, nowMs),
-    pendingDeltas: pruneOldPendingDeltas({ ...pendingDeltas, [dateKey]: pending }, nowMs),
-  };
+  return recordStatBump(localDays, pendingDeltas, domain, settings, nowMs, "blocked");
 }
 
 export function recordDomainBypass(
@@ -473,9 +413,7 @@ export function recordDomainBypass(
   nowMs: number,
   settings: Pick<ExtensionSettings, "ignoredDomains"> = { ignoredDomains: [] }
 ): { localDays: Record<string, BrowserUsageDay>; pendingDeltas: Record<string, PendingDeltas> } {
-  if (!domain || isDomainIgnored(domain, settings)) {
-    return { localDays, pendingDeltas: pruneOldPendingDeltas(pendingDeltas, nowMs) };
-  }
+  if (!domain || isDomainIgnored(domain, settings)) return ignoredResult(localDays, pendingDeltas, nowMs);
   const dateKey = formatLocalDate(nowMs);
   const entry: BrowserBypassLog = {
     at: formatLocalDateTime(nowMs),
@@ -484,15 +422,12 @@ export function recordDomainBypass(
     min: minutes,
     browser,
   };
-
   const day = cloneDay(localDays[dateKey], dateKey);
   day.bypasses += 1;
   day.bypass_logs = [...(day.bypass_logs ?? []), entry].slice(-MAX_BYPASS_LOGS_PER_DAY);
-
   const pending = clonePending(pendingDeltas[dateKey], dateKey);
   pending.bypasses += 1;
   pending.bypass_logs = [...pending.bypass_logs, entry].slice(-MAX_BYPASS_LOGS_PER_DAY);
-
   return {
     localDays: pruneOldDays({ ...localDays, [dateKey]: day }, nowMs),
     pendingDeltas: pruneOldPendingDeltas({ ...pendingDeltas, [dateKey]: pending }, nowMs),

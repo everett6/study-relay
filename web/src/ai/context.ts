@@ -6,12 +6,17 @@ import type { AIMemoryMessage, ChatDecision, State, StudentGoal } from "../core/
 import { SCHOOL } from "../core/types";
 import { isPianoItem } from "../core/schedule";
 import { buildStudyGraph, queryStudyGraph } from "../core/studyGraph";
-import { addDays, fmtDate, parseLocal, startOfDay } from "../core/time";
+import { addDays, fmtDate, pad, parseLocal, startOfDay } from "../core/time";
+import type { Task } from "../core/types";
 import { resolveBucket } from "./heuristics";
-import { undateRelative } from "./memory";
+import { clipText, undateRelative } from "./memory";
 
 /** Rough token count (about 3.5 characters each); the relay reports the real number afterwards. */
 export const estimateTokens = (s: string): number => Math.ceil(s.length / 3.5);
+/** ISO weekday names (index 1=Mon..7=Sun, 0 unused) shared by the prompt builders. */
+export const DAY_NAMES = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] as const;
+/** Open, non-Piano tasks — the pool every planner prompt draws from. */
+export const openTasks = (state: State): Task[] => state.tasks.filter((t) => t.status === "open" && !isPianoItem(t));
 
 export type Depth = "quick" | "long";
 export interface Budget { context: number; history: number }
@@ -240,7 +245,7 @@ export function progressDigest(state: State, now: Date): string {
     .map((b) => `- ${b.key}: ${((done.get(b.key) ?? 0) / 60).toFixed(1)}h logged in 4 weeks (target ${b.target_hours}h a week)`);
   const events = (state.momentum?.events ?? []).filter((e) => parseLocal(e.at) >= since && e.kind !== "checkin");
   if (events.length) lines.push(`- Planned blocks kept: ${events.filter((e) => e.kind === "hit").length} of ${events.length}`);
-  const open = state.tasks.filter((t) => t.status === "open" && !isPianoItem(t));
+  const open = openTasks(state);
   const late = open.filter((t) => t.due_at && parseLocal(t.due_at) < now).length;
   lines.push(`- Open assignments: ${open.length}${late ? ` (${late} past due)` : ""}; week of ${fmtDate(now)}`);
   return lines.join("\n");
@@ -319,7 +324,7 @@ export function browserFocusLines(state: State, now: Date): string {
       .map((x) => x.hr)
       .sort((a, b) => a - b);
     if (peakHours.length) {
-      lines.push(`- Peak distraction hours: ${peakHours.map((h) => `${String(h).padStart(2, "0")}:00`).join(", ")}`);
+      lines.push(`- Peak distraction hours: ${peakHours.map((h) => `${pad(h)}:00`).join(", ")}`);
     }
   }
 
@@ -334,13 +339,11 @@ export const moduleText = (m: unknown): string =>
 
 /** School bell schedule plus each class's teacher, period, current unit/modules and a syllabus highlight. */
 export function schoolClassLines(state: State, now?: Date, maxCourses = 8, mention = ""): string {
-  const dn = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
   const r = state.rules;
-  const ends = Object.entries(r.school_end_by_day ?? {}).map(([d, t]) => `${dn[+d]} ${t}`).join(", ");
+  const ends = Object.entries(r.school_end_by_day ?? {}).map(([d, t]) => `${DAY_NAMES[+d]} ${t}`).join(", ");
   const offDays = now ? (r.no_school_dates ?? []).filter((d) => d >= fmtDate(now)).slice(0, 6).join(", ") : "";
-  const head = `School: ${r.school_days.map((d) => dn[d]).join("/")} ${r.school_start}-${r.school_end}${ends ? ` (out ${ends})` : ""}` +
+  const head = `School: ${r.school_days.map((d) => DAY_NAMES[d]).join("/")} ${r.school_start}-${r.school_end}${ends ? ` (out ${ends})` : ""}` +
     `${r.commute_min ? `, commute ${r.commute_min}m` : ""}${offDays ? `; no school ${offDays}` : ""}`;
-  const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
   const ctxs = state.course_contexts ?? [];
   if (ctxs.length) {
     // Courses the student actually named come first, so a mentioned class is never sliced away.
@@ -352,8 +355,8 @@ export function schoolClassLines(state: State, now?: Date, maxCourses = 8, menti
       const bits: string[] = [];
       if (c.current_unit) bits.push(`now: ${c.current_unit}`);
       if (c.modules?.length) bits.push(`modules: ${c.modules.slice(-4).map(moduleText).filter(Boolean).join(", ")}`);
-      if (c.syllabus) bits.push(`syllabus: ${clip(c.syllabus, 180)}`);
-      if (c.announcements?.length) bits.push(`announcement: ${clip(c.announcements[0], 120)}`);
+      if (c.syllabus) bits.push(`syllabus: ${clipText(c.syllabus, 180)}`);
+      if (c.announcements?.length) bits.push(`announcement: ${clipText(c.announcements[0], 120)}`);
       return `- ${c.course}${who ? ` (${who})` : ""}${bits.length ? ` — ${bits.join("; ")}` : ""}`;
     });
     return `${head}\nClasses:\n${lines.join("\n")}`;
@@ -369,7 +372,6 @@ export function schoolClassLines(state: State, now?: Date, maxCourses = 8, menti
 
 /** Recent lecture summaries, learned teacher profiles, and the concepts actually covered in class. */
 export function classNotesLines(state: State, now?: Date, maxNotes = 5, mention = ""): string {
-  const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
   const ment = mention.toLowerCase();
   const notes = [...(state.class_notes ?? [])]
     .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""))
@@ -381,7 +383,7 @@ export function classNotesLines(state: State, now?: Date, maxNotes = 5, mention 
     const bits: string[] = [];
     if (n.teacher) bits.push(n.teacher);
     if (n.nodes_count != null) bits.push(`${n.nodes_count} concepts`);
-    const summary = n.summary ? clip(n.summary, 200) : "";
+    const summary = n.summary ? clipText(n.summary, 200) : "";
     lines.push(`- ${(n.created_at ?? "").slice(0, 10)} ${n.class_name}${bits.length ? ` (${bits.join(", ")})` : ""}${summary ? `: ${summary}` : ""}`);
   }
   const profiles = (state.teacher_profiles ?? []).slice(0, 6);
