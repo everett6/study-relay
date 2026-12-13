@@ -627,7 +627,7 @@ function Today(s: State) {
     if (nxt && b.status === "planned" && nxt.status === "planned") {
       const gap = Math.round((parseLocal(nxt.start).getTime() - parseLocal(b.end).getTime()) / 60000);
       if (gap >= 5 && gap <= 20) {
-        items.push({ at: b.end, node: h("li", { class: "transition-buf" }, `Transition / reset · ${gap} min (water, stretch, close tabs)`) });
+        items.push({ at: b.end, node: h("li", { class: "transition-buf" }, `Break · ${gap} min (water, stretch)`) });
       }
     }
   }
@@ -646,7 +646,7 @@ function Today(s: State) {
     type: "button",
     class: `btn sm ${tunnelVision ? "primary" : "ghost"}`,
     onclick: () => { tunnelVision = !tunnelVision; localStorage.setItem("tunnel_vision", tunnelVision ? "1" : "0"); render(); },
-  }, tunnelVision ? "Show full day" : "Now Only");
+  }, tunnelVision ? "Show full day" : "Just this block");
 
   if (tunnelVision) {
     const linkedTask = next?.task_id ? s.tasks.find((x) => x.id === next.task_id) : undefined;
@@ -714,8 +714,8 @@ function Today(s: State) {
       risks.length > 2 ? h("span", { class: "muted" }, ` and ${risks.length - 2} more`) : null) : null,
     h("section", { class: "card", style: "--i:3" },
       h("div", { class: "card-head" }, h("h3", null, "Rest of today"),
-        h("div", { class: "row" },
-          h("span", { class: "muted" }, left ? `${fmtMins(left)} of work left` : "All done"),
+        h("div", { class: "row", style: "flex-wrap:wrap" },
+          h("span", { class: "muted", style: "white-space:nowrap" }, left ? `${fmtMins(left)} of work left` : "All done"),
           addBlockButton("btn sm"),
           h("button", { class: "btn ghost sm", onclick: openDailyReview }, "Daily review"))),
       items.length ? h("ol", { class: "timeline" }, items.map((x) => x.node)) : h("p", { class: "muted" }, "Nothing left on today's plan.")),
@@ -1456,8 +1456,8 @@ function Week(s: State) {
   return [
     h("div", { class: "card-head pad" },
       h("h1", null, "Next 7 days"),
-      h("div", { class: "row", style: "gap:8px;align-items:center" },
-        h("span", { class: "muted" }, balance || "Move a block to change the plan"),
+      h("div", { class: "row", style: "gap:8px;align-items:center;flex-wrap:wrap" },
+        h("span", { class: "muted", style: "flex:1 1 240px" }, balance || "Move a block to change the plan"),
         addBlockButton("btn sm", { date: selectedWeekDay === dayKeys[0] ? undefined : selectedWeekDay }),
         h("button", { type: "button", class: "btn ghost sm", onclick: openProtectedBlocks }, "Protected blocks"))),
     h("section", { class: "week-mobile card", "aria-label": "Daily schedule" },
@@ -1934,7 +1934,7 @@ function AttentionCard(s: State, max = 6) {
         h("small", null, `${f.course} · ${f.kind === "zero" ? `graded 0/${f.points}` : `not turned in · ${f.points} pts`}${f.due_at ? ` · was due ${new Date(f.due_at).toLocaleDateString("en-US", { month: "short", day: "numeric" })}` : ""}`,
           f.status === "planned" ? h("span", { class: "planned" }, " · make-up planned") : !f.can_submit ? " · closed on Canvas" : "")),
       h("div", { class: "flag-actions" },
-        f.status === "planned" ? h("button", { class: "btn ghost sm", title: "Take the make-up time off the plan", onclick: () => engine.unplanMakeup(f.id) }, "Undo") : h("button", { class: "btn sm", onclick: () => { engine.planMakeup(f.id); toast(`Planned make-up time for “${f.title}” in the next two days.`, "ok"); } }, "Plan make-up"),
+        f.status === "planned" ? h("button", { class: "btn ghost sm", title: "Take the make-up time off the plan", onclick: () => engine.unplanMakeup(f.id) }, "Unplan") : h("button", { class: "btn sm", onclick: () => { engine.planMakeup(f.id); toast(`Planned make-up time for “${f.title}” in the next two days.`, "ok"); } }, "Plan make-up"),
         h("button", { class: "btn ghost sm", title: "Write a draft to your teacher (nothing is sent)", onclick: () => { if (engine.draftTeacherEmail(f.id)) { view = "inbox"; inboxTab = "drafts"; lastView = null; render(); toast("Draft ready in Inbox → Drafts. Add your teacher's email, then send it yourself.", "ok"); } } }, "Email teacher"),
         h("button", { class: "icon-btn sm", "aria-label": `Dismiss ${f.title}`, title: "Dismiss (excused or can't be made up)", onclick: () => engine.dismissFlag(f.id) }, svg(ICON.x)))))),
     flags.length > max ? h("p", { class: "muted small" }, `and ${flags.length - max} more`) : null);
@@ -2076,9 +2076,11 @@ function openGrade(course: string) {
 /** Quietly pull grades (one Canvas request) when the saved ones are over 6 hours old. */
 async function refreshGrades(force = false) {
   if (!integrations.canvas_server_token && !force) return;
+  const old = (iso?: string) => !iso || now().getTime() - parseLocal(iso).getTime() >= 6 * 3600000;
+  // The relay refreshes grades by itself, so assignments keep their own clock or they would never sync.
+  if (!force && store.state.tasks.length && old(store.state.meta.last_canvas_sync)) { await doCanvasSync(); return; }
   const last = (store.state.grades ?? []).reduce((m, g) => (g.updated > m ? g.updated : m), "");
-  if (!force && last && now().getTime() - parseLocal(last).getTime() < 6 * 3600000) return;
-  if (!force && store.state.tasks.length) { await doCanvasSync(); return; } // stale: full sync also refreshes zeros/missing
+  if (!force && !old(last)) return;
   try { engine.updateGrades(await fetchGrades(proxyFetcher()), now()); } catch { /* offline or no Canvas: keep the saved grades */ }
 }
 
@@ -4159,7 +4161,8 @@ async function openSetupWizard() {
       if (saved && relayChoice() === "native" && saved !== "native" && await LLMClient.supported()) {
         await llm.load(saved, { token: tok, thinking: localStorage.getItem("llm_thinking") !== "0" });
       } else if (!st.ok) {
-        toast(`Relay AI not reachable${st.error ? `: ${st.error}` : ""}. Using built-in rules.`, "warn");
+        toast("Smart AI is offline right now, so the built-in helper will answer. Your plan still works.", "warn");
+        if (st.error) console.warn("relay AI:", st.error);
       }
     });
   }
@@ -4211,7 +4214,8 @@ document.addEventListener("keydown", (e) => {
       if (st.ok && (!saved || MODELS.find((m) => m.id === saved)?.backend === "native" || !(await LLMClient.supported()))) {
         if (await llm.load(relayChoice(), { token: tok, thinking: localStorage.getItem("llm_thinking") !== "0" })) void pingAI();
       } else if (!st.ok) {
-        toast(`Relay AI not reachable${st.error ? `: ${st.error}` : ""}. Using built-in rules.`, "warn");
+        toast("Smart AI is offline right now, so the built-in helper will answer. Your plan still works.", "warn");
+        if (st.error) console.warn("relay AI:", st.error);
       }
     });
   }
@@ -4231,6 +4235,10 @@ document.addEventListener("keydown", (e) => {
     if (await store.pull()) engine.afterSync();
   }, 5000);
   setInterval(() => { engine.afterSync(); render(); }, 60000); // close out passed blocks, refresh countdowns
-  document.addEventListener("visibilitychange", async () => { if (!document.hidden && (await store.pull())) engine.afterSync(); });
+  document.addEventListener("visibilitychange", async () => {
+    if (document.hidden) return;
+    if (await store.pull()) engine.afterSync();
+    void refreshGrades(); // a tab left open all day still picks up new Canvas work
+  });
 })();
 render();
