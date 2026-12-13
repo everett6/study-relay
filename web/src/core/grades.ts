@@ -15,7 +15,7 @@ export function recordGrades(list: CourseGrade[] | undefined, fresh: { course: s
     if (!f.course) continue;
     let g = matchCourse(out, f.course);
     if (!g) { g = { course: f.course, score: null, grade: null, history: [], updated: "" }; out.push(g); }
-    g.score = f.score == null ? null : round1(f.score);
+    if (f.score != null) g.score = round1(f.score); // a transient null must not erase the last known score (focus would vanish)
     g.grade = f.grade;
     g.updated = fmtLocal(now);
     if (g.score != null) {
@@ -84,7 +84,8 @@ export function matchCourse<T extends { course: string }>(list: T[], course: str
   const c = norm(course);
   if (!c) return undefined;
   const w = c.split(" ")[0];
-  return list.find((f) => norm(f.course) === c) ?? list.find((f) => { const n = norm(f.course); return n.startsWith(c) || c.startsWith(n); })
+  const prefixOk = (a: string, b: string) => a.startsWith(b) && (b.length >= 3 || a === b || a.startsWith(`${b} `));
+  return list.find((f) => norm(f.course) === c) ?? list.find((f) => { const n = norm(f.course); return prefixOk(n, c) || prefixOk(c, n); })
     ?? list.find((f) => w.length >= 4 && norm(f.course).split(" ").some((x) => x.startsWith(w)));
 }
 export const focusFor = (focus: Focus[], course: string | undefined): Focus | undefined => matchCourse(focus, course);

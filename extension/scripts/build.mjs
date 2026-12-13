@@ -217,6 +217,53 @@ function extractHtmlRefs(html) {
   return refs;
 }
 
+function isExternalScriptRef(val) {
+  return /^(?:https?:)?\/\//i.test(val) || /^(?:https?:|data:|javascript:)/i.test(val);
+}
+
+function assertNoExternalScriptRefs(targetDir, target, manifest, errors) {
+  const htmlFiles = walkFiles(targetDir).filter((f) => f.endsWith(".html"));
+  for (const htmlFile of htmlFiles) {
+    const relHtml = path.relative(targetDir, htmlFile).split(path.sep).join("/");
+    const html = fs.readFileSync(htmlFile, "utf8");
+    for (const ref of extractHtmlRefs(html)) {
+      if (ref.kind === "script[src]" && isExternalScriptRef(ref.val)) {
+        errors.push(`${relHtml} script[src]: external script reference (${ref.val})`);
+      }
+    }
+  }
+
+  const manifestLabel = `manifest.json (${target})`;
+  const checkManifestScript = (val, source) => {
+    if (typeof val === "string" && isExternalScriptRef(val)) {
+      errors.push(`${manifestLabel} ${source}: external script reference (${val})`);
+    }
+  };
+  if (manifest.background?.service_worker) {
+    checkManifestScript(manifest.background.service_worker, "background.service_worker");
+  }
+  if (Array.isArray(manifest.background?.scripts)) {
+    manifest.background.scripts.forEach((p, idx) =>
+      checkManifestScript(p, `background.scripts[${idx}]`)
+    );
+  }
+  if (Array.isArray(manifest.content_scripts)) {
+    manifest.content_scripts.forEach((cs, idx) => {
+      (cs?.js ?? []).forEach((p, j) =>
+        checkManifestScript(p, `content_scripts[${idx}].js[${j}]`)
+      );
+    });
+  }
+  if (Array.isArray(manifest.sandbox?.pages)) {
+    manifest.sandbox.pages.forEach((p, idx) =>
+      checkManifestScript(p, `sandbox.pages[${idx}]`)
+    );
+  }
+  if (typeof manifest.devtools_page === "string") {
+    checkManifestScript(manifest.devtools_page, "devtools_page");
+  }
+}
+
 function validateTarget(targetDir, target) {
   const errors = [];
   const manifestPath = path.join(targetDir, "manifest.json");
@@ -296,11 +343,17 @@ function validateTarget(targetDir, target) {
     });
   }
 
+  assertNoExternalScriptRefs(targetDir, target, manifest, errors);
+
   const htmlFiles = walkFiles(targetDir).filter((f) => f.endsWith(".html"));
   for (const htmlFile of htmlFiles) {
     const relHtml = path.relative(targetDir, htmlFile).split(path.sep).join("/");
     const html = fs.readFileSync(htmlFile, "utf8");
     for (const ref of extractHtmlRefs(html)) {
+      if (ref.kind === "script[src]" && isExternalScriptRef(ref.val)) {
+        errors.push(`${relHtml} ${ref.kind}: external script reference (${ref.val})`);
+        continue;
+      }
       if (/^(?:https?:|data:|mailto:|javascript:|#)/i.test(ref.val)) continue;
       const cleanRef = ref.val.split(/[?#]/)[0];
       const absRef = cleanRef.startsWith("/")

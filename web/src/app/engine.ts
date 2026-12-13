@@ -597,7 +597,6 @@ export class Engine {
   }[]): number {
     const byId = new Map(items.map((it) => [it.task_id, it]));
     let changed = 0;
-    const now = this.clock();
     this.manual(`AI Distill (${items.length} task${items.length === 1 ? "" : "s"})`, (st) => {
       const quadMap: Record<"do" | "schedule" | "quick" | "later", { priority: "high" | "low"; doToday: boolean }> = {
         do: { priority: "high", doToday: true },
@@ -605,7 +604,6 @@ export class Engine {
         quick: { priority: "low", doToday: true },
         later: { priority: "low", doToday: false },
       };
-      let observed = false;
       for (const tk of st.tasks) {
         if (tk.status !== "open") continue;
         const patch = byId.get(tk.id);
@@ -622,15 +620,14 @@ export class Engine {
           if (tk.human_minutes == null) {
             // No human override yet: the distilled estimate becomes the AI estimate
             // (never human_minutes — that field is reserved for the student's own numbers).
-            const ai = tk.llm_minutes || tk.estimated_minutes;
+            // CfC is NOT trained here: both `mins` and the prior AI estimate are model
+            // guesses, so observing `mins / ai` would self-reinforce the model's own
+            // pace bias. CfC trains only on human corrections (correctEstimate) and
+            // actual completed sessions (finishSession / completeBlock).
             tk.llm_minutes = mins;
             tk.estimated_minutes = mins;
             tk.est_source = "llm";
             tk.recommended_45m_blocks = splitChunks(mins, st.rules.block_min, st.rules.min_block_min);
-            if (ai > 0) {
-              this.cfc.observe(now, features(now, tk.task_type, ai, this.cfc.paceFor(tk.course), this.energyNow(st), false), mins / ai, tk.course);
-              observed = true;
-            }
           } else {
             // Preserve the human estimate untouched, and never train CfC on a guessed
             // est_minutes here: the human number is ground truth, the guess is not.
@@ -642,7 +639,6 @@ export class Engine {
           tk.first_step_done = false;
         }
       }
-      if (observed) st.cfc = this.cfc.toJSON();
     });
     return changed;
   }
@@ -654,24 +650,21 @@ export class Engine {
   ): void {
     const t = this.state.tasks.find((x) => x.id === taskId);
     if (!t) return;
-    const now = this.clock();
     this.manual(`Distill HW: ${t.title}`, (st) => {
       const tk = st.tasks.find((x) => x.id === taskId);
       if (!tk) return;
       if (res.est_minutes >= 5 && Number.isFinite(res.est_minutes)) {
         const mins = Math.max(5, Math.min(480, Math.round(res.est_minutes)));
-        const ai = tk.llm_minutes || tk.estimated_minutes;
         if (tk.human_minutes == null) {
+          // Record the new AI estimate only — never train CfC on `mins / ai`:
+          // both sides are model guesses. CfC trains on human corrections and
+          // actual completed sessions only (see applyMatrixDistill).
           tk.llm_minutes = mins;
           tk.estimated_minutes = mins;
           tk.est_source = "llm";
           tk.recommended_45m_blocks = splitChunks(mins, st.rules.block_min, st.rules.min_block_min);
         } else {
           tk.est_source = "human";
-        }
-        if (tk.human_minutes == null && ai > 0) {
-          this.cfc.observe(now, features(now, tk.task_type, ai, this.cfc.paceFor(tk.course), this.energyNow(st), false), mins / ai, tk.course);
-          st.cfc = this.cfc.toJSON();
         }
       }
       tk.cognitive_load = Math.max(1, Math.min(5, Math.round(res.cognitive_load)));
@@ -1330,12 +1323,17 @@ export class Engine {
     });
   }
 
-  finishSession(fb: { energy: "low" | "med" | "high"; outcome: "done" | "need_more" | "partial"; moreMinutes?: number; note?: string; confidence?: 1 | 2 | 3 }): void {
+  finishSession(fb: { energy: "low" | "med" | "high"; outcome: "done" | "need_more" | "partial"; moreMinutes?: number; note?: string; confidence?: 1 | 2 | 3 }, opts?: { actualOverrideMin?: number }): void {
     const now = this.clock();
     this.store.update((st) => {
       const t = st.timer;
       if (t.state === "idle") return;
-      const actual = Math.max(1, Math.round(this.timerElapsed(t, now) / 60));
+      const elapsedMin = Math.max(1, Math.round(this.timerElapsed(t, now) / 60));
+      // completeBlock's top-up path passes the user-confirmed FINAL minutes here so
+      // CfC + momentum train on those, not on the stub elapsed (audit #524 #4).
+      const actual = opts?.actualOverrideMin != null && Number.isFinite(opts.actualOverrideMin)
+        ? Math.max(1, Math.round(opts.actualOverrideMin))
+        : elapsedMin;
       const planned = t.planned_min ?? st.rules.block_min;
       const wk = isoWeek(now); // a tab left open since last week still holds last week's totals
       for (const b of st.buckets) if (b.week !== wk) Object.assign(b, { week: wk, logged_minutes: 0 });
@@ -1456,22 +1454,11 @@ export class Engine {
     const activeTimer = this.state.timer;
     const timerForThis = activeTimer.state !== "idle" && activeTimer.block_id === blockId;
     if (timerForThis) {
-      // finish the real running session for this block (uses true elapsed), then
-      // top up to the planned minutes only if the shortcut semantics ask for it
-      this.finishSession({ energy: "med", outcome: "done" });
-      const logged = this.state.sessions[this.state.sessions.length - 1];
-      if (logged && actual > logged.actual_min) {
-        const extra = actual - logged.actual_min;
-        this.store.update((st) => {
-          const s = st.sessions.find((x) => x.id === logged.id);
-          if (s) s.actual_min += extra;
-          const bucket = st.buckets.find((b) => b.key === logged.bucket);
-          if (bucket) bucket.logged_minutes += extra;
-          const task = logged.task_id ? st.tasks.find((t) => t.id === logged.task_id) : undefined;
-          if (task) task.logged_minutes += extra;
-          this.replanInto(st, now);
-        });
-      }
+      // Finish this block's running session with the FINAL (topped-up) minutes so
+      // CfC observe() and the momentum record use the user-confirmed actual —
+      // never the stub elapsed, and never a second observe afterwards (#524 #4).
+      const stubMin = Math.max(1, Math.round(this.timerElapsed(activeTimer, now) / 60));
+      this.finishSession({ energy: "med", outcome: "done" }, { actualOverrideMin: Math.max(actual, stubMin) });
       return;
     }
     this.store.update((st) => {
@@ -1654,10 +1641,26 @@ export class Engine {
   private async tryOut(calls: ToolCall[], text: string, now: Date): Promise<{ outcomes: Reply[]; state: State }> {
     const store = new Store(null, false);
     store.state = structuredClone(this.state);
-    const copy = new Engine(store, new LLMClient(), this.clock);
+    const copy = new Engine(store, this.llm.cloneForTrial(), this.clock);
     copy.lastTouched = [...this.lastTouched];
+    // The trial shares the parent's model engine, whose native/browser closures
+    // write trace fields (lastNotice/lastUsage/lastPromptTokens/…) on the client
+    // that loaded it — the parent. Snapshot them and restore afterwards so a
+    // trial never pollutes the real turn's Activity trace (verify-r3 RISK:7).
+    const llm = this.llm;
+    const saved = {
+      lastNotice: llm.lastNotice, lastUsage: llm.lastUsage, lastRaw: llm.lastRaw,
+      lastThinking: llm.lastThinking, lastPromptTokens: llm.lastPromptTokens,
+      lastBy: llm.lastBy, lastOnDevice: llm.lastOnDevice, lastRepairs: llm.lastRepairs,
+      lastRejected: llm.lastRejected, lastUnread: llm.lastUnread, lastError: llm.lastError,
+      lastUnusable: llm.lastUnusable, lastSelfChecked: llm.lastSelfChecked,
+    };
     const outcomes: Reply[] = [];
-    for (const c of inOrder(calls)) outcomes.push(await copy.apply(structuredClone(c), text, now));
+    try {
+      for (const c of inOrder(calls)) outcomes.push(await copy.apply(structuredClone(c), text, now));
+    } finally {
+      Object.assign(llm, saved);
+    }
     return { outcomes, state: store.state };
   }
 

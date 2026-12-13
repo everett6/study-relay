@@ -8,10 +8,10 @@ import {
   formatMinutes,
   formatRelayTimerText,
   formatSyncAgo,
-  normalizeDomainToken,
+  isRelayHost,
   openOptionsPage,
-  openSafeUrl,
-  sanitizeHttpUrl,
+  openSafeRelayUrl,
+  sanitizeRelayUrlOrFallback,
   sendExtMessage,
   svgIcon,
 } from "../shared/dom";
@@ -428,7 +428,7 @@ function buildQuickTaskCard(state: PopupStateResponse): HTMLElement {
 }
 
 function buildShortcutsStrip(state: PopupStateResponse): HTMLElement {
-  const base = sanitizeHttpUrl(state.settings.relayUrl).replace(/\/+$/, "");
+  const base = sanitizeRelayUrlOrFallback(state.settings.relayUrl).replace(/\/+$/, "");
   const matrixUrl = `${base}/?view=tasks&mode=matrix`;
   const notesUrl = `${base}/?open=class-notes`;
   const shortcutBtn = (label: string, url: string) =>
@@ -437,7 +437,7 @@ function buildShortcutsStrip(state: PopupStateResponse): HTMLElement {
       {
         type: "button",
         class: "btn btn-sm shortcut-btn",
-        onClick: () => void openSafeUrl(url),
+        onClick: () => void openSafeRelayUrl(url),
       },
       label
     );
@@ -448,13 +448,10 @@ function buildShortcutsStrip(state: PopupStateResponse): HTMLElement {
   ];
 
   const domain = state.activeTabDomain;
-  const relayHost = normalizeDomainToken(state.settings.relayUrl);
-  const isRelayHost = Boolean(
-    domain && relayHost && (domain === relayHost || domain.endsWith("." + relayHost))
-  );
+  const isRelay = isRelayHost(domain, state.settings.relayUrl);
   const inBlocklist = Boolean(domain && state.settings.customBlocklist.includes(domain));
   const inAllowlist = Boolean(domain && state.settings.customAllowlist.includes(domain));
-  if (domain && !isRelayHost && !inBlocklist && !inAllowlist) {
+  if (domain && !isRelay && !inBlocklist && !inAllowlist) {
     kids.push(
       el(
         "button",
@@ -493,7 +490,7 @@ function buildShortcutsStrip(state: PopupStateResponse): HTMLElement {
 
 function buildOnTrackBanner(state: PopupStateResponse): HTMLElement {
   const relay = state.relay;
-  const safeRelayUrl = sanitizeHttpUrl(state.settings.relayUrl);
+  const safeRelayUrl = sanitizeRelayUrlOrFallback(state.settings.relayUrl);
   const openLink = el(
     "a",
     {
@@ -503,7 +500,7 @@ function buildOnTrackBanner(state: PopupStateResponse): HTMLElement {
       rel: "noopener noreferrer",
       onClick: (ev: Event) => {
         ev.preventDefault();
-        void openSafeUrl(state.settings.relayUrl);
+        void openSafeRelayUrl(state.settings.relayUrl);
       },
     },
     "Open Study Flow",
@@ -752,10 +749,7 @@ function findActiveBypass(
 
 function buildThisSiteCard(state: PopupStateResponse): HTMLElement {
   const domain = state.activeTabDomain;
-  const relayHost = normalizeDomainToken(state.settings.relayUrl);
-  const isRelayHost = Boolean(
-    domain && relayHost && (domain === relayHost || domain.endsWith("." + relayHost))
-  );
+  const isRelay = isRelayHost(domain, state.settings.relayUrl);
   const inBlocklist = Boolean(
     domain && state.settings.customBlocklist.includes(domain)
   );
@@ -801,7 +795,7 @@ function buildThisSiteCard(state: PopupStateResponse): HTMLElement {
             : null
     ),
     domain
-      ? isRelayHost
+      ? isRelay
         ? el(
             "p",
             { class: "small muted" },

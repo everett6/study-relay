@@ -24,7 +24,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -83,6 +82,12 @@ type Server struct {
 	// drivePushMu serialises Drive uploads; driveSyncedAt holds the last sync time per folder key ("" = whole pass).
 	drivePushMu   sync.Mutex
 	driveSyncedAt sync.Map
+	// insecureTestMode lets unit tests (newTestServer) use httptest's default
+	// non-loopback Host with a tokenless config; production never sets it.
+	insecureTestMode bool
+	// browserIdem is a bounded ring of recent pushBrowserUsage idempotency keys.
+	browserIdemMu sync.Mutex
+	browserIdem   map[string]bool
 }
 
 func (s *Server) integ() *Integrations { return s.integPtr.Load() }
@@ -285,6 +290,12 @@ func (s *Server) localRequest(r *http.Request) bool {
 	if s.cfg.LoopbackOnly && !loopbackHost(r.Host) {
 		return false
 	}
+	// Tokenless mode (Token=="") is only ever reachable on a loopback Host:
+	// an empty Origin or Origin host==r.Host is attacker-controlled under
+	// DNS rebinding when the Host itself is not loopback (#7).
+	if s.cfg.Token == "" && !s.insecureTestMode && !loopbackHost(r.Host) {
+		return false
+	}
 	o := r.Header.Get("Origin")
 	if o == "" || strings.HasPrefix(r.URL.Path, "/mcp") { // /mcp has originCheck
 		return true
@@ -354,13 +365,14 @@ func (s *Server) originCheck(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) getSync(w http.ResponseWriter, r *http.Request) {
-	if v := s.store.Version(); r.URL.Query().Get("since") == strconv.FormatInt(v, 10) {
-		writeJSON(w, http.StatusOK, map[string]any{"version": v}) // nothing new: a poll needs no document
-		return
-	}
+	// Single Get: version and document always pair (no Version-then-Get TOCTOU).
 	v, st, err := s.store.Get()
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if r.URL.Query().Get("since") == strconv.FormatInt(v, 10) {
+		writeJSON(w, http.StatusOK, map[string]any{"version": v}) // nothing new: a poll needs no document
 		return
 	}
 	st.normalizeWeek(s.now())
@@ -499,12 +511,8 @@ func (s *Server) loginHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	v := s.store.Version()
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version, "state_version": v,
-		"heap_mb": round2(float64(m.HeapAlloc) / (1 << 20)), "sys_mb": round2(float64(m.Sys) / (1 << 20)),
-		"goroutines": runtime.NumGoroutine()})
+	// Unauthenticated deploy liveness only: no heap/goroutine/state_version leak.
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version})
 }
 
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {

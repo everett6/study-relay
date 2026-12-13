@@ -165,4 +165,65 @@ describe("main.ts shell regression guards (source scan)", () => {
     expect(src).toContain("clearLocalSession");
     expect(src).toContain("mergeTasks(st.tasks, incoming, submitted, fetchedCourses)");
   });
+  it("restores the composed message and attachments when an ask turn throws (#523 #4)", () => {
+    expect(src).toContain("savedAttachments");
+    expect(src).toContain("input.value = typed");
+    expect(src).toContain("URL.createObjectURL(file)");
+  });
+  it("routes voice through the shared askInFlight mutex (#523 #5)", () => {
+    expect(src).toContain("while (askInFlight && active)");
+    expect(src).toContain("askInFlight = true;\n      let replies: Reply[];");
+  });
+  it("re-asks the offline conflict when its sheet is dismissed unsettled (#523 #6)", () => {
+    expect(src).toContain("let settled = false;");
+    expect(src).toContain("onClose: () => { if (!settled) offlineAsked = false; }");
+  });
+  it("marks tokenHintShown before opening login on sign-out so rAF render can't stack a duplicate (#523 #7)", () => {
+    const signOut = src.slice(src.indexOf('"Sign out"') - 600, src.indexOf('"Sign out"'));
+    expect(signOut).toContain("tokenHintShown = true;");
+    expect(signOut).toContain("sessionCleared = true;");
+    expect(signOut.indexOf("tokenHintShown = true;")).toBeLessThan(signOut.indexOf("openLoginSheet();"));
+    expect(src).toContain("if (sessionCleared) {");
+    expect(src).toContain("try { await store.load(); }");
+    expect(src).toContain('ok = store.status === "synced";');
+    expect(src).toContain("sessionCleared = false; // signed in + load()ed");
+  });
+  it("only accepts an inbox item after its Event prefill ask succeeds with a change (#523 #8)", () => {
+    expect(src).toContain("pendingInboxAcceptId = it.id");
+    expect(src).toContain('engine.setInboxStatus(pendingInboxId, "accepted")');
+    expect(src).toContain("const changed = replies.some((r) => r.tone === \"ok\")");
+    // the Event button itself must no longer accept eagerly (slice just its own handler)
+    const eventBtn = src.slice(src.indexOf('onclick: () => { const inp = document.getElementById("ask")'), src.indexOf('"Event")'));
+    expect(eventBtn).toContain("pendingInboxAcceptId = it.id");
+    expect(eventBtn).not.toContain("setInboxStatus");
+  });
+  it("keys worksheet fallbacks on loaded flags, not array length (#523 #12)", () => {
+    expect(src).toContain("wsFoldersLoaded");
+    expect(src).toContain("wsLoaded ? wsWorksheets");
+    expect(src).toContain("wsFoldersLoaded ? wsFolders");
+    expect(src).not.toContain("s.worksheets?.length ? s.worksheets : wsWorksheets");
+    expect(src).not.toContain("s.drive_folders?.length ? s.drive_folders : wsFolders");
+  });
+  it("passes a live state getter to the study graph sheet (#523 #10)", () => {
+    expect(src).toContain("state: () => store.state,");
+  });
+  it("downloads task worksheets by worksheetId when no item/url is pre-set (#523 #13)", () => {
+    expect(src).toContain("worksheetDownloadById");
+    expect(src).toContain("downloadWorksheetFile(worksheetId, \"pdf\"");
+    expect(src).toContain("else if (t.worksheet_id) void worksheetDownloadById(t.worksheet_id, t.title, t.download_url);");
+  });
+  it("lets touch drag-select engage past the movement threshold (#523 #16)", () => {
+    expect(src).not.toContain("if (isTouch && !ghostShown) return;");
+    expect(src).toContain("touch drag-select was dead");
+  });
+  it("surfaces an unreadable local copy in the chrome (#529 #1)", () => {
+    expect(src).toContain('id: "unreadable-banner"');
+    expect(src).toContain("renderUnreadableBanner()");
+    expect(src).toContain('(store.status as string) !== "unreadable"');
+    expect(src).toContain("Local copy unreadable.");
+    expect(src).toContain('role: "alert"');
+  });
+  it("keeps zero innerHTML in the shell", () => {
+    expect(src).not.toContain("innerHTML");
+  });
 });

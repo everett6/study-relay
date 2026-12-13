@@ -906,7 +906,7 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 		body = fmt.Sprintf("# %s, %s\n\n## Summary & Extracted Homework\n\n%s\n\n%s%s## Full Transcript\n\n%s\n",
 			class, now.Format("Mon Jan 2 2006, 3:04 PM"), sum, metaMd, nodesMd, in.Text)
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	s.drivePushMu.Lock()
 	// Recheck inside the push lock: a concurrent retry may have landed while
@@ -1085,11 +1085,19 @@ func toLinkedView(a LinkedAccount) linkedAccountView {
 }
 
 // mergeLinkedAccounts keeps server-side token hashes when the browser posts state back:
-// the browser only ever sees sanitised accounts (TokenHash stripped by sanitizeStateForClient, json:"token_hash,omitempty"), so an incoming
-// account with no hash inherits the stored one, and a revocation made on the server sticks.
+// the browser only ever sees sanitised accounts (TokenHash stripped by sanitizeStateForClient, json:"token_hash,omitempty"), so a
+// known account ALWAYS keeps the stored hash (an incoming non-empty hash is
+// never trusted — the browser cannot legitimately set one), an unknown
+// incoming account gets TokenHash blanked (it cannot mint a credential by
+// posting state back), and a revocation made on the server sticks.
 func mergeLinkedAccounts(incoming, current []LinkedAccount) []LinkedAccount {
 	if len(current) == 0 {
-		return incoming
+		out := make([]LinkedAccount, len(incoming))
+		for i, a := range incoming {
+			a.TokenHash = ""
+			out[i] = a
+		}
+		return out
 	}
 	if len(incoming) == 0 {
 		return current
@@ -1101,13 +1109,13 @@ func mergeLinkedAccounts(incoming, current []LinkedAccount) []LinkedAccount {
 	out := make([]LinkedAccount, 0, len(incoming))
 	for _, a := range incoming {
 		if cur, ok := byID[a.ID]; ok {
-			if a.TokenHash == "" {
-				a.TokenHash = cur.TokenHash
-			}
+			a.TokenHash = cur.TokenHash
 			if cur.Revoked {
 				a.Revoked = true
 			}
 			delete(byID, a.ID)
+		} else {
+			a.TokenHash = ""
 		}
 		out = append(out, a)
 	}
@@ -1974,7 +1982,7 @@ func (s *Server) classNotesAudioHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	folder := s.classNotesFolder(st, reqFolder)
-	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	s.drivePushMu.Lock()
 	rf, err := s.driveConfig().UploadFile(ctx, folder, name, audio, "")

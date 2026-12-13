@@ -134,6 +134,7 @@ type pdfWriter struct {
 	buf        *bytes.Buffer
 	objects    []pdfObject
 	pageCount  int
+	pages      [][]byte // completed per-page content streams, in order
 	yPos       float64
 	pageHeight float64
 	margin     float64
@@ -161,6 +162,14 @@ func newPDFWriter() *pdfWriter {
 }
 
 func (w *pdfWriter) startPage() {
+	// Flush the previous page's content stream so every page gets its
+	// own buffer (the first call flushes nothing / an empty buffer).
+	if w.pageCount > 0 {
+		cp := make([]byte, w.buf.Len())
+		copy(cp, w.buf.Bytes())
+		w.pages = append(w.pages, cp)
+		w.buf.Reset()
+	}
 	w.pageCount++
 	w.yPos = w.pageHeight - w.margin
 }
@@ -556,8 +565,20 @@ func buildFinalPDF(w *pdfWriter) []byte {
 
 	// Since we need multi-page support, let's build a proper structure
 
-	// Collect all page content streams
-	pageContents := [][]byte{w.buf.Bytes()}
+	// Collect all page content streams: completed pages flushed by
+	// startPage, plus the final in-progress page still in w.buf.
+	pageContents := make([][]byte, 0, len(w.pages)+1)
+	for _, p := range w.pages {
+		pageContents = append(pageContents, p)
+	}
+	{
+		cp := make([]byte, w.buf.Len())
+		copy(cp, w.buf.Bytes())
+		pageContents = append(pageContents, cp)
+	}
+	if len(pageContents) == 0 {
+		pageContents = [][]byte{{}}
+	}
 
 	// Object IDs
 	catalogID := 1

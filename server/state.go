@@ -330,7 +330,9 @@ type Rules struct {
 	// NoSchoolDates are one-off YYYY-MM-DD days without school (breaks, sick days).
 	NoSchoolDates []string `json:"no_school_dates,omitempty"`
 	// DailyStudyMin and DayCaps are the student's own study budget (minutes per day).
-	DailyStudyMin int            `json:"daily_study_min,omitempty"`
+	// DailyStudyMin is a pointer so an explicit 0 (TS `??` semantics) is
+	// distinguishable from unset (nil -> 150 default in studyCapGo).
+	DailyStudyMin *int           `json:"daily_study_min,omitempty"`
 	DayCaps       map[string]int `json:"day_caps,omitempty"`
 	// SkipGoalDates are goals the student removed from a given day.
 	SkipGoalDates map[string][]string `json:"skip_goal_dates,omitempty"`
@@ -721,7 +723,8 @@ func (s *State) block(id string) *Block {
 func (s *State) fillDefaults() {
 	d := DefaultState()
 	if s.Rules.SleepCutoff == "" {
-		s.Rules = d.Rules
+		// Preserve custom school/quiet/etc. fields; only fill the empty cutoff.
+		s.Rules.SleepCutoff = d.Rules.SleepCutoff
 	}
 	if len(s.Buckets) == 0 {
 		s.Buckets = d.Buckets

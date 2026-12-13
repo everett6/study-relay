@@ -180,13 +180,19 @@ export function buildDnrRules(
     return [];
   }
 
+  const customBlocklist = normalizeDomainList(settings.customBlocklist);
+  const customBlockedSet = new Set(customBlocklist);
+
+  // Custom domains are added FIRST so that, when the candidate list must be
+  // truncated to MAX_DYNAMIC_DNR_RULES, user-specified domains survive ahead
+  // of built-in distraction domains. Built-ins are only appended afterwards.
   const candidateBlocks = new Set<string>();
+  for (const d of customBlocklist) {
+    candidateBlocks.add(d);
+  }
   for (const d of DISTRACTION_DOMAINS) {
     const clean = normalizeDomainPattern(d);
     if (clean) candidateBlocks.add(clean);
-  }
-  for (const d of normalizeDomainList(settings.customBlocklist)) {
-    candidateBlocks.add(d);
   }
   if (settings.blockYouTubeAll) {
     candidateBlocks.add("youtube.com");
@@ -204,40 +210,83 @@ export function buildDnrRules(
   for (const d of normalizeDomainList(settings.ignoredDomains)) {
     exemptDomains.add(d);
   }
+  // NOTE (finding #2): bypasses deliberately do NOT contribute DNR `allow`
+  // rules. DNR dynamic rules are profile-global — an allow rule for a
+  // bypassed domain would exempt that domain for every window/tab,
+  // including non-incognito tabs that never granted a pass. Bypass
+  // enforcement therefore relies on the navigation handler
+  // (evaluateBlock + handleNavigationUrl), which is tab-scoped. Bypassed
+  // domains are still excluded from redirect rules below so a live pass is
+  // not fought by a redirect on the initial navigation.
+  const bypassDomains = new Set<string>();
   for (const b of bypasses) {
     if (b.expiresAtMs > nowMs) {
       const clean = normalizeDomainPattern(b.domain);
-      if (clean) exemptDomains.add(clean);
+      if (clean) bypassDomains.add(clean);
     }
   }
 
   const exemptList = Array.from(exemptDomains);
   const redirectDomains: string[] = [];
   for (const d of candidateBlocks) {
-    // Skip blocked domain if an exempt/allowlisted/bypassed domain covers it.
+    // Skip blocked domain if an exempt/allowlisted domain covers it.
     if (exemptList.some((exempt) => domainMatches(d, exempt))) {
+      continue;
+    }
+    // Skip (but do not allow-rule) bypassed domains: nav handler decides.
+    if (Array.from(bypassDomains).some((bypass) => domainMatches(d, bypass))) {
       continue;
     }
     redirectDomains.push(d);
   }
-  redirectDomains.sort();
+  // Custom domains first (priority on truncation), then the rest sorted for
+  // deterministic rule ids. Within each group the order is stable.
+  const customRedirects = redirectDomains.filter((d) => customBlockedSet.has(d)).sort();
+  const builtinRedirects = redirectDomains.filter((d) => !customBlockedSet.has(d)).sort();
+  const orderedRedirects = [...customRedirects, ...builtinRedirects];
 
+  // Only genuine exemptions (relay/allowlist/ignored) that narrow a blocked
+  // domain get priority-2 allow rules. Bypass domains intentionally do not.
   const allowSubdomains: string[] = [];
   for (const exempt of exemptList) {
-    if (redirectDomains.some((blocked) => blocked !== exempt && domainMatches(exempt, blocked))) {
+    if (orderedRedirects.some((blocked) => blocked !== exempt && domainMatches(exempt, blocked))) {
       allowSubdomains.push(exempt);
     }
   }
   allowSubdomains.sort();
 
-  const maxRedirects = Math.max(0, MAX_DYNAMIC_DNR_RULES - allowSubdomains.length);
-  redirectDomains.length = Math.min(redirectDomains.length, maxRedirects);
+  const shortsRuleCount = settings.blockYTShorts && !settings.blockYouTubeAll ? 1 : 0;
+  const maxRedirects = Math.max(0, MAX_DYNAMIC_DNR_RULES - allowSubdomains.length - shortsRuleCount);
+  orderedRedirects.length = Math.min(orderedRedirects.length, maxRedirects);
 
   const rules: DnrRule[] = [];
   let nextId = 1;
 
-  const customBlockedSet = new Set(normalizeDomainList(settings.customBlocklist));
-  for (const domain of redirectDomains) {
+  // YouTube Shorts gets its own regexFilter redirect rule (priority 3, above
+  // the domain redirects) so only /shorts/ paths are blocked when
+  // blockYouTubeAll is off. When blockYouTubeAll is on, the youtube.com
+  // domain redirect already covers Shorts.
+  if (settings.blockYTShorts && !settings.blockYouTubeAll) {
+    const ytExempt =
+      exemptList.some((exempt) => domainMatches("youtube.com", exempt)) ||
+      Array.from(bypassDomains).some((bypass) => domainMatches("youtube.com", bypass));
+    if (!ytExempt) {
+      rules.push({
+        id: nextId++,
+        priority: 3,
+        action: {
+          type: "redirect",
+          redirect: buildRedirectTarget(blockedPagePath, "youtube.com", "youtube_shorts"),
+        },
+        condition: {
+          regexFilter: "^https?://([^/]+\\.)?youtube\\.com/shorts(/.*)?$",
+          resourceTypes: ["main_frame", "sub_frame"],
+        },
+      });
+    }
+  }
+
+  for (const domain of orderedRedirects) {
     const reasonCode =
       domain === "youtube.com" || domain === "youtu.be"
         ? "youtube_all"
@@ -277,8 +326,8 @@ export function buildDnrRules(
   return rules;
 }
 
-function extractRuleDomain(urlFilter: string): string | null {
-  if (!urlFilter.startsWith("||") || !urlFilter.endsWith("^")) return null;
+function extractRuleDomain(urlFilter: string | undefined): string | null {
+  if (!urlFilter || !urlFilter.startsWith("||") || !urlFilter.endsWith("^")) return null;
   return urlFilter.slice(2, -1) || null;
 }
 
@@ -312,6 +361,11 @@ export function isDomainCoveredByDnr(
   }
   for (const rule of rules) {
     if (rule.action.type !== "redirect") continue;
+    if (rule.condition.regexFilter) {
+      // Shorts regex rule covers youtube.com/shorts only; the synthetic
+      // bare-domain URL used here has no /shorts path, so it never matches.
+      continue;
+    }
     const blockedDomain = extractRuleDomain(rule.condition.urlFilter);
     if (blockedDomain && domainMatches(clean, blockedDomain)) {
       return true;
@@ -320,9 +374,54 @@ export function isDomainCoveredByDnr(
   return false;
 }
 
+function sortedStrings(values: readonly string[] | undefined): string[] {
+  return values ? [...values].sort() : [];
+}
+
+interface NormalizedRule {
+  id: number;
+  priority: number;
+  actionType: string;
+  extensionPath: string;
+  redirectUrl: string;
+  urlFilter: string;
+  regexFilter: string;
+  resourceTypes: string[];
+  initiatorDomains: string[];
+  requestDomains: string[];
+}
+
+function normalizeRuleForCompare(rule: DnrRule): NormalizedRule {
+  const condition = (rule.condition ?? {}) as DnrRule["condition"] & Record<string, unknown>;
+  const action = (rule.action ?? {}) as DnrRule["action"] & Record<string, unknown>;
+  const redirect = (action.redirect ?? {}) as { extensionPath?: string; url?: string };
+  const strList = (v: unknown): string[] =>
+    Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").sort() : [];
+  return {
+    id: rule.id,
+    priority: typeof rule.priority === "number" ? rule.priority : 1,
+    actionType: typeof action.type === "string" ? action.type : "",
+    extensionPath: typeof redirect.extensionPath === "string" ? redirect.extensionPath : "",
+    redirectUrl: typeof redirect.url === "string" ? redirect.url : "",
+    urlFilter: typeof condition.urlFilter === "string" ? condition.urlFilter : "",
+    regexFilter: typeof condition.regexFilter === "string" ? condition.regexFilter : "",
+    resourceTypes: sortedStrings(condition.resourceTypes),
+    initiatorDomains: strList(condition.initiatorDomains),
+    requestDomains: strList(condition.requestDomains),
+  };
+}
+
+/**
+ * Semantic rule comparison: browsers may return dynamic rules with fields
+ * in a different order, extra defaults, or resourceTypes in a different
+ * order than we sent them. Compare normalized semantic fields instead of
+ * raw JSON so an unchanged rule set is not rewritten on every sync.
+ */
 function rulesEqual(a: readonly DnrRule[], b: readonly DnrRule[]): boolean {
   if (a.length !== b.length) return false;
-  return JSON.stringify(a) === JSON.stringify(b);
+  const normA = a.map(normalizeRuleForCompare).sort((x, y) => x.id - y.id);
+  const normB = b.map(normalizeRuleForCompare).sort((x, y) => x.id - y.id);
+  return JSON.stringify(normA) === JSON.stringify(normB);
 }
 
 /**

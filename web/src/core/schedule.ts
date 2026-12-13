@@ -287,7 +287,7 @@ export function splitChunks(minutes: number, block: number, minBlock: number): n
   const out: number[] = Array(Math.floor(minutes / block)).fill(block);
   const rem = minutes % block;
   if (!rem) return out;
-  if (!out.length) return [Math.max(rem, minBlock)];
+  if (!out.length) return [rem]; // never inflate: a 5-19m piece stays 5-19m (callers drop slivers explicitly)
   if (rem >= minBlock) { out.push(rem); return out; }
   if (rem <= 10) { out[out.length - 1] += rem; return out; } // a few extra minutes on the last block
   // otherwise spread evenly (in 5-minute steps) so no block exceeds the block length or is a sliver
@@ -494,7 +494,7 @@ export function plan(state: State, now: Date,
     const dow = isoDow(days[i]);
     for (const hb of r.habits ?? []) {
       const on = hb.days?.length ? hb.days.includes(dow) : !(r.rest_days ?? []).includes(dow);
-      if (!on || hb.minutes < 5 || skipped(r, key, hb.id) || kept.some((b) => b.habit === hb.id && b.date === key && b.status !== "missed")) continue;
+      if (!on || hb.minutes < 5 || skipped(r, key, hb.id) || (hb.bucket ? skipped(r, key, hb.bucket) : false) || kept.some((b) => b.habit === hb.id && b.date === key && b.status !== "missed")) continue;
       const hbGoalDays = hb.bucket ? r.goal_days?.[hb.bucket] : undefined;
       if (hbGoalDays?.length && !hbGoalDays.includes(dow)) continue;
       const fixedStart = hb.start && /^\d{2}:\d{2}$/.test(hb.start) ? pool.takeAt(key, parseLocal(`${key}T${hb.start}`), hb.minutes) : null;
@@ -960,6 +960,7 @@ export function validateBlock(r: Rules, events: CalEvent[], start: string, end: 
   events = events.filter((e) => !e.deleted_at);
   const s = parseLocal(start), e = parseLocal(end);
   if (e <= s || fmtDate(s) !== fmtDate(e)) return "block must start and end on the same day";
+  if ((r.rest_days ?? []).includes(isoDow(s))) return "rest day: no study is planned that day (remove the rest day to place a block)";
   const [ws, we] = studyWindow(r, s);
   if (s < ws || e > we) return "outside study hours (school or sleep cutoff)";
   for (const f of fixedSpans(r, s, events)) if (!isHiddenHold(f) && s < f.e && e > f.s) return `overlaps protected block: ${f.title}`;

@@ -356,6 +356,14 @@ export function openExtensionSheet(deps: ExtensionSheetDeps): void {
     initialConfig.updated_at ? `Last synced: ${initialConfig.updated_at}` : "Synced automatically with your extensions");
 
   const saveBtn = h("button", { type: "submit", class: "btn primary" }, "Save Focus Rules") as HTMLButtonElement;
+  const refreshBtn = h("button", { type: "button", class: "btn ghost sm ext-refresh-btn" }, "Refresh") as HTMLButtonElement;
+  let formDirty = false;
+  let loadSeq = 0;
+  const markDirty = () => { formDirty = true; };
+  for (const el of [modeSelect, shortsCheck, ytAllCheck, blocklistInput, allowlistInput]) {
+    el.addEventListener("input", markDirty);
+    el.addEventListener("change", markDirty);
+  }
 
   const applyConfigToForm = (cfg: BrowserFocusConfig) => {
     const norm = normalizeConfig(cfg);
@@ -416,23 +424,29 @@ export function openExtensionSheet(deps: ExtensionSheetDeps): void {
   };
 
   const loadBrowserUsage = async () => {
+    const seq = ++loadSeq;
+    refreshBtn.disabled = true;
     statusBanner.className = "ext-status muted small";
     statusBanner.textContent = "Loading browser focus insights…";
     try {
       const res = await deps.api<BrowserUsageGetResponse>("/api/usage/browser");
+      if (seq !== loadSeq) return;
       const usage = res?.usage ?? deps.state?.browser_usage;
       const insights = res?.insights
         ? normalizeInsights(res.insights)
         : computeLocalBrowserInsights(usage);
-      if (usage?.config) applyConfigToForm(usage.config);
+      if (usage?.config && !formDirty) applyConfigToForm(usage.config);
       renderDashboard(insights);
       statusBanner.className = "ext-status ok small";
       statusBanner.textContent = "Domain-only privacy: only hostnames & daily seconds are stored — never full URLs or page content.";
     } catch {
+      if (seq !== loadSeq) return;
       const fallback = computeLocalBrowserInsights(deps.state?.browser_usage);
       renderDashboard(fallback);
       statusBanner.className = "ext-status warn small";
       statusBanner.textContent = "Relay offline or unreachable — showing cached insights. Connect to sync rules across browsers.";
+    } finally {
+      if (seq === loadSeq) refreshBtn.disabled = false;
     }
   };
 
@@ -453,6 +467,7 @@ export function openExtensionSheet(deps: ExtensionSheetDeps): void {
         const res = await deps.api<BrowserUsagePostResponse>("/api/usage/browser", { config });
         if (res?.config) applyConfigToForm(res.config);
         else applyConfigToForm(config);
+        formDirty = false;
         if (res?.insights) renderDashboard(normalizeInsights(res.insights));
         deps.toast("Focus rules saved and synced to your extensions.", "ok");
         deps.onSaved?.();
@@ -567,11 +582,12 @@ export function openExtensionSheet(deps: ExtensionSheetDeps): void {
   const body = h("div", { class: "ext-sheet stack" },
     h("div", { class: "ext-top-row" },
       statusBanner,
-      h("button", { type: "button", class: "btn ghost sm", onclick: () => void loadBrowserUsage() }, "Refresh")),
+      refreshBtn),
     dashboardHost,
     rulesForm,
     installSection);
 
+  refreshBtn.onclick = () => void loadBrowserUsage();
   deps.sheet("Focus Extension & Website Insights", body, { wide: true, className: "ext-modal" });
   void loadBrowserUsage();
 }

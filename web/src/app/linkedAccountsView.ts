@@ -31,7 +31,7 @@ export interface LinkedAccountDraft {
 
 export type LinkedAccountsResponse =
   | { supported: true; accounts: LinkedAccount[] }
-  | { supported: false; accounts: [] };
+  | { supported: false; accounts: []; error?: string };
 
 type ApiFn = <T = unknown>(path: string, body?: unknown) => Promise<T>;
 type DeleteFn = (path: string) => Promise<unknown>;
@@ -131,12 +131,19 @@ async function defaultDelete(path: string): Promise<unknown> {
   return j;
 }
 
-/** GET /api/linked/accounts; reports supported:false when the relay doesn't have the endpoint yet. */
+/** True when an error means the relay has no linked-accounts endpoint (404/405/501 or an explicit not-supported message). */
+export function isUnsupportedLinkedAccountsError(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e ?? "");
+  return /\b404\b|\b405\b|\b501\b|not (?:found|supported)|unsupported|no route|unknown (?:api )?route/i.test(msg);
+}
+
+/** GET /api/linked/accounts; 404/unsupported -> supported:false (no error), transient failures -> supported:false+error (retryable). */
 export async function fetchLinkedAccounts(apiFn: ApiFn = api): Promise<LinkedAccountsResponse> {
   try {
     return { supported: true, accounts: normalizeLinkedAccounts(await apiFn("/api/linked/accounts")) };
-  } catch {
-    return { supported: false, accounts: [] };
+  } catch (e) {
+    if (isUnsupportedLinkedAccountsError(e)) return { supported: false, accounts: [] };
+    return { supported: false, accounts: [], error: e instanceof Error ? e.message : String(e ?? "offline") };
   }
 }
 
@@ -193,6 +200,8 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
   const inviteOut = h("input", {
     class: "linked-account-invite-url", readonly: true, hidden: true, "aria-label": "Invite link",
   }) as HTMLInputElement;
+  const clearInvite = () => { inviteOut.value = ""; inviteOut.hidden = true; };
+  const retryBtn = h("button", { type: "button", class: "btn ghost sm linked-account-retry-btn", hidden: true }, "Retry") as HTMLButtonElement;
 
   const copyInvite = async (token: string) => {
     const url = linkedInviteUrl(token, origin);
@@ -228,6 +237,7 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
           revokeBtn.disabled = true;
           try {
             await revokeLinkedAccount(a.id, deleteFn);
+            clearInvite();
             toast(`${a.label}'s link was revoked.`, "ok");
             await refresh();
           } catch (e) {
@@ -247,10 +257,18 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
   };
 
   const refresh = async () => {
+    clearInvite();
+    retryBtn.hidden = true;
     const res = await fetchLinkedAccounts(apiFn);
     if (!res.supported) {
-      status.textContent = "Linked contributor accounts aren't on this relay yet — the classic parent link below still works.";
-      createBtn.disabled = true;
+      if (!res.error) {
+        status.textContent = "Linked contributor accounts aren't on this relay yet — the classic parent link below still works.";
+        createBtn.disabled = true;
+      } else {
+        status.textContent = `Couldn't check linked accounts (${res.error ?? "offline"}). Check your connection and try again.`;
+        createBtn.disabled = true;
+        retryBtn.hidden = false;
+      }
       render([]);
       return;
     }
@@ -260,6 +278,7 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
       : "No linked accounts yet. Make one for Mom, Dad, a tutor, …";
     render(res.accounts);
   };
+  retryBtn.onclick = () => void refresh();
 
   createBtn.onclick = async () => {
     const draft: LinkedAccountDraft = {
@@ -288,6 +307,7 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
   return h("div", { class: "stack tight linked-accounts-section" },
     h("h3", null, "Linked contributor accounts"),
     status,
+    retryBtn,
     h("div", { class: "row wrap linked-account-create-row" }, labelInput, createBtn),
     h("div", { class: "stack tight linked-account-permissions-row" },
       h("label", { class: "check-line" }, tasksBox, " Can add tasks"),

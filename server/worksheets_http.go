@@ -128,6 +128,9 @@ type preRenderedWorksheet struct {
 	primary                string
 	hasPDF, hasMD, hasHTML bool
 	sizes                  map[string]int64
+	baseUpdatedAt          string // existing worksheet's UpdatedAt at preview time ("" = new)
+	existedAtPreview       bool
+	backup                 map[string][]byte // prior vault bytes per ext, for restore on abort
 }
 
 // createOrUpdateWorksheet is the shared create/update path for HTTP and MCP.
@@ -146,9 +149,13 @@ func (s *Server) createOrUpdateWorksheet(ctx context.Context, in CreateWorksheet
 	// Update from these precomputed results.
 	{
 		preview := Worksheet{Title: title, Course: in.Course, Track: in.Track, Subtitle: in.Subtitle, Format: in.Format, Content: in.Content, Problems: in.Problems}
+		var baseUpdatedAt string
+		var existedAtPreview bool
 		if isUpdate && in.ID != "" {
 			if _, cur, gerr := s.store.Get(); gerr == nil {
 				if ew := worksheetByID(cur, in.ID); ew != nil {
+					existedAtPreview = true
+					baseUpdatedAt = ew.UpdatedAt
 					preview.HasPDF, preview.HasMD, preview.HasHTML = ew.HasPDF, ew.HasMD, ew.HasHTML
 					preview.LocalExt = ew.LocalExt
 					preview.MimeType = ew.MimeType
@@ -170,18 +177,32 @@ func (s *Server) createOrUpdateWorksheet(ctx context.Context, in CreateWorksheet
 		}
 		files, primary, hasPDF, hasMD, hasHTML := renderWorksheetFiles(&preview)
 		if len(files) > 0 {
+			// Back up prior vault bytes (existing worksheets) for restore.
+			backup := map[string][]byte{}
+			if existedAtPreview {
+				if v, verr := s.worksheetVault(); verr == nil {
+					for _, f := range files {
+						if old, rerr := v.ReadFile(preview.ID, f.ext); rerr == nil {
+							backup[f.ext] = old
+						}
+					}
+				}
+			}
 			sizes, werr := s.writeWorksheetFiles(preview.ID, files)
 			if werr != nil {
 				return nil, werr
 			}
 			// Stash for the locked merge below via closure variables.
-			preRendered = &preRenderedWorksheet{id: preview.ID, primary: primary, hasPDF: hasPDF, hasMD: hasMD, hasHTML: hasHTML, sizes: sizes}
+			preRendered = &preRenderedWorksheet{id: preview.ID, primary: primary, hasPDF: hasPDF, hasMD: hasMD, hasHTML: hasHTML, sizes: sizes, baseUpdatedAt: baseUpdatedAt, existedAtPreview: existedAtPreview, backup: backup}
 		}
 	}
 	_, _, err := s.store.Update(func(st *State) error {
 		var w *Worksheet
 		if isUpdate && in.ID != "" {
 			w = worksheetByID(st, in.ID)
+		}
+		if preRendered != nil && preRendered.existedAtPreview && w != nil && w.UpdatedAt != preRendered.baseUpdatedAt {
+			return errNoChange // changed since preview: discard stale pre-render
 		}
 		created = w == nil
 		if created {
@@ -249,7 +270,92 @@ func (s *Server) createOrUpdateWorksheet(ctx context.Context, in CreateWorksheet
 		}
 		return nil
 	})
-	if err != nil {
+	if err == errNoChange {
+		// Stale pre-render: restore prior vault bytes, then retry once
+		// without pre-rendered files so the merge re-renders under lock.
+		if preRendered != nil {
+			if v, verr := s.worksheetVault(); verr == nil {
+				if preRendered.existedAtPreview {
+					for ext, data := range preRendered.backup {
+						_, _, _ = v.WriteFile(preRendered.id, ext, data)
+					}
+					// Written exts with no prior bytes: remove orphans.
+					for ext := range preRendered.sizes {
+						if _, ok := preRendered.backup[ext]; !ok {
+							_ = v.Delete(preRendered.id, ext)
+						}
+					}
+				} else {
+					_ = v.DeleteAll(preRendered.id)
+				}
+			}
+		}
+		preRendered = nil
+		in2 := in
+		// One retry: clear the flag by recursing with a fresh preview is
+		// complex; instead re-run the merge path via a second Update that
+		// renders under lock (renderWorksheetLocked fallback).
+		_, _, err = s.store.Update(func(st *State) error {
+			w := worksheetByID(st, in2.ID)
+			if w == nil {
+				return fmt.Errorf("worksheet %s not found", in2.ID)
+			}
+			w.Title = title
+			if in2.Course != "" {
+				w.Course = in2.Course
+			}
+			if in2.Track != "" {
+				w.Track = in2.Track
+			}
+			if in2.Subtitle != "" {
+				w.Subtitle = in2.Subtitle
+			}
+			if in2.Format != "" {
+				w.Format = in2.Format
+			}
+			if in2.Content != "" {
+				w.Content = in2.Content
+			}
+			if in2.Problems != nil {
+				w.Problems = in2.Problems
+			}
+			if in2.Content != "" || in2.Problems != nil {
+				w.MimeType, w.LocalExt = "", ""
+			}
+			if push {
+				w.SyncStatus = "pending_upload"
+			} else {
+				w.SyncStatus = "local"
+			}
+			w.UpdatedAt = s.now().Format(localLayout)
+			if _, _, rerr := s.renderWorksheetLocked(w); rerr != nil {
+				return rerr
+			}
+			id = w.ID
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		// Clean up orphaned vault files from the failed merge.
+		if preRendered != nil {
+			if v, verr := s.worksheetVault(); verr == nil {
+				if preRendered.existedAtPreview {
+					for ext, data := range preRendered.backup {
+						_, _, _ = v.WriteFile(preRendered.id, ext, data)
+					}
+					// Written exts with no prior bytes: remove orphans.
+					for ext := range preRendered.sizes {
+						if _, ok := preRendered.backup[ext]; !ok {
+							_ = v.Delete(preRendered.id, ext)
+						}
+					}
+				} else {
+					_ = v.DeleteAll(preRendered.id)
+				}
+			}
+		}
 		return nil, err
 	}
 	if push && s.driveConfig().Status().Write {
@@ -348,6 +454,11 @@ func (s *Server) uploadWorksheetHTTP(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
+		if id == "" {
+			if v, verr := s.worksheetVault(); verr == nil {
+				_ = v.DeleteAll(vaultID) // orphan cleanup on failed create
+			}
+		}
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -517,11 +628,12 @@ func (s *Server) seedWorksheetsHTTP(w http.ResponseWriter, r *http.Request) {
 				if strings.Contains(val, ".") {
 					fname = val
 				}
-				if worksheetByDriveName(st, fname) != nil {
+				if worksheetByDriveName(st, fname) != nil || worksheetByID(st, "ws-"+sanitizeKey(key+"-"+fname)) != nil {
 					return
 				}
+				seedID := "ws-" + s.newID()
 				st.Worksheets = append(st.Worksheets, Worksheet{
-					ID: "ws-" + sanitizeKey(key+"-"+fname), Title: titleFromName(fname), Track: key,
+					ID: seedID, Title: titleFromName(fname), Track: key,
 					DriveFolderID: fid, DriveFilename: fname,
 					SyncStatus: "drive_only", Format: strings.TrimPrefix(filepath.Ext(fname), "."),
 					CreatedAt: now, UpdatedAt: now,

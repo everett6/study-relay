@@ -664,11 +664,11 @@ func TestRcloneDownloadFile(t *testing.T) {
 	}
 
 	script := fmt.Sprintf(`#!/bin/sh
-# Args: copyto --drive-root-folder-id FOLDERID --drive-export-formats pdf --config CONF SRC DST
-if [ "$1" = "copyto" ] && [ "$2" = "--drive-root-folder-id" ]; then
-	# $3 = folderID, $4 = --drive-export-formats, $5 = pdf, $6 = --config, $7 = conf, $8 = src, $9 = dst
-	# Copy the test file to destination
-	cp %s "$9"
+# Args: copyto --max-size 25M --drive-root-folder-id FOLDERID --drive-export-formats pdf --config CONF SRC DST
+if [ "$1" = "copyto" ]; then
+	# Destination is the last argument regardless of flag count.
+	for last; do :; done
+	cp %s "$last"
 	exit 0
 fi
 exit 1
@@ -1187,9 +1187,15 @@ func TestDownloadFileInFolderDispatchRclone(t *testing.T) {
 	}
 
 	script := fmt.Sprintf(`#!/bin/sh
-if [ "$1" = "copyto" ] && [ "$2" = "--drive-root-folder-id" ]; then
-	# $3 = folderID, $4 = --drive-export-formats, $5 = pdf, $6 = --config, $7 = conf, $8 = src, $9 = dst
-	cp %s "$9"
+if [ "$1" = "lsjson" ]; then
+	cat <<'EOF'
+{"ID":"file1abcdefgh","Name":"test.pdf","MimeType":"application/pdf","ModTime":"2024-01-01T12:00:00.000Z","Hashes":{"MD5":"abc"},"Size":22,"IsDir":false}
+EOF
+	exit 0
+fi
+if [ "$1" = "copyto" ]; then
+	for last; do :; done
+	cp %s "$last"
 	exit 0
 fi
 exit 1
@@ -1324,5 +1330,108 @@ func TestDownloadFileFallbackPublic(t *testing.T) {
 	}
 	if string(data) != "Public PDF content" {
 		t.Errorf("unexpected content: %s", string(data))
+	}
+}
+
+// TestListFolderPaginationCap tests that ListFolder errors after 100 pages
+// instead of following nextPageToken forever.
+func TestListFolderPaginationCap(t *testing.T) {
+	calls := 0
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		// Always claim another page exists.
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"nextPageToken": fmt.Sprintf("tok%d", calls),
+			"files": []map[string]interface{}{
+				{"id": "fileabcdefgh", "name": "a.pdf", "mimeType": "application/pdf",
+					"modifiedTime": "2024-01-01T12:00:00.000Z", "size": "1",
+					"parents": []string{"folder1abcdefgh"}},
+			},
+		})
+	}))
+	defer ts.Close()
+
+	client := ts.Client()
+	client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	c := &Config{AccessToken: "test-token", APIBase: ts.URL, HTTPClient: client}
+
+	_, err := c.ListFolder(context.Background(), "folder1abcdefgh")
+	if err == nil {
+		t.Fatal("expected pagination cap error, got nil")
+	}
+	if !strings.Contains(err.Error(), "100 page cap") {
+		t.Errorf("expected 100-page cap error, got: %v", err)
+	}
+	if calls > 100 {
+		t.Errorf("server called %d times, want <= 100", calls)
+	}
+}
+
+// TestRcloneDownloadMaxSizeArg tests that DownloadFileRclone passes
+// --max-size 25M to copyto and rejects an oversize file via the lsjson
+// pre-check before copyto runs.
+func TestRcloneDownloadMaxSizeArg(t *testing.T) {
+	tmpDir := t.TempDir()
+	rclonePath := filepath.Join(tmpDir, "rclone")
+	argsLog := filepath.Join(tmpDir, "args.txt")
+
+	script := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %s
+if [ "$1" = "lsjson" ]; then
+	cat <<'EOF'
+{"ID":"bigfileabcdefgh","Name":"test.pdf","MimeType":"application/pdf","ModTime":"2024-01-01T12:00:00.000Z","Hashes":{"MD5":"abc"},"Size":31457280,"IsDir":false}
+EOF
+	exit 0
+fi
+exit 1
+`, argsLog)
+	if err := os.WriteFile(rclonePath, []byte(script), 0755); err != nil {
+		t.Fatalf("write fake rclone: %v", err)
+	}
+	confPath := filepath.Join(tmpDir, "rclone.conf")
+	if err := os.WriteFile(confPath, []byte("[remote]\ntype = drive\n"), 0644); err != nil {
+		t.Fatalf("write rclone.conf: %v", err)
+	}
+	c := &Config{RcloneBin: rclonePath, RcloneConf: confPath, RcloneRemote: "remote"}
+
+	_, err := c.DownloadFileRclone(context.Background(), "folder1abcdefgh", "test.pdf", "bigfileabcdefgh")
+	if err == nil || !strings.Contains(err.Error(), "25 MB") {
+		t.Fatalf("expected 25 MB pre-check error, got: %v", err)
+	}
+	logged, _ := os.ReadFile(argsLog)
+	if strings.Contains(string(logged), "copyto") {
+		t.Errorf("copyto must not run for oversize file; rclone calls:\n%s", logged)
+	}
+
+	// Small file: pre-check passes, copyto receives --max-size 25M.
+	smallScript := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %s
+if [ "$1" = "lsjson" ]; then
+	cat <<'EOF'
+{"ID":"smallfileabcdefgh","Name":"test.pdf","MimeType":"application/pdf","ModTime":"2024-01-01T12:00:00.000Z","Hashes":{"MD5":"abc"},"Size":10,"IsDir":false}
+EOF
+	exit 0
+fi
+if [ "$1" = "copyto" ]; then
+	for last; do :; done
+	printf 'small-data' > "$last"
+	exit 0
+fi
+exit 1
+`, argsLog)
+	if err := os.WriteFile(rclonePath, []byte(smallScript), 0755); err != nil {
+		t.Fatalf("rewrite fake rclone: %v", err)
+	}
+	data, err := c.DownloadFileRclone(context.Background(), "folder1abcdefgh", "test.pdf", "smallfileabcdefgh")
+	if err != nil {
+		t.Fatalf("DownloadFileRclone small: %v", err)
+	}
+	if string(data) != "small-data" {
+		t.Errorf("data = %q, want small-data", data)
+	}
+	logged, _ = os.ReadFile(argsLog)
+	if !strings.Contains(string(logged), "copyto --max-size 25M") {
+		t.Errorf("expected --max-size 25M on copyto; rclone calls:\n%s", logged)
 	}
 }

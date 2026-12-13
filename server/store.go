@@ -142,11 +142,18 @@ func (s *Store) Get() (int64, *State, error) {
 }
 
 // Version returns only the version number, without parsing the document.
-func (s *Store) Version() (v int64) {
+func (s *Store) Version() (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = s.db.QueryRow("SELECT version FROM state WHERE id = 1").Scan(&v)
-	return v
+	var v int64
+	err := s.db.QueryRow("SELECT version FROM state WHERE id = 1").Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return v, nil
 }
 
 func (s *Store) getLocked() (int64, *State, error) {
@@ -343,7 +350,9 @@ func (s *Store) BackupOnce(dir string, now time.Time) error {
 
 // checkSQLiteIntegrity opens path read-only and runs PRAGMA integrity_check.
 func checkSQLiteIntegrity(path string) error {
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	// Escape ?/# in the path so they cannot break out of the file: URL.
+	escaped := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path)
+	db, err := sql.Open("sqlite", "file:"+escaped+"?mode=ro")
 	if err != nil {
 		return err
 	}

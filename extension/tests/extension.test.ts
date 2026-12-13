@@ -964,7 +964,10 @@ function createMockExtensionHarness(initialTabs: ExtensionTab[] = [], options: {
 
   async function dispatchMessage<T = unknown>(
     msg: unknown,
-    sender: ExtensionMessageSender = {}
+    sender: ExtensionMessageSender = {
+      id: "test-id",
+      url: "chrome-extension://test-id/popup/popup.html",
+    }
   ): Promise<{ syncReturn: boolean | void; response: T }> {
     let syncReturn: boolean | void = undefined;
     const response = await new Promise<T>((resolve) => {
@@ -1236,14 +1239,14 @@ describe("background worker message & tab lifecycle", () => {
     } as unknown as ExtensionTab;
     const { response: incogAdd } = await harness.dispatchMessage<{ ok: boolean; error?: string }>(
       { type: "ADD_TASK", payload: { title: "Secret HW" } },
-      { tab: incogTab }
+      { id: "test-id", url: "chrome-extension://test-id/blocked/blocked.html", tab: incogTab }
     );
     expect(incogAdd.ok).toBe(false);
     expect(incogAdd.error).toContain("private windows");
 
     const { response: incogTimer } = await harness.dispatchMessage<{ ok: boolean }>(
       { type: "CONTROL_TIMER", payload: { action: "pause" } },
-      { tab: incogTab }
+      { id: "test-id", url: "chrome-extension://test-id/blocked/blocked.html", tab: incogTab }
     );
     expect(incogTimer.ok).toBe(false);
 
@@ -1251,7 +1254,7 @@ describe("background worker message & tab lifecycle", () => {
       ok: boolean;
       title: string;
       url: string;
-    }>({ type: "GET_ACTIVE_TAB" }, { tab: incogTab });
+    }>({ type: "GET_ACTIVE_TAB" }, { id: "test-id", url: "chrome-extension://test-id/blocked/blocked.html", tab: incogTab });
     expect(incogTabInfo.ok).toBe(true);
     expect(incogTabInfo.title).toBe("");
     expect(incogTabInfo.url).toBe("");
@@ -1320,7 +1323,7 @@ describe("background worker message & tab lifecycle", () => {
       lastBlockedDomain: string | null;
       incognitoTab?: boolean;
       settings: ExtensionSettings;
-    }>({ type: "GET_STATE" }, { tab: incogDnrTab });
+    }>({ type: "GET_STATE" }, { id: "test-id", url: "chrome-extension://test-id/blocked/blocked.html", tab: incogDnrTab });
     expect(incogState.activeTabDomain).toBeNull();
     expect(incogState.lastBlockedDomain).toBeNull();
     expect(incogState.incognitoTab).toBe(true);
@@ -1336,7 +1339,7 @@ describe("background worker message & tab lifecycle", () => {
         minutes: 5,
         reason: "incognito study lookup",
       },
-      { tab: incogDnrTab }
+      { id: "test-id", url: "chrome-extension://test-id/blocked/blocked.html", tab: incogDnrTab }
     );
     expect(dnrBypassReject.ok).toBe(false);
     expect(dnrBypassReject.error).toContain("private windows");
@@ -1364,7 +1367,7 @@ describe("background worker message & tab lifecycle", () => {
         minutes: 5,
         reason: "incognito study article",
       },
-      { tab: incogStrictTab }
+      { id: "test-id", url: "chrome-extension://test-id/blocked/blocked.html", tab: incogStrictTab }
     );
     expect(incogBypass.ok).toBe(true);
     expect(incogBypass.activeBypasses).toEqual([]);
@@ -1540,7 +1543,7 @@ describe("background worker message & tab lifecycle", () => {
         minutes: 5,
         reason: "incognito study article",
       },
-      { tab: incogTab }
+      { id: "test-id", url: "chrome-extension://test-id/blocked/blocked.html", tab: incogTab }
     );
     expect(granted.ok).toBe(true);
     // Persisted to session storage only — never local storage / pending sync.
@@ -1598,7 +1601,9 @@ describe("background worker message & tab lifecycle", () => {
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as typeof fetch;
 
-    const harness = createMockExtensionHarness();
+    const harness = createMockExtensionHarness([
+      { id: 71, active: true, url: "https://example.com/study", incognito: false },
+    ]);
     // Simulate local browser clock ahead of server clock with clean config (configDirty=false).
     harness.store.set("sf_config_dirty", false);
     harness.store.set("sf_config_updated_at", "2026-12-06T23:59:59Z");
@@ -1661,5 +1666,112 @@ describe("dom timer helpers", () => {
       nowMs
     );
     expect(formatted).toBe("Timer 02:05 · Problem #2 (04:12)");
+  });
+
+  it("rejects token theft and mutation from non-own-page senders (#1/#4)", async () => {
+    const harness = createMockExtensionHarness([
+      { id: 81, active: true, url: "https://example.com/", incognito: false },
+    ]);
+    harness.store.set("sf_settings", {
+      relayUrl: "http://127.0.0.1:8787",
+      relayToken: "super-secret-token",
+    });
+    // Anonymous sender with includeToken flag must NOT receive the token.
+    const anon = await harness.dispatchMessage<{ ok: boolean; settings?: ExtensionSettings }>(
+      { type: "GET_STATE", includeToken: true },
+      {}
+    );
+    expect(anon.response.ok).toBe(false);
+    // Content-script sender (tab + web url, even spoofed id) must NOT mutate.
+    const contentScript = await harness.dispatchMessage<{ ok: boolean }>(
+      { type: "UPDATE_SETTINGS", patch: { relayToken: "pwned" } },
+      {
+        id: "test-id",
+        url: "https://evil.example/page",
+        tab: { id: 81, url: "https://evil.example/page", incognito: false } as ExtensionTab,
+      }
+    );
+    expect(contentScript.response.ok).toBe(false);
+    // TEST_CONNECTION from anonymous sender is rejected (no proxy abuse).
+    const anonTest = await harness.dispatchMessage<{ ok: boolean }>(
+      { type: "TEST_CONNECTION", relayUrl: "http://127.0.0.1:8787", relayToken: "x" },
+      {}
+    );
+    expect(anonTest.response.ok).toBe(false);
+    expect((harness.store.get("sf_settings") as { relayToken?: string }).relayToken).toBe(
+      "super-secret-token"
+    );
+  });
+
+  it("uses distinct per-date idempotency keys that persist across retry (#556 BUG:1)", async () => {
+    const seenKeys: string[] = [];
+    let failFirstSync = true;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/usage/browser")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        seenKeys.push(String(body.idempotency_key ?? ""));
+        if (failFirstSync) return new Response(JSON.stringify({ error: "boom" }), { status: 500 });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith("/api/extension/status")) {
+        return new Response(JSON.stringify(makeRelay(true)), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const harness = createMockExtensionHarness([
+      { id: 91, active: true, url: "https://example.com/", incognito: false },
+    ]);
+    const mkDelta = (date: string) => ({
+      date,
+      deltas: { "example.com": { seconds: 60, visits: 1 } },
+      hourly_study_sec: {},
+      hourly_dist_sec: {},
+      blocked_attempts: 0,
+      bypasses: 0,
+      bypass_logs: [],
+    });
+    harness.store.set("sf_settings", {
+      relayUrl: "http://127.0.0.1:8787",
+      relayToken: "tok",
+      mode: "always",
+    });
+    harness.store.set("sf_pending_deltas", {
+      "2026-12-05": mkDelta("2026-12-05"),
+      "2026-12-06": mkDelta("2026-12-06"),
+    });
+    harness.store.set("sf_pending_sync_idempotency_key", "batch-1");
+
+    await harness.dispatchMessage({ type: "SYNC_NOW" }); // fails on date 1
+    const firstKeys = [...seenKeys];
+    failFirstSync = false;
+    seenKeys.length = 0;
+    await harness.dispatchMessage({ type: "SYNC_NOW" }); // retry succeeds
+
+    // Retry reuses the SAME per-date keys (persisted batch key + date suffix).
+    expect(firstKeys).toEqual(["batch-1:2026-12-05"]);
+    expect(seenKeys).toEqual(["batch-1:2026-12-05", "batch-1:2026-12-06"]);
+    expect(new Set(seenKeys).size).toBe(2);
+  });
+
+  it("fails closed when own extension id is unresolvable (#556 RISK:3)", async () => {
+    const harness = createMockExtensionHarness([
+      { id: 95, active: true, url: "https://example.com/", incognito: false },
+    ]);
+    // Break getURL so ownExtensionId cannot resolve an id.
+    (harness.api.runtime as { getURL: (p: string) => string }).getURL = () => {
+      throw new Error("no runtime");
+    };
+    const foreign = await harness.dispatchMessage<{ ok: boolean }>(
+      { type: "GET_STATE", includeToken: true },
+      { id: "other-ext", url: "chrome-extension://other-ext/popup/popup.html" }
+    );
+    expect(foreign.response.ok).toBe(false);
+    const mut = await harness.dispatchMessage<{ ok: boolean }>(
+      { type: "UPDATE_SETTINGS", patch: { relayToken: "pwned" } },
+      { id: "other-ext", url: "chrome-extension://other-ext/popup/popup.html" }
+    );
+    expect(mut.response.ok).toBe(false);
   });
 });

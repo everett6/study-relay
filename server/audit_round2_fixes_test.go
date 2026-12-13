@@ -16,7 +16,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 
@@ -561,5 +563,465 @@ func TestAuditParentAndLinkedLimitersIndependent(t *testing.T) {
 		return r
 	}()) {
 		t.Fatal("parentGate locked out by linked failures (limiters cross-wired?)")
+	}
+}
+
+// --- Audit #527 (round-3) regressions owned by imp-srv-core ---
+
+func TestAudit527ReplanSkipsDeletedAndPiano(t *testing.T) {
+	now := time.Date(2026, 11, 19, 15, 0, 0, 0, la)
+	st := DefaultState()
+	st.Tasks = []Task{
+		{ID: "gone", Title: "Deleted homework", EstMinutes: 60, Status: "open", DeletedAt: 1},
+		{ID: "piano1", Course: "Piano", Title: "Piano practice", EstMinutes: 60, Status: "open"},
+		{ID: "real", Title: "Real homework", EstMinutes: 45, Status: "open"},
+	}
+	st.Blocks = []Block{
+		{ID: "del1", Date: "2026-11-19", Start: "2026-11-19T16:00", End: "2026-11-19T17:00", Kind: "task", TaskID: "real", Title: "Real homework", Status: "done", DeletedAt: 1},
+		{ID: "del2", Date: "2026-11-20", Start: "2026-11-20T16:00", End: "2026-11-20T17:00", Kind: "task", TaskID: "real", Title: "Real homework", Status: "planned", Locked: true, DeletedAt: 1},
+		{ID: "pia1", Date: "2026-11-19", Start: "2026-11-19T18:00", End: "2026-11-19T19:00", Kind: "task", TaskID: "piano1", Title: "Piano practice", Status: "planned", Locked: true},
+	}
+	n := 0
+	ReplanServer(st, now, func() string { n++; return "id" + string(rune('a'+n)) }, la)
+	for _, b := range st.Blocks {
+		if b.ID == "del1" || b.ID == "del2" {
+			t.Fatalf("deleted block retained: %+v", b)
+		}
+		if b.TaskID == "gone" {
+			t.Fatalf("deleted task replanned: %+v", b)
+		}
+		if b.TaskID == "piano1" && b.ID != "pia1" {
+			t.Fatalf("piano task replanned as study work: %+v", b)
+		}
+	}
+	foundPiano := false
+	for _, b := range st.Blocks {
+		if b.ID == "pia1" {
+			foundPiano = true
+		}
+	}
+	if !foundPiano {
+		t.Fatal("kept piano block must be preserved")
+	}
+}
+
+func TestAudit527DinnerAndFixedSpansParity(t *testing.T) {
+	wed := time.Date(2026, 11, 25, 12, 0, 0, 0, la)
+	r := DefaultState().Rules
+	r.DinnerMin = 60
+	r.EventPrepMin = 30
+	// Non-meal evening event overlapping dinner pushes dinner around it (prep included).
+	ev := Event{ID: "g", Title: "Concert", Kind: "event", Start: "2026-11-25T18:30", End: "2026-11-25T20:30"}
+	got := dinnerStart(r, wed, []Event{ev})
+	// Busy run incl. prep is 18:00-20:30; dinner before it would start 17:00 (<16:00? no, >=16:00) -> 17:00.
+	if got != 17*60 {
+		t.Fatalf("dinnerStart with concert = %d, want %d (17:00)", got, 17*60)
+	}
+	// Meal-titled event (lunch) overlapping dinner keeps dinner put.
+	lunch := Event{ID: "l", Title: "Team lunch", Kind: "event", Start: "2026-11-25T18:30", End: "2026-11-25T20:30"}
+	if got := dinnerStart(r, wed, []Event{lunch}); got != hm(r.DinnerStart) {
+		t.Fatalf("meal event moved dinner: %d", got)
+	}
+	// FixedSpans: multi-day event clamped to the day; prep only when event starts on/after d0.
+	multi := Event{ID: "m", Title: "Trip", Kind: "event", Start: "2026-11-24T20:00", End: "2026-11-26T10:00"}
+	spans := FixedSpans(r, wed, []Event{multi})
+	dayE := at(wed, 24*60)
+	for _, f := range spans {
+		if f.Title == "Trip" && f.E.After(dayE) {
+			t.Fatalf("multi-day event spilled past day end: %v", f.E)
+		}
+		if f.Kind == "prep" {
+			t.Fatalf("prep added for event starting before the day: %+v", f)
+		}
+	}
+	// Piano events excluded from FixedSpans by default.
+	pia := Event{ID: "p", Title: "Piano lesson", Kind: "event", Start: "2026-11-25T17:00", End: "2026-11-25T18:00"}
+	for _, f := range FixedSpans(r, wed, []Event{pia}) {
+		if f.Title == "Piano lesson" {
+			t.Fatal("piano event must be excluded from FixedSpans")
+		}
+	}
+	// Empty sleep cutoff defaults to 22:30.
+	r2 := r
+	r2.SleepCutoff = ""
+	if sleepMin(r2) != 22*60+30 {
+		t.Fatalf("empty sleep cutoff = %d, want 1350", sleepMin(r2))
+	}
+}
+
+func TestAudit527StudyCapExplicitZero(t *testing.T) {
+	r := Rules{}
+	if studyCapGo(r, "2026-11-19") != 150 {
+		t.Fatal("unset cap must default to 150")
+	}
+	zero := 0
+	r.DailyStudyMin = &zero
+	if studyCapGo(r, "2026-11-19") != 0 {
+		t.Fatal("explicit zero cap must be honored")
+	}
+}
+
+func TestAudit527AimeNoSameDayFallback(t *testing.T) {
+	now := time.Date(2026, 11, 19, 15, 0, 0, 0, la) // Thursday
+	st := DefaultState()
+	// Two AIME tasks due soon; second must not stack on a used day via fallback.
+	st.Tasks = []Task{
+		{ID: "a1", Course: "AIME", Title: "AIME set one", EstMinutes: 120, Status: "open", DueAt: "2026-11-25T23:59"},
+		{ID: "a2", Course: "AIME", Title: "AIME set two", EstMinutes: 120, Status: "open", DueAt: "2026-11-25T23:59"},
+	}
+	n := 0
+	ReplanServer(st, now, func() string { n++; return "x" + string(rune('a'+n)) }, la)
+	byDay := map[string]int{}
+	for _, b := range st.Blocks {
+		if b.TaskID == "a1" || b.TaskID == "a2" {
+			byDay[b.Date]++
+		}
+	}
+	// Each AIME day should hold at most one task's sitting(s) from one task:
+	// no day may contain blocks from BOTH tasks.
+	dayTasks := map[string]map[string]bool{}
+	for _, b := range st.Blocks {
+		if b.TaskID == "a1" || b.TaskID == "a2" {
+			if dayTasks[b.Date] == nil {
+				dayTasks[b.Date] = map[string]bool{}
+			}
+			dayTasks[b.Date][b.TaskID] = true
+		}
+	}
+	for d, ts := range dayTasks {
+		if len(ts) > 1 {
+			t.Fatalf("two AIME tasks stacked on %s: %v", d, ts)
+		}
+	}
+}
+
+func TestAudit527OAuthClientBindingNone(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	// Register + authorize to mint a code for a known client.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/oauth/register", strings.NewReader(`{"client_name":"T","redirect_uris":["https://example.com/cb"]}`)))
+	if rec.Code != 201 {
+		t.Fatalf("register: %d %s", rec.Code, rec.Body.String())
+	}
+	var reg map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &reg)
+	cid := reg["client_id"].(string)
+	verifier := "verifier-1234567890"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	form := url.Values{"client_id": {cid}, "redirect_uri": {"https://example.com/cb"}, "state": {"s"}, "code_challenge": {challenge}, "code_challenge_method": {"S256"}, "relay_token": {"relay-secret"}}
+	areq := httptest.NewRequest("POST", "/oauth/authorize", strings.NewReader(form.Encode()))
+	areq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, areq)
+	if rec.Code != 302 {
+		t.Fatalf("authorize: %d %s", rec.Code, rec.Body.String())
+	}
+	loc, _ := url.Parse(rec.Header().Get("Location"))
+	code := loc.Query().Get("code")
+	// Exchange WITHOUT client_id must fail (#14), and the code survives (restore).
+	tok := url.Values{"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {"https://example.com/cb"}, "code_verifier": {verifier}}
+	treq := httptest.NewRequest("POST", "/oauth/token", strings.NewReader(tok.Encode()))
+	treq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, treq)
+	if rec.Code != 400 {
+		t.Fatalf("token without client_id must fail, got %d %s", rec.Code, rec.Body.String())
+	}
+	// Exchange WITH correct client_id succeeds (code was restored, single-use claim).
+	tok.Set("client_id", cid)
+	treq = httptest.NewRequest("POST", "/oauth/token", strings.NewReader(tok.Encode()))
+	treq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, treq)
+	if rec.Code != 200 {
+		t.Fatalf("token with client_id: %d %s", rec.Code, rec.Body.String())
+	}
+	// Second exchange of same code must fail (single-use).
+	treq = httptest.NewRequest("POST", "/oauth/token", strings.NewReader(tok.Encode()))
+	treq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, treq)
+	if rec.Code != 400 {
+		t.Fatalf("code reuse must fail, got %d", rec.Code)
+	}
+}
+
+func TestAudit527LocalRequestTokenlessLoopbackHost(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "", LoopbackOnly: false})
+	s.insecureTestMode = false // production semantics
+	req := httptest.NewRequest("GET", "/api/sync", nil)
+	req.Host = "evil.example:8000"
+	if s.localRequest(req) {
+		t.Fatal("tokenless request with non-loopback Host must be refused")
+	}
+	req.Host = "127.0.0.1:8000"
+	if !s.localRequest(req) {
+		t.Fatal("tokenless loopback request must pass")
+	}
+}
+
+func TestAudit527CSVInjectionAndGradesUpdated(t *testing.T) {
+	for _, v := range []string{"=cmd", "+cmd", "-cmd", "@cmd", "\tcmd", "\rcmd"} {
+		if got := csvSafe(v); !strings.HasPrefix(got, "'") {
+			t.Fatalf("csvSafe(%q) = %q, want apostrophe prefix", v, got)
+		}
+	}
+	if csvSafe("normal") != "normal" {
+		t.Fatal("csvSafe must leave normal cells alone")
+	}
+	now := time.Date(2026, 11, 19, 15, 0, 0, 0, la)
+	score := 88.0
+	list := []CourseGrade{{Course: "Math", Score: &score, Updated: "2026-11-18T15:00:00"}}
+	out := recordGrades(list, []gradeIn{{Course: "Math", Score: nil}}, now)
+	if out[0].Updated != "2026-11-18T15:00:00" {
+		t.Fatalf("nil-score refresh bumped Updated: %s", out[0].Updated)
+	}
+	if out[0].Score == nil || *out[0].Score != 88 {
+		t.Fatal("nil score must preserve last known score")
+	}
+	// Loose course matching: normalized variants merge into one entry.
+	out = recordGrades(list, []gradeIn{{Course: "  math ", Score: &score}}, now)
+	if len(out) != 1 {
+		t.Fatalf("loose match created duplicate course: %+v", out)
+	}
+}
+
+func TestAudit527BrowserMergeAdditiveAndIdempotency(t *testing.T) {
+	ex := &BrowserUsage{Days: map[string]BrowserUsageDay{
+		"2026-11-19": {Date: "2026-11-19", ByDomain: map[string]DomainUsageStat{"a.com": {Category: "study", Seconds: 100, Visits: 1}}, BlockedAttempts: 2},
+	}}
+	in := &BrowserUsage{Days: map[string]BrowserUsageDay{
+		"2026-11-19": {Date: "2026-11-19", ByDomain: map[string]DomainUsageStat{"a.com": {Category: "study", Seconds: 50, Visits: 2}, "b.com": {Category: "neutral", Seconds: 30}}, BlockedAttempts: 3, HourlyStudySec: map[string]int{"10": 60}},
+	}}
+	merged := mergeBrowserUsage(in, ex)
+	day := merged.Days["2026-11-19"]
+	if day.ByDomain["a.com"].Seconds != 150 || day.ByDomain["b.com"].Seconds != 30 || day.BlockedAttempts != 5 {
+		t.Fatalf("additive merge wrong: %+v", day)
+	}
+	// Idempotency: same key twice counts once.
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	body := `{"idempotency_key":"batch-1","browser":"chrome","date":"2026-11-19","blocked_attempts":4}`
+	for i := 0; i < 2; i++ {
+		req := httptest.NewRequest("POST", "/api/usage/browser", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer relay-secret")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("push %d: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	_, st, _ := s.store.Get()
+	if got := st.BrowserUsage.Days["2026-11-19"].BlockedAttempts; got != 4 {
+		t.Fatalf("duplicate idempotency batch double-counted: %d", got)
+	}
+	// Far-future date rejected.
+	req := httptest.NewRequest("POST", "/api/usage/browser", strings.NewReader(`{"browser":"chrome","date":"9999-12-31","blocked_attempts":1}`))
+	req.Header.Set("Authorization", "Bearer relay-secret")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("far-future date must be rejected, got %d", rec.Code)
+	}
+}
+
+func TestAudit527BrowserConfigLWW(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	post := func(cfg string) {
+		t.Helper()
+		body := `{"browser":"chrome","config":` + cfg + `}`
+		req := httptest.NewRequest("POST", "/api/usage/browser", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer relay-secret")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("post: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	post(`{"mode":"strict_study","updated_at":"2026-11-19T20:00:00Z"}`)
+	post(`{"mode":"off","updated_at":"2026-11-19T10:00:00Z"}`) // stale: must not win
+	_, st, _ := s.store.Get()
+	if st.BrowserUsage.Config.Mode != "strict_study" {
+		t.Fatalf("stale config overwrote newer: %+v", st.BrowserUsage.Config)
+	}
+	if st.BrowserUsage.Config.UpdatedAt != "2026-11-19T20:00:00Z" {
+		t.Fatalf("winner timestamp not preserved: %s", st.BrowserUsage.Config.UpdatedAt)
+	}
+}
+
+func TestAudit527MCPBatchRecurringQuietAndBriefing(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	h := s.Routes()
+	// Batch schedule_block into protected time is rejected pre-commit.
+	out, isErr := callTool(t, h, "batch_update_schedule", map[string]any{"actions": []any{
+		map[string]any{"op": "schedule_block", "title": "Bad", "bucket": "AIME", "date": "2026-11-20", "start": "02:00", "end": "03:00"}}})
+	if !isErr && out["errors"] == nil && out["error"] == nil {
+		t.Fatalf("invalid schedule_block must be an error: %v", out)
+	}
+	_, st, _ := s.store.Get()
+	for _, b := range st.Blocks {
+		if b.Title == "Bad" {
+			t.Fatal("invalid block was committed")
+		}
+	}
+	// Recurring dedupe: applying twice yields no duplicate events.
+	st2 := DefaultState()
+	now := time.Date(2026, 11, 19, 15, 0, 0, 0, la)
+	ids := 0
+	nid := func() string { ids++; return string(rune('a'+ids)) }
+	if err := applyRecurringRule(st2, now, nid, "recurring_class", []int{4}, "18:00", "19:00", "Class"); err != nil {
+		t.Fatal(err)
+	}
+	n1 := len(st2.Events)
+	if err := applyRecurringRule(st2, now, nid, "recurring_class", []int{4}, "18:00", "19:00", "Class"); err != nil {
+		t.Fatal(err)
+	}
+	if len(st2.Events) != n1 {
+		t.Fatalf("recurring_class duplicated events: %d -> %d", n1, len(st2.Events))
+	}
+	// isQuietAt presence: present-but-empty QuietByDay means no quiet windows.
+	r := DefaultState().Rules
+	r.QuietByDay = map[string][]string{"4": {}}
+	if isQuietAt(r, time.Date(2026, 11, 19, 17, 0, 0, 0, la)) {
+		t.Fatal("present-but-empty QuietByDay must mean no quiet windows")
+	}
+	// Daily briefing must not bump version (read-only triage).
+	vBefore, _ := s.store.Version()
+	if _, err := s.toolDailyBriefing("2026-11-19"); err != nil {
+		t.Fatal(err)
+	}
+	if vAfter, _ := s.store.Version(); vAfter != vBefore {
+		t.Fatalf("briefing bumped version %d -> %d", vBefore, vAfter)
+	}
+	// Planning context tomorrow is relative to requested date.
+	ctx, err := s.toolPlanningContext("2026-12-01", 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := ctx["tomorrow_plan"].(map[string]any)
+	if tp["date"] != "2026-12-02" {
+		t.Fatalf("tomorrow_plan date = %v, want 2026-12-02", tp["date"])
+	}
+}
+
+func TestAudit527CoachRuneSafeAndAuditRedaction(t *testing.T) {
+	// Multi-byte runes must survive truncation as valid UTF-8.
+	s := strings.Repeat("é", 100)
+	msgs := []map[string]any{{"role": "user", "content": s}}
+	out := trimMessagesToCtx(msgs, 10) // maxChars=30 bytes
+	content := out[0]["content"].(string)
+	if !utf8.ValidString(content) {
+		t.Fatalf("truncation split a rune: %q", content)
+	}
+	// Audit summary redacts free-text fields.
+	summary := auditArgSummary(json.RawMessage(`{"to":"a@b.c","body":"secret email body text here"}`))
+	if strings.Contains(summary, "secret email") {
+		t.Fatalf("audit summary leaked body: %s", summary)
+	}
+	if !strings.Contains(summary, "redacted") {
+		t.Fatalf("audit summary should redact body: %s", summary)
+	}
+}
+
+func TestAudit527FillDefaultsPreservesRulesAndStoreVersionError(t *testing.T) {
+	st := DefaultState()
+	st.Rules.SleepCutoff = ""
+	st.Rules.SchoolStart = "07:15"
+	st.Rules.QuietWeekday = []string{"20:00-21:00"}
+	st.fillDefaults()
+	if st.Rules.SleepCutoff != "22:30" {
+		t.Fatalf("empty cutoff not defaulted: %q", st.Rules.SleepCutoff)
+	}
+	if st.Rules.SchoolStart != "07:15" || len(st.Rules.QuietWeekday) != 1 {
+		t.Fatalf("fillDefaults clobbered custom Rules: %+v", st.Rules)
+	}
+	// Version returns an error after close instead of masking as 0.
+	store, err := OpenStore(filepath.Join(t.TempDir(), "v.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	if _, err := store.Version(); err == nil {
+		t.Fatal("Version on closed store must error")
+	}
+}
+
+func TestAudit527SaveIntegrationsRejectsBadLLMURL(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	for _, bad := range []string{"http://169.254.169.254/latest", "ftp://example.com", "http://user:pass@example.com"} {
+		body := mustJSON(t, map[string]any{"local_llm_url": bad})
+		req := httptest.NewRequest("POST", "/api/integrations/config", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer relay-secret")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 400 {
+			t.Fatalf("LOCAL_LLM_URL %q must be rejected, got %d %s", bad, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestAudit527TouchHTTPSessionKnownOnly(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{})
+	s.sse.http = map[string]time.Time{}
+	s.touchHTTPSession("attacker-invented")
+	if len(s.sse.http) != 0 {
+		t.Fatal("touchHTTPSession must not create entries for unknown sessions")
+	}
+	s.recordHTTPSession("known-1")
+	s.touchHTTPSession("known-1") // must not panic / must keep entry
+	if len(s.sse.http) != 1 {
+		t.Fatal("known session touch lost")
+	}
+}
+
+func TestAudit527IdempotencyMultiDateAndConcurrent(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	post := func(body string) int {
+		req := httptest.NewRequest("POST", "/api/usage/browser", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer relay-secret")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	// Same batch key, two different dates: BOTH must apply (verifier BUG:1).
+	if c := post(`{"idempotency_key":"batch-x","browser":"chrome","date":"2026-11-18","blocked_attempts":2}`); c != 200 {
+		t.Fatalf("day1: %d", c)
+	}
+	if c := post(`{"idempotency_key":"batch-x","browser":"chrome","date":"2026-11-19","blocked_attempts":3}`); c != 200 {
+		t.Fatalf("day2: %d", c)
+	}
+	// Exact retry of day2 must dedupe.
+	if c := post(`{"idempotency_key":"batch-x","browser":"chrome","date":"2026-11-19","blocked_attempts":3}`); c != 200 {
+		t.Fatalf("retry: %d", c)
+	}
+	_, st, _ := s.store.Get()
+	if got := st.BrowserUsage.Days["2026-11-18"].BlockedAttempts; got != 2 {
+		t.Fatalf("day1 blocked=%d want 2", got)
+	}
+	if got := st.BrowserUsage.Days["2026-11-19"].BlockedAttempts; got != 3 {
+		t.Fatalf("day2 blocked=%d want 3 (multi-date collision or double-count)", got)
+	}
+	// Concurrent identical retries: exactly one applies (verifier BUG:2).
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			post(`{"idempotency_key":"batch-conc","browser":"chrome","date":"2026-11-19","blocked_attempts":5}`)
+		}()
+	}
+	wg.Wait()
+	_, st, _ = s.store.Get()
+	if got := st.BrowserUsage.Days["2026-11-19"].BlockedAttempts; got != 8 {
+		t.Fatalf("concurrent retries blocked=%d want 8 (3+5, applied once)", got)
 	}
 }

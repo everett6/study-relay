@@ -383,15 +383,15 @@ function subjectFamily(raw: string): string {
   const s = raw.toLowerCase();
   if (/\b(aime|think\s*academy|amc)\b/.test(s)) return "aime";
   if (/\b(usaaio|ai\s*olympiad)\b/.test(s)) return "usaaio";
-  if (/\b(phys|f=ma|mechanics)\b/.test(s)) return "physics";
-  if (/\b(calc|precalc|math)\b/.test(s)) return "math";
+  if (/\bphys(?:ics)?\b|\bf=ma\b|\bmechanics\b/.test(s)) return "physics"; // "physical ed" must not match
+  if (/\b(?:precalc\w*|calc\w*|math\w*)\b/.test(s)) return "math";
   if (/\b(macro|micro|econ)\b/.test(s)) return "econ";
   if (/\b(english|lang|lit|rhetoric|essay)\b/.test(s)) return "english";
   if (/\b(spanish|espanol)\b/.test(s)) return "spanish";
   if (/\b(mandarin|chinese)\b/.test(s)) return "mandarin";
   if (/\b(act|sat)\b/.test(s)) return "act";
   if (/\b(research|isef|synopsys)\b/.test(s)) return "research";
-  if (/\b(cs|comp|python|algo)\b/.test(s)) return "cs";
+  if (/\b(?:cs|comp(?:uter|uters|uting|sc\w*)?|python|algo\w*)\b/.test(s)) return "cs"; // "company"/"compare" must not match
   return normKey(raw);
 }
 
@@ -742,7 +742,7 @@ export function buildStudyGraph(state: State, now: Date): StudyGraph {
   const recentSessions = (state.sessions ?? [])
     .filter((s) => {
       const ms = new Date(s.ended_at).getTime();
-      return !Number.isFinite(ms) || ms >= sessionCutoffMs;
+      return Number.isFinite(ms) && ms >= sessionCutoffMs; // corrupt dates are not "forever recent" 
     })
     .slice(-15);
 
@@ -1258,22 +1258,26 @@ export function computeBottlenecks(graph: StudyGraph, limit = 6): StudyBottlenec
   for (const n of graph.nodes) {
     if (n.kind !== "concept" && n.kind !== "subject") continue;
     let weaknesses = 0;
-    let openTasks = 0;
+    const taskIds = new Set<string>(); // distinct open tasks: one task reached via several weaknesses counts once
     let bestTask: StudyNode | undefined;
+    let bestTaskScore = -Infinity;
+    const consider = (taskNode: StudyNode, score: number) => {
+      taskIds.add(taskNode.id);
+      if (score > bestTaskScore) { bestTaskScore = score; bestTask = taskNode; }
+    };
     for (const { edge, other } of graph.adj.get(n.id) ?? []) {
       if (other.kind === "weakness") {
         weaknesses++;
         for (const hop2 of graph.adj.get(other.id) ?? []) {
           if (hop2.other.kind === "task" && hop2.other.meta?.status === "open") {
-            openTasks++;
-            if (!bestTask || hop2.other.weight > bestTask.weight) bestTask = hop2.other;
+            consider(hop2.other, hop2.other.weight + hop2.edge.score);
           }
         }
       } else if (other.kind === "task" && other.meta?.status === "open") {
-        openTasks++;
-        if (!bestTask || (other.weight + edge.score) > bestTask.weight) bestTask = other;
+        consider(other, other.weight + edge.score);
       }
     }
+    const openTasks = taskIds.size;
     if (weaknesses === 0 && openTasks === 0) continue;
     const score = weaknesses * 3 + openTasks * 1.4 + n.weight * 0.2;
     if (weaknesses > 0 || openTasks >= 2) {

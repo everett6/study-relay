@@ -475,6 +475,12 @@ func applyRecurringRule(st *State, now time.Time, newID func() string, kind stri
 		for _, d := range days {
 			daySet[d] = true
 		}
+		existing := map[string]bool{}
+		for _, ev := range st.Events {
+			if ev.DeletedAt == 0 {
+				existing[ev.Title+"|"+ev.Kind+"|"+ev.Start+"|"+ev.End] = true
+			}
+		}
 		for i := 0; i < 28; i++ {
 			d := now.AddDate(0, 0, i)
 			wd := int(d.Weekday())
@@ -485,6 +491,11 @@ func applyRecurringRule(st *State, now time.Time, newID func() string, kind stri
 				continue
 			}
 			ds := d.Format(dateLayout)
+			key := title + "|blackout|" + ds + "T" + start + "|" + ds + "T" + end
+			if existing[key] { // dedupe: repeated calls must not accumulate duplicates
+				continue
+			}
+			existing[key] = true
 			st.Events = append(st.Events, Event{
 				ID: "rec-" + newID(), Title: title, Kind: "blackout",
 				Start: ds + "T" + start, End: ds + "T" + end,
@@ -526,11 +537,6 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 	itemErrors := []string{}
 	var snap map[string]any
 	_, st, err := s.store.Update(func(st *State) error {
-		warn := func(b Block) {
-			if err := ValidateBlock(st.Rules, st.Events, b, s.loc); err != nil {
-				warnings = append(warnings, b.Title+": "+err.Error())
-			}
-		}
 		for _, raw := range actions {
 			var op struct {
 				Op             string   `json:"op"`
@@ -562,7 +568,8 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				SchoolEnd      *string  `json:"school_end"`
 			}
 			if err := json.Unmarshal(raw, &op); err != nil {
-				return err
+				itemErrors = append(itemErrors, fmt.Sprintf("invalid action: %v", err))
+				continue
 			}
 			switch op.Op {
 			case "complete", "dismiss":
@@ -570,7 +577,8 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				if t == nil && op.Match != "" {
 					var err error
 					if t, err = st.matchTask(op.Match, "open"); err != nil {
-						return err
+						itemErrors = append(itemErrors, fmt.Sprintf("%s: %v", op.Op, err))
+						continue
 					}
 				}
 				if t == nil {
@@ -672,10 +680,15 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 										ne = pe
 									}
 								}
-								b.Date, b.Start, b.End, b.Locked = op.Date, ns.Format(localLayout), ne.Format(localLayout), true
-								clearHiddenHoldsOver(st, b.Start, b.End, s.loc)
-								applied = append(applied, "move:"+b.Title)
-								warn(*b)
+								candidate := *b
+								candidate.Date, candidate.Start, candidate.End, candidate.Locked = op.Date, ns.Format(localLayout), ne.Format(localLayout), true
+								if verr := ValidateBlock(st.Rules, st.Events, candidate, s.loc); verr != nil {
+									itemErrors = append(itemErrors, fmt.Sprintf("move %q: %v", b.Title, verr))
+								} else {
+									b.Date, b.Start, b.End, b.Locked = candidate.Date, candidate.Start, candidate.End, candidate.Locked
+									clearHiddenHoldsOver(st, b.Start, b.End, s.loc)
+									applied = append(applied, "move:"+b.Title)
+								}
 							} else {
 								itemErrors = append(itemErrors, fmt.Sprintf("move %q: invalid date/start/end (%q %q %q)", b.Title, op.Date, op.Start, op.End))
 							}
@@ -710,12 +723,14 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 				}
 			case "schedule_block":
 				if op.Date == "" || op.Start == "" || op.End == "" || op.Title == "" {
-					return fmt.Errorf("schedule_block requires date, start, end, and title")
+					itemErrors = append(itemErrors, "schedule_block requires date, start, end, and title")
+					continue
 				}
 				ns, e1 := time.ParseInLocation(localLayout, op.Date+"T"+op.Start, s.loc)
 				ne, e2 := time.ParseInLocation(localLayout, op.Date+"T"+op.End, s.loc)
 				if e1 != nil || e2 != nil || !ne.After(ns) {
-					return fmt.Errorf("invalid schedule_block time range %s %s-%s", op.Date, op.Start, op.End)
+					itemErrors = append(itemErrors, fmt.Sprintf("invalid schedule_block time range %s %s-%s", op.Date, op.Start, op.End))
+					continue
 				}
 				locked := op.Locked == nil || *op.Locked
 				b := Block{
@@ -729,13 +744,17 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 					Status: "planned",
 					Locked: locked,
 				}
+				if verr := ValidateBlock(st.Rules, st.Events, b, s.loc); verr != nil {
+					itemErrors = append(itemErrors, fmt.Sprintf("schedule_block %q: %v", b.Title, verr))
+					continue
+				}
 				st.Blocks = append(st.Blocks, b)
 				clearHiddenHoldsOver(st, b.Start, b.End, s.loc)
 				applied = append(applied, "schedule_block:"+b.Title)
-				warn(b)
 			case "set_recurring":
 				if err := applyRecurringRule(st, now, s.newID, op.Kind, op.Days, op.Start, op.End, op.Title); err != nil {
-					return err
+					itemErrors = append(itemErrors, fmt.Sprintf("set_recurring: %v", err))
+					continue
 				}
 				applied = append(applied, "set_recurring:"+op.Kind)
 			case "update_rules":
@@ -750,7 +769,8 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 					SchoolEnd:      op.SchoolEnd,
 				})
 				if err != nil {
-					return err
+					itemErrors = append(itemErrors, fmt.Sprintf("update_rules: %v", err))
+					continue
 				}
 				if did {
 					applied = append(applied, "update_rules")
@@ -773,6 +793,11 @@ func (s *Server) toolBatchUpdate(actions []json.RawMessage, replan bool) (map[st
 	snap["applied"] = applied
 	if len(itemErrors) > 0 {
 		snap["errors"] = itemErrors
+		if len(applied) == 0 {
+			// Uniform policy: a batch where every action failed is an error,
+			// so callers/tests see isError instead of a silent success snapshot.
+			return snap, fmt.Errorf("%s", strings.Join(itemErrors, "; "))
+		}
 	}
 	if len(warnings) > 0 {
 		snap["warnings"] = warnings
@@ -792,9 +817,68 @@ func (s *Server) toolReplanNow(date string) (map[string]any, error) {
 	return snap, err
 }
 
+type triageOpp struct {
+	ID     string  `json:"id"`
+	Course string  `json:"course"`
+	Title  string  `json:"title"`
+	Kind   string  `json:"kind"`
+	Points float64 `json:"points"`
+	EstMin int     `json:"estimated_minutes"`
+	ROIPts float64 `json:"points_per_min"`
+	DueAt  string  `json:"due_at,omitempty"`
+}
+
+func triageOpportunities(st *State, maxItems int) []triageOpp {
+	out := []triageOpp{}
+	for _, t := range st.Tasks {
+		if t.Status != "open" || t.DeletedAt > 0 {
+			continue
+		}
+		pts := 10.0
+		if t.Points != nil && *t.Points > 0 {
+			pts = *t.Points
+		}
+		est := t.EstMinutes
+		if t.HumanMinutes != nil {
+			est = *t.HumanMinutes
+		}
+		if est < 5 {
+			est = 30
+		}
+		low := strings.ToLower(t.Title)
+		kind := ""
+		if t.Source == "makeup" {
+			kind = "zero_makeup"
+		} else if strings.Contains(low, "extra credit") || strings.Contains(low, " ec") {
+			kind = "extra_credit"
+		} else if t.Points != nil && *t.Points >= 30 {
+			kind = "high_points"
+		}
+		if kind != "" {
+			out = append(out, triageOpp{ID: t.ID, Course: t.Course, Title: t.Title, Kind: kind, Points: pts, EstMin: est, ROIPts: round2(pts / float64(est)), DueAt: t.DueAt})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ROIPts > out[j].ROIPts })
+	if len(out) > maxItems {
+		out = out[:maxItems]
+	}
+	return out
+}
+
 func (s *Server) toolTriageCanvas(autoSlot bool, maxItems int) (map[string]any, error) {
 	if maxItems <= 0 {
 		maxItems = 5
+	}
+	if !autoSlot {
+		// Read-only path: plain Get, no version bump (daily briefing must not churn).
+		_, st, err := s.store.Get()
+		if err != nil {
+			return nil, err
+		}
+		out := triageOpportunities(st, maxItems)
+		snap := s.todaySnapshot(st, "")
+		snap["opportunities"] = out
+		return snap, nil
 	}
 	now := s.now()
 	type opp struct {
@@ -1147,7 +1231,9 @@ func (s *Server) toolPlanningContext(date string, days int) (map[string]any, err
 	sort.SliceStable(openTasks, func(i, j int) bool {
 		return openTasks[i]["priority_score"].(float64) > openTasks[j]["priority_score"].(float64)
 	})
-	tomorrow := now.In(s.loc).AddDate(0, 0, 1)
+	// "Tomorrow" is relative to the requested date ds, not always now+1.
+	baseDay, _ := time.ParseInLocation(dateLayout, ds, s.loc)
+	tomorrow := baseDay.AddDate(0, 0, 1)
 	tomorrowDate := tomorrow.Format(dateLayout)
 	tomorrowBlocks := []Block{}
 	for _, b := range st.Blocks {
@@ -1270,8 +1356,10 @@ func isQuietAt(r Rules, t time.Time) bool {
 	if wd == 0 {
 		wd = 7
 	}
-	wins := r.QuietByDay[fmt.Sprintf("%d", wd)]
-	if len(wins) == 0 {
+	// Presence check (like schedQuietAt): a present-but-empty per-day list
+	// means NO quiet windows that day, not the weekday/weekend fallback.
+	wins, present := r.QuietByDay[fmt.Sprintf("%d", wd)]
+	if !present {
 		if isSchoolDay(r, t) {
 			wins = r.QuietWeekday
 		} else {

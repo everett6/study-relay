@@ -371,11 +371,14 @@ func (s *Server) touchHTTPSession(sid string) {
 		return
 	}
 	s.sse.mu.Lock()
+	defer s.sse.mu.Unlock()
 	if s.sse.http == nil {
-		s.sse.http = map[string]time.Time{}
+		return // only touch known sessions (recordHTTPSession creates them, capped)
+	}
+	if _, known := s.sse.http[sid]; !known {
+		return
 	}
 	s.sse.http[sid] = s.clock()
-	s.sse.mu.Unlock()
 }
 
 func (s *Server) mcpDelete(w http.ResponseWriter, r *http.Request) {
@@ -406,6 +409,12 @@ func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 		s.sse.mu.Unlock()
 		if legacySess == nil {
 			httpError(w, http.StatusNotFound, "unknown session")
+			return
+		}
+		// Liveness re-check before executing: a full channel means the SSE
+		// consumer is stalled/dead, so do not run the RPC at all (#23).
+		if len(legacySess.ch) >= cap(legacySess.ch) {
+			httpError(w, http.StatusServiceUnavailable, "session stalled")
 			return
 		}
 	}
@@ -459,11 +468,12 @@ func (s *Server) mcpPost(w http.ResponseWriter, r *http.Request) {
 	if sid := r.URL.Query().Get("sessionId"); sid != "" { // legacy SSE transport (validated above)
 		sess := legacySess
 		if out != nil {
+			// The RPC already executed: deliver-or-drop, never fail the executed
+			// call (a 503 here invites a retry that double-applies the tool).
 			select {
 			case sess.ch <- out:
-			case <-time.After(5 * time.Second):
-				httpError(w, http.StatusServiceUnavailable, "session stalled")
-				return
+			default:
+				log.Printf("mcp: dropping undeliverable SSE reply for session %s (%s)", sid, rpcLabel)
 			}
 		}
 		log.Printf("mcp: POST /mcp?sessionId=%s %s dur=%s bytes=%d", sid, rpcLabel, time.Since(start).Round(time.Millisecond), len(out))
@@ -641,7 +651,7 @@ func (s *Server) handleRPC(rq rpcRequest) *rpcResponse {
 				"isError": true}, nil)
 		}
 		if p.Name != "get_audit_log" {
-			s.store.LogAudit("mcp", p.Name, string(p.Arguments))
+			s.store.LogAudit("mcp", p.Name, auditArgSummary(p.Arguments))
 		}
 		text, _ := json.MarshalIndent(res, "", "  ")
 		return reply(map[string]any{"content": []map[string]any{{"type": "text", "text": string(text)}},
@@ -2000,4 +2010,35 @@ func (s *Server) getPrompt(name string, _ map[string]string) (map[string]any, er
 			{"role": "user", "content": map[string]any{"type": "text", "text": txt}},
 		},
 	}, nil
+}
+
+// auditArgSummary reduces tool arguments to a safe audit detail: argument keys
+// and short scalar values only, never free-text bodies (emails, notes).
+func auditArgSummary(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "{}"
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return fmt.Sprintf("args_bytes=%d", len(raw))
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		v := strings.TrimSpace(string(m[k]))
+		if len(v) > 40 {
+			v = v[:40] + "..."
+		}
+		// Redact obviously sensitive free-text fields entirely.
+		switch strings.ToLower(k) {
+		case "body", "text", "notes", "note", "description", "content", "message", "reason":
+			v = fmt.Sprintf("<redacted %d bytes>", len(m[k]))
+		}
+		parts = append(parts, k+"="+v)
+	}
+	return strings.Join(parts, " ")
 }

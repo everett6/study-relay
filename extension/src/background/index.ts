@@ -49,6 +49,7 @@ import {
   type ActiveBypass,
   type ActiveSession,
   type ActiveTabInfoResponse,
+  type BrowserInsights,
   type BrowserUsageDay,
   DEFAULT_RELAY_URL,
   DEFAULT_SETTINGS,
@@ -82,6 +83,7 @@ const STORAGE_KEYS = {
   configDirty: "sf_config_dirty",
   configUpdatedAt: "sf_config_updated_at",
   serverConfigAppliedAt: "sf_server_config_applied_at",
+  pendingSyncIdempotencyKey: "sf_pending_sync_idempotency_key",
 } as const;
 
 type IdleState = "active" | "idle" | "locked";
@@ -100,6 +102,11 @@ interface StoredRuntimeState {
   configDirty: boolean;
   configUpdatedAt: string;
   serverConfigAppliedAt: string;
+  /** Per-batch idempotency key for the next pushBrowserUsage batch. Generated
+   *  and persisted BEFORE the first push attempt, reused verbatim on retry
+   *  after a failure/restart, and cleared only after the batch's deltas have
+   *  been subtracted following a successful push. */
+  pendingSyncIdempotencyKey: string;
 }
 
 const VALID_MODES = new Set<FocusMode>(["study_blocks", "strict_study", "always", "off"]);
@@ -273,6 +280,10 @@ async function loadRuntimeState(
       typeof raw[STORAGE_KEYS.serverConfigAppliedAt] === "string"
         ? (raw[STORAGE_KEYS.serverConfigAppliedAt] as string)
         : "",
+    pendingSyncIdempotencyKey:
+      typeof raw[STORAGE_KEYS.pendingSyncIdempotencyKey] === "string"
+        ? (raw[STORAGE_KEYS.pendingSyncIdempotencyKey] as string)
+        : "",
   };
 }
 
@@ -295,6 +306,7 @@ async function saveRuntimeState(api: ExtensionApi, state: StoredRuntimeState): P
       [STORAGE_KEYS.configDirty]: state.configDirty,
       [STORAGE_KEYS.configUpdatedAt]: state.configUpdatedAt,
       [STORAGE_KEYS.serverConfigAppliedAt]: state.serverConfigAppliedAt,
+      [STORAGE_KEYS.pendingSyncIdempotencyKey]: state.pendingSyncIdempotencyKey,
     },
     api
   );
@@ -602,6 +614,16 @@ function subtractPendingDelta(
   };
 }
 
+function generateSyncIdempotencyKey(nowMs: number): string {
+  try {
+    const c = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto;
+    if (c && typeof c.randomUUID === "function") return c.randomUUID();
+  } catch {
+    // Fall through to the timestamp+random fallback.
+  }
+  return `sync-${nowMs}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 async function syncWithRelay(
   api: ExtensionApi,
   force = false,
@@ -625,6 +647,12 @@ async function syncWithRelay(
       }
 
       flushActiveSessionInState(state, nowMs);
+      // Generate/persist the per-batch idempotency key BEFORE any push so a
+      // retry after failure/restart reuses the exact same key (server dedupes
+      // on `idempotency_key`). Cleared in Lock #2 only after success.
+      if (!state.pendingSyncIdempotencyKey) {
+        state.pendingSyncIdempotencyKey = generateSyncIdempotencyKey(nowMs);
+      }
       await saveRuntimeState(api, state);
 
       return {
@@ -633,6 +661,7 @@ async function syncWithRelay(
         relayUrl: state.settings.relayUrl,
         relayToken: state.settings.relayToken,
         browser: detectBrowser(api),
+        idempotencyKey: state.pendingSyncIdempotencyKey,
         pendingSnapshot: clonePendingDeltasMap(state.pendingDeltas),
         configUpdatedAt: state.configUpdatedAt,
         configPayload: state.configDirty
@@ -660,17 +689,25 @@ async function syncWithRelay(
       const delta = pre.pendingSnapshot[dateKey];
       if (!delta) continue;
       const includeConfig = Boolean(pre.configPayload && !configSent);
-      const pushRes = await pushBrowserUsage(pre.relayUrl, pre.relayToken, {
-        browser: pre.browser,
-        date: delta.date,
-        deltas: delta.deltas,
-        hourly_study_sec: delta.hourly_study_sec,
-        hourly_dist_sec: delta.hourly_dist_sec,
-        blocked_attempts: delta.blocked_attempts,
-        bypasses: delta.bypasses,
-        bypass_logs: delta.bypass_logs,
-        ...(includeConfig ? { config: pre.configPayload } : {}),
-      });
+      const pushRes = await pushBrowserUsage(
+        pre.relayUrl,
+        pre.relayToken,
+        {
+          browser: pre.browser,
+          date: delta.date,
+          deltas: delta.deltas,
+          hourly_study_sec: delta.hourly_study_sec,
+          hourly_dist_sec: delta.hourly_dist_sec,
+          blocked_attempts: delta.blocked_attempts,
+          bypasses: delta.bypasses,
+          bypass_logs: delta.bypass_logs,
+          ...(includeConfig ? { config: pre.configPayload } : {}),
+        },
+        undefined,
+        // Per-date key: server dedupes per key, so reusing one batch key for
+        // every date would silently drop dates 2..N as "duplicates".
+        `${pre.idempotencyKey}:${dateKey}`
+      );
       if (!pushRes.ok) {
         pushError = pushRes.error;
         pushFailed = true;
@@ -685,10 +722,18 @@ async function syncWithRelay(
     }
 
     if (!pushFailed && pre.configPayload && !configSent) {
-      const pushRes = await pushBrowserUsage(pre.relayUrl, pre.relayToken, {
-        browser: pre.browser,
-        config: pre.configPayload,
-      });
+      const pushRes = await pushBrowserUsage(
+        pre.relayUrl,
+        pre.relayToken,
+        {
+          browser: pre.browser,
+          config: pre.configPayload,
+        },
+        undefined,
+        // Config-only POST gets its own suffix so it is not deduped against
+        // the first date POST (which may already carry the config).
+        `${pre.idempotencyKey}:config`
+      );
       if (!pushRes.ok) {
         pushError = pushRes.error;
       } else {
@@ -714,6 +759,17 @@ async function syncWithRelay(
         } else {
           delete freshState.pendingDeltas[dateKey];
         }
+      }
+
+      // Batch fully pushed: clear the persisted idempotency key so the next
+      // batch mints a fresh one. On any push failure the key is retained and
+      // reused verbatim on the next sync attempt.
+      const batchFullyPushed =
+        !pushFailed &&
+        succeededDates.length === pendingDates.length &&
+        (!pre.configPayload || configSent);
+      if (batchFullyPushed && freshState.pendingSyncIdempotencyKey === pre.idempotencyKey) {
+        freshState.pendingSyncIdempotencyKey = "";
       }
 
       if (
@@ -786,9 +842,33 @@ async function buildPopupState(
     ? classifyDomain(activeTabDomain, state.settings)
     : null;
   const focusActiveNow = isFocusActiveNow(state.settings, state.relayStatus, nowMs);
-  const safeSettings: ExtensionSettings = includeToken
-    ? state.settings
-    : { ...state.settings, relayToken: "" };
+  // Token is only ever exposed to a verified own-extension page (callers pass
+  // includeToken only after that check) and never to incognito senders.
+  const safeSettings: ExtensionSettings =
+    includeToken && !fromIncognito
+      ? state.settings
+      : { ...state.settings, relayToken: "" };
+
+  if (fromIncognito) {
+    // Private-window privacy: never leak persisted browsing history, live
+    // bypasses, or relay/task snapshots to an incognito-context caller.
+    const emptyInsights: BrowserInsights = computeInsights({}, nowMs);
+    return {
+      ok: true,
+      browser: detectBrowser(api),
+      settings: safeSettings,
+      relay: null,
+      focusActiveNow,
+      activeTabDomain: null,
+      activeTabCategory: null,
+      todayInsights: emptyInsights,
+      activeBypasses: [],
+      lastBlockedDomain: null,
+      lastSyncAtMs: state.lastSyncAtMs,
+      lastSyncError: state.lastSyncError,
+      incognitoTab: true,
+    };
+  }
 
   return {
     ok: true,
@@ -863,7 +943,32 @@ export function isOwnExtensionUrl(api: ExtensionApi, url: string | undefined): b
   }
   if (!EXTENSION_URL_SCHEMES.has(parsed.protocol)) return false;
   const ownId = ownExtensionId(api);
-  return !ownId || parsed.host === ownId;
+  // Fail closed: if our own ID cannot be resolved, accept no sender.
+  return !!ownId && parsed.host === ownId;
+}
+
+/**
+ * True only for a verified own-extension page sender: `sender.url` starts
+ * with `runtime.getURL("")` (this extension's base URL). Content-script
+ * senders (sender.tab present, url = the web page) fail this check, as do
+ * senders with no url at all.
+ */
+export function isOwnExtensionPage(
+  api: ExtensionApi,
+  sender: ExtensionMessageSender | undefined
+): boolean {
+  const url = sender?.url;
+  if (!url) return false;
+  let base: string;
+  try {
+    base = api.runtime.getURL("");
+  } catch {
+    return false;
+  }
+  if (base && url.startsWith(base)) return true;
+  // Fallback for runtimes whose getURL("") lacks a trailing slash etc.:
+  // scheme + host must still be exactly this extension.
+  return isOwnExtensionUrl(api, url);
 }
 
 /**
@@ -894,12 +999,13 @@ export type MutatingSenderVerdict =
   | { ok: false; error: string };
 
 /**
- * Validate the sender of a mutating message. Requires the sender to be this
- * extension (`sender.id` === own ID when both are known) coming from an
- * extension page or a tab. Senders with no identity at all (only possible
- * from internal/unit-harness dispatch — real browser senders always carry
- * an `id`) are let through for backward compatibility, but a present-but-
- * mismatched `id`, or a non-extension origin with no tab, is denied.
+ * Validate the sender of a mutating message. Requires a verified
+ * own-extension page sender (`sender.url` under `runtime.getURL("")`):
+ * content-script senders (sender.tab but a non-extension url) FAIL, as do
+ * senders from any other extension. In production a sender with no `id` is
+ * denied outright — real browser senders always carry one. (Unit harnesses
+ * dispatching with mock senders are expected to supply an own-extension
+ * url/id; see report to lead if tests need updating.)
  * Incognito senders are denied for every mutating type except GRANT_BYPASS,
  * whose existing branch handles ephemeral (non-persisted) incognito passes.
  */
@@ -911,13 +1017,20 @@ export async function validateMutatingSender(
   const ownId = ownExtensionId(api);
   const senderId =
     typeof sender?.id === "string" && sender.id.length > 0 ? sender.id : null;
-  const fromExtensionPage = isOwnExtensionUrl(api, sender?.url);
-  const hasTab = Boolean(sender?.tab);
 
+  // Production guard: no sender identity at all -> deny.
+  if (!senderId) {
+    return { ok: false, error: "Rejected message from unknown sender" };
+  }
   if (senderId && ownId && senderId !== ownId) {
     return { ok: false, error: "Rejected message from unknown extension" };
   }
-  if (senderId && !ownId && fromExtensionPage && sender?.url) {
+  // sender.id present but url not an own-extension page -> deny. This also
+  // rejects content-script senders (tab present, web-page url).
+  if (!isOwnExtensionPage(api, sender)) {
+    return { ok: false, error: "Rejected message from unknown sender" };
+  }
+  if (sender?.url) {
     try {
       if (new URL(sender.url).host !== senderId) {
         return { ok: false, error: "Rejected message from unknown extension" };
@@ -925,12 +1038,6 @@ export async function validateMutatingSender(
     } catch {
       return { ok: false, error: "Rejected message from unknown sender" };
     }
-  }
-  if (senderId && !fromExtensionPage && !hasTab) {
-    return { ok: false, error: "Rejected message from unknown sender" };
-  }
-  if (!senderId && sender?.url && !fromExtensionPage && !hasTab) {
-    return { ok: false, error: "Rejected message from unknown sender" };
   }
 
   const fromIncognito = await senderIsIncognito(api, sender);
@@ -961,6 +1068,9 @@ async function handleMessage(
   }
 
   if (msg.type === "TEST_CONNECTION") {
+    if (!isOwnExtensionPage(api, sender)) {
+      return { ok: false, error: "Rejected message from unknown sender" };
+    }
     const start = Date.now();
     const res = await fetchRelayStatus(msg.relayUrl, msg.relayToken);
     if (!res.ok) {
@@ -981,6 +1091,14 @@ async function handleMessage(
       return { ok: false, error: verdict.error };
     }
     fromIncognito = verdict.fromIncognito;
+  } else if (msg.type === "GET_STATE" || msg.type === "GET_ACTIVE_TAB") {
+    // Non-mutating but sensitive: GET_STATE can carry the relay token and
+    // GET_ACTIVE_TAB leaks the active tab title/url. Require a verified
+    // own-extension page sender, then apply incognito privacy blanking.
+    if (!isOwnExtensionPage(api, sender)) {
+      return { ok: false, error: "Rejected message from unknown sender" };
+    }
+    fromIncognito = await senderIsIncognito(api, sender);
   }
 
   if (msg.type === "GET_ACTIVE_TAB") {
@@ -1081,13 +1199,18 @@ async function handleMessage(
       case "GET_STATE": {
         flushActiveSessionInState(state, nowMs);
         await saveRuntimeState(api, state);
+        // Only a verified own-extension page may ever receive the real relay
+        // token — never the caller's includeToken flag alone, and never in
+        // an incognito context. (Non-own senders were already rejected
+        // above; this is defense in depth at the token boundary.)
+        const verifiedOwnPage = !fromIncognito && isOwnExtensionPage(api, sender);
         return await buildPopupState(
           api,
           state,
           nowMs,
           msg.tabId,
           fromIncognito,
-          Boolean(msg.includeToken)
+          Boolean(msg.includeToken) && verifiedOwnPage
         );
       }
 
@@ -1262,6 +1385,41 @@ async function handleMessage(
         state.activeBypasses = [];
         state.lastBlockedDomain = null;
         state.activeSession = null;
+        state.pendingSyncIdempotencyKey = "";
+        // Ephemeral incognito passes must not survive a local-data wipe:
+        // clear the in-memory map, its session-storage mirror, and any
+        // per-domain bypass alarms.
+        incognitoBypasses.clear();
+        const sessionArea = getSessionStorage(api);
+        if (sessionArea?.remove) {
+          try {
+            await sessionArea.remove(INCOGNITO_BYPASS_SESSION_KEY);
+          } catch {
+            // Session storage is best-effort; in-memory map already cleared.
+          }
+        } else if (sessionArea) {
+          try {
+            await sessionStorageSet({ [INCOGNITO_BYPASS_SESSION_KEY]: {} }, api);
+          } catch {
+            // Ignore session-storage failures on clear.
+          }
+        }
+        if (api.alarms?.clear) {
+          try {
+            const allAlarms = await api.alarms.getAll?.();
+            const names = Array.isArray(allAlarms)
+              ? allAlarms
+                  .map((a) => a?.name)
+                  .filter((n): n is string => typeof n === "string" && n.startsWith(ALARM_BYPASS_PREFIX))
+              : [];
+            for (const name of names) {
+              await api.alarms.clear(name);
+            }
+          } catch {
+            // Fall back to clearing the well-known tick/pause alarms below.
+          }
+          await api.alarms.clear(ALARM_PAUSE);
+        }
         await refreshEnforcement(api, state, nowMs);
         await saveRuntimeState(api, state);
         return await buildPopupState(api, state, nowMs);
@@ -1333,7 +1491,24 @@ async function handleNavigationUrl(
       await inspectAndTrackTab(api, state, { ...tab, id: tabId, url }, nowMs, {
         countVisitIfNew: true,
       });
-    } else if (!(tab.incognito && hasEphemeralIncognitoBypass(tabId, navDomain, nowMs))) {
+    } else if (tab.incognito) {
+      // Incognito navigation: ONLY the ephemeral per-tab pass may exempt a
+      // tab. Persisted state.activeBypasses (granted from a normal window)
+      // must never leak into private browsing — evaluate with no bypasses.
+      if (!hasEphemeralIncognitoBypass(tabId, navDomain, nowMs)) {
+        const decision = evaluateBlock(url, state.settings, state.relayStatus, [], nowMs);
+        if (decision.blocked && decision.domain) {
+          await redirectTabToBlocked(
+            api,
+            state,
+            { ...tab, id: tabId, url },
+            decision.domain,
+            decision.reason,
+            nowMs
+          );
+        }
+      }
+    } else {
       const decision = evaluateBlock(
         url,
         state.settings,
@@ -1373,6 +1548,10 @@ export function registerBackgroundListeners(api: ExtensionApi): void {
       await withLock(async () => {
         const nowMs = Date.now();
         const state = await loadRuntimeState(api, nowMs);
+        // Flush (not discard) the pre-restart session seconds into
+        // localDays/pendingDeltas before nulling the session, so browsing
+        // time accrued before shutdown is not lost.
+        flushActiveSessionInState(state, nowMs);
         state.activeSession = null;
         await ensureAlarms(api);
         await saveRuntimeState(api, state);

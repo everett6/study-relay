@@ -23,6 +23,10 @@ export interface PushBrowserUsagePayload {
   bypasses?: number;
   bypass_logs?: BrowserBypassLog[];
   config?: BrowserFocusConfig;
+  /** Per-batch idempotency key (also sent as X-Idempotency-Key header). */
+  idempotency_key?: string;
+  /** Alias accepted on input; normalized to `idempotency_key` on the wire. */
+  idempotencyKey?: string;
 }
 
 export interface PushBrowserUsageResponse {
@@ -96,7 +100,11 @@ export function sanitizeRelayUrl(rawUrl: string | null | undefined): string | nu
   return `${parsed.origin}${cleanPath}`;
 }
 
-function buildHeaders(token: string, hasJsonBody: boolean): Record<string, string> {
+function buildHeaders(
+  token: string,
+  hasJsonBody: boolean,
+  idempotencyKey?: string
+): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: "application/json",
   };
@@ -108,7 +116,65 @@ function buildHeaders(token: string, hasJsonBody: boolean): Record<string, strin
     headers["X-Relay-Token"] = cleanToken;
     headers["Authorization"] = `Bearer ${cleanToken}`;
   }
+  const cleanKey = idempotencyKey?.trim();
+  if (cleanKey) {
+    headers["X-Idempotency-Key"] = cleanKey.slice(0, 128);
+  }
   return headers;
+}
+
+/** Max relay response body accepted for JSON parsing (~2MB). */
+export const MAX_RELAY_RESPONSE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Read a response body with a hard size cap before JSON.parse. Prefers a
+ * streaming reader (LimitReader equivalent) so an oversized/never-ending
+ * body is aborted early; falls back to text()+length check when the
+ * response has no readable body stream (e.g. test doubles).
+ */
+export async function readBoundedResponseText(res: Response): Promise<string> {
+  const body = (res as { body?: unknown }).body as
+    | { getReader?: () => { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel?: () => Promise<void> } }
+    | null
+    | undefined;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.length > 0) {
+        total += value.length;
+        if (total > MAX_RELAY_RESPONSE_BYTES) {
+          try {
+            await reader.cancel?.();
+          } catch {
+            // Ignore cancel failures; the size error below is authoritative.
+          }
+          throw new Error("Relay response too large");
+        }
+        chunks.push(value);
+      }
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return new TextDecoder().decode(merged);
+  }
+  const text = await res.text();
+  if (text.length > MAX_RELAY_RESPONSE_BYTES) {
+    throw new Error("Relay response too large");
+  }
+  return text;
+}
+
+async function readBoundedJson<T>(res: Response): Promise<T> {
+  const text = await readBoundedResponseText(res);
+  return JSON.parse(text) as T;
 }
 
 export function timeoutSignal(ms: number): AbortSignal | undefined {
@@ -125,11 +191,11 @@ export function timeoutSignal(ms: number): AbortSignal | undefined {
 
 async function parseErrorMessage(res: Response): Promise<string> {
   try {
-    const body = (await res.json()) as { error?: string; message?: string };
+    const body = (await readBoundedJson<{ error?: string; message?: string }>(res));
     if (body?.error) return body.error;
     if (body?.message) return body.message;
   } catch {
-    // Ignore non-JSON error responses.
+    // Ignore non-JSON / oversized error responses.
   }
   return `HTTP ${res.status}`;
 }
@@ -154,13 +220,14 @@ export async function fetchRelayStatus(
     const res = await fetchImpl(`${baseUrl}/api/extension/status`, {
       method: "GET",
       headers: buildHeaders(relayToken, false),
+      redirect: "error",
       signal: timeoutSignal(10_000),
     });
     if (!res.ok) {
       const msg = await parseErrorMessage(res);
       return { ok: false, error: msg, status: res.status };
     }
-    const data = (await res.json()) as RelayStatusSnapshot;
+    const data = await readBoundedJson<RelayStatusSnapshot>(res);
     return { ok: true, data, status: res.status };
   } catch (err) {
     return {
@@ -177,7 +244,8 @@ export async function pushBrowserUsage(
   relayUrl: string,
   relayToken: string,
   payload: PushBrowserUsagePayload,
-  fetchImpl: FetchLike = globalThis.fetch
+  fetchImpl: FetchLike = globalThis.fetch,
+  idempotencyKey?: string
 ): Promise<RelayResult<PushBrowserUsageResponse>> {
   const baseUrl = sanitizeRelayUrl(relayUrl);
   if (!baseUrl) {
@@ -186,19 +254,30 @@ export async function pushBrowserUsage(
   if (typeof fetchImpl !== "function") {
     return { ok: false, error: "Fetch API unavailable" };
   }
+  // Explicit param wins; otherwise fall back to a payload-carried key. The
+  // wire field is exactly `idempotency_key` (server dedupe, #541); the
+  // X-Idempotency-Key header carries the same value.
+  const cleanKey =
+    (idempotencyKey ?? payload.idempotency_key ?? payload.idempotencyKey)?.trim().slice(0, 128) ||
+    undefined;
+  const { idempotencyKey: _alias, ...payloadNoAlias } = payload;
+  const bodyPayload: PushBrowserUsagePayload = cleanKey
+    ? { ...payloadNoAlias, idempotency_key: cleanKey }
+    : payloadNoAlias;
 
   try {
     const res = await fetchImpl(`${baseUrl}/api/usage/browser`, {
       method: "POST",
-      headers: buildHeaders(relayToken, true),
-      body: JSON.stringify(payload),
+      headers: buildHeaders(relayToken, true, cleanKey),
+      body: JSON.stringify(bodyPayload),
+      redirect: "error",
       signal: timeoutSignal(10_000),
     });
     if (!res.ok) {
       const msg = await parseErrorMessage(res);
       return { ok: false, error: msg, status: res.status };
     }
-    const data = (await res.json()) as PushBrowserUsageResponse;
+    const data = await readBoundedJson<PushBrowserUsageResponse>(res);
     return { ok: true, data, status: res.status };
   } catch (err) {
     return {
@@ -323,13 +402,14 @@ async function postExtensionJson<T>(
       method: "POST",
       headers: buildHeaders(relayToken, true),
       body: JSON.stringify(payload),
+      redirect: "error",
       signal: timeoutSignal(10_000),
     });
     if (!res.ok) {
       const msg = await parseErrorMessage(res);
       return { ok: false, error: msg, status: res.status };
     }
-    const data = (await res.json()) as T;
+    const data = await readBoundedJson<T>(res);
     return { ok: true, data, status: res.status };
   } catch (err) {
     return {

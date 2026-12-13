@@ -153,7 +153,8 @@ func TestReplanServerKeepsDailyLimitAndLateBedtime(t *testing.T) {
 	now := clock.Now().In(s.loc)
 	st := DefaultState()
 	st.Rules.SleepCutoff = "00:30"
-	st.Rules.DailyStudyMin = 60
+	daily60 := 60
+	st.Rules.DailyStudyMin = &daily60
 	st.Buckets = []Bucket{{Key: "AIME", Name: "AIME", TargetHours: 40}}
 	ReplanServer(st, now, s.newID, s.loc)
 	perDay := map[string]int{}

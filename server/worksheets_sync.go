@@ -259,6 +259,12 @@ func (s *Server) pushWorksheet(ctx context.Context, id string) error {
 		return fmt.Errorf("read vault file: %w", err)
 	}
 	name := drivepdf.SanitizeFilename(w.Title, strings.TrimPrefix(ext, "."))
+	if w.DriveFileID != "" && w.DriveFilename != "" {
+		// Reuse the existing remote name so the rclone path (copyto by name)
+		// overwrites the same Drive file instead of creating a duplicate on
+		// every title edit (REST PATCHes by ID; rclone has no ID upload).
+		name = w.DriveFilename
+	}
 	remote, upErr := cfg.UploadFile(ctx, folder, name, data, w.DriveFileID)
 	_, _, err = s.store.Update(func(st *State) error {
 		cur := worksheetByID(st, id)
@@ -439,19 +445,61 @@ func (s *Server) renderAndPush(ctx context.Context, id string) error {
 		return s.pushWorksheet(ctx, id)
 	}
 	snapshot := *w
+	baseUpdatedAt := snapshot.UpdatedAt
 	files, primary, hasPDF, hasMD, hasHTML := renderWorksheetFiles(&snapshot)
+	// Back up any existing vault files so a stale/aborted stamp can restore
+	// the bytes that match the stored state (state↔vault consistency).
+	type vaultBackup struct {
+		ext  string
+		data []byte
+	}
+	var backups []vaultBackup
+	if v, verr := s.worksheetVault(); verr == nil {
+		for _, f := range files {
+			if old, rerr := v.ReadFile(id, f.ext); rerr == nil {
+				backups = append(backups, vaultBackup{f.ext, old})
+			}
+		}
+	}
+	restoreVault := func() {
+		v, verr := s.worksheetVault()
+		if verr != nil {
+			return
+		}
+		backedUp := map[string]bool{}
+		for _, b := range backups {
+			backedUp[b.ext] = true
+			_, _, _ = v.WriteFile(id, b.ext, b.data)
+		}
+		// Exts with no prior file: remove the just-written bytes (orphan cleanup).
+		for _, f := range files {
+			if !backedUp[f.ext] {
+				_ = v.Delete(id, f.ext)
+			}
+		}
+	}
 	sizes, err := s.writeWorksheetFiles(id, files)
 	if err != nil {
+		restoreVault()
 		return err
 	}
-	if _, _, err := s.store.Update(func(st *State) error {
+	_, _, err = s.store.Update(func(st *State) error {
 		cur := worksheetByID(st, id)
 		if cur == nil {
 			return fmt.Errorf("worksheet %s not found", id)
 		}
+		if cur.UpdatedAt != baseUpdatedAt {
+			return errNoChange // changed since preview: discard stale render
+		}
 		applyRenderedFlags(cur, primary, hasPDF, hasMD, hasHTML, sizes)
 		return nil
-	}); err != nil {
+	})
+	if err == errNoChange {
+		restoreVault()
+		return s.pushWorksheet(ctx, id)
+	}
+	if err != nil {
+		restoreVault()
 		return err
 	}
 	return s.pushWorksheet(ctx, id)
@@ -509,17 +557,37 @@ func (s *Server) reconcileRemote(ctx context.Context, f DriveFolder, rf drivesyn
 			statsMu.Unlock()
 			return nil
 		}
+		// Hoist the vault write BEFORE store.Update (disk I/O must not hold
+		// store.mu); staleness is rechecked inside Update against the
+		// snapshot taken above, and the prior bytes are restored on abort.
+		var prevData []byte
+		hasPrev := false
+		if v, verr := s.worksheetVault(); verr != nil {
+			return verr
+		} else {
+			if old, rerr := v.ReadFile(existing.ID, ext); rerr == nil {
+				prevData, hasPrev = old, true
+			}
+			if _, _, verr := v.WriteFile(existing.ID, ext, data); verr != nil {
+				return verr
+			}
+		}
+		restorePrev := func() {
+			if v, verr := s.worksheetVault(); verr == nil {
+				if hasPrev {
+					_, _, _ = v.WriteFile(existing.ID, ext, prevData)
+				} else {
+					_ = v.Delete(existing.ID, ext) // no prior file: remove orphan bytes
+				}
+			}
+		}
 		_, _, err = s.store.Update(func(st *State) error {
 			w := worksheetByID(st, existing.ID)
 			if w == nil {
-				return nil
+				return errNoChange
 			}
-			v, verr := s.worksheetVault()
-			if verr != nil {
-				return verr
-			}
-			if _, _, verr := v.WriteFile(w.ID, ext, data); verr != nil {
-				return verr
+			if w.UpdatedAt != localUpdated || w.DriveModTime != localMod || w.RemoteMD5 != localMD5 {
+				return errNoChange // local copy moved on since the decision
 			}
 			prevStatus := w.SyncStatus
 			w.MimeType, w.Content, w.Problems = fileMime(rf.MimeType), "", nil // now a stored file
@@ -540,6 +608,14 @@ func (s *Server) reconcileRemote(ctx context.Context, f DriveFolder, rf drivesyn
 			setFormatFlags(w, ext)
 			return nil
 		})
+		if err == errNoChange {
+			restorePrev()
+			return nil
+		}
+		if err != nil {
+			restorePrev()
+			return err
+		}
 		if err == nil {
 			statsMu.Lock()
 			stats.Pulled++
@@ -560,6 +636,7 @@ func (s *Server) addPulledLocked(f DriveFolder, rf drivesync.RemoteFile, data []
 	} else if _, _, verr := v.WriteFile(id, ext, data); verr != nil {
 		return verr
 	}
+	addedPulled := false
 	_, _, err := s.store.Update(func(st *State) error {
 		if worksheetByDriveFile(st, rf.ID) != nil {
 			return nil
@@ -575,8 +652,14 @@ func (s *Server) addPulledLocked(f DriveFolder, rf drivesync.RemoteFile, data []
 		setFormatFlags(&w, ext)
 		w.DownloadURL = "/api/worksheets/" + id + "/download?format=" + strings.TrimPrefix(ext, ".")
 		st.Worksheets = append(st.Worksheets, w)
+		addedPulled = true
 		return nil
 	})
+	if err != nil || !addedPulled {
+		if v, verr := s.worksheetVault(); verr == nil {
+			_ = v.DeleteAll(id) // orphan cleanup: deduped or failed Update
+		}
+	}
 	return err
 }
 

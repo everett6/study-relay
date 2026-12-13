@@ -3,7 +3,7 @@ import { CfCScheduler, features, timespans } from "../src/ai/cfcScheduler";
 import { fitContext, isPlanningRequest, moduleText } from "../src/ai/context";
 import { buildMatrixDistillPrompt, distillMatrixWithFreeModel, type DistillApiFn } from "../src/ai/distill";
 import { intendedTools, parseCommon, parseHabit, validateCalls, validateSchedulePatch } from "../src/ai/heuristics";
-import { parseJSONReply, parseToolXML, plannerSystem } from "../src/ai/llmClient";
+import { parseJSONReply, parseToolXML, plannerSystem, LLMClient } from "../src/ai/llmClient";
 import { reconcile, recordSession } from "../src/ai/momentum";
 import { removeNote, repairCalls, ungroundedClaims } from "../src/ai/memory";
 import { clockTimes, ground, pm } from "../src/ai/smallModel";
@@ -256,6 +256,99 @@ describe("engine fixes (audit #464 items 4/14/17)", () => {
     const t = store.state.tasks.find((x) => x.id === "t1")!;
     expect(t.human_minutes).toBe(45);
     expect(t.est_source).toBe("human");
+  });
+
+  it("applyMatrixDistill records the new AI estimate without training CfC on model-vs-model ratios (audit #524 #1)", () => {
+    const st = defaultState();
+    st.tasks = [makeTask({ id: "t1", human_minutes: undefined, llm_minutes: 30, estimated_minutes: 30 })];
+    const { engine, store } = engineWith(st);
+    const before = engine.cfc.updates;
+    engine.applyMatrixDistill([{ task_id: "t1", priority: "high", do_today: true, est_minutes: 90, cognitive_load: 3 }]);
+    expect(engine.cfc.updates).toBe(before);
+    const t = store.state.tasks.find((x) => x.id === "t1")!;
+    expect(t.llm_minutes).toBe(90);
+    expect(t.estimated_minutes).toBe(90);
+    expect(t.est_source).toBe("llm");
+    expect(t.human_minutes).toBeUndefined();
+  });
+
+  it("applyHomeworkDistill records the new AI estimate without training CfC (audit #524 #1)", () => {
+    const st = defaultState();
+    st.tasks = [makeTask({ id: "t1", human_minutes: undefined, llm_minutes: 30, estimated_minutes: 30 })];
+    const { engine, store } = engineWith(st);
+    const before = engine.cfc.updates;
+    engine.applyHomeworkDistill("t1", { est_minutes: 90, cognitive_load: 4, first_step: "Open the lab", steps: [{ title: "Read", minutes: 30, load: 3 }] });
+    expect(engine.cfc.updates).toBe(before);
+    const t = store.state.tasks.find((x) => x.id === "t1")!;
+    expect(t.llm_minutes).toBe(90);
+    expect(t.estimated_minutes).toBe(90);
+    expect(t.cognitive_load).toBe(4);
+  });
+
+  it("completeBlock top-up trains CfC + momentum on the FINAL minutes, exactly once (audit #524 #4)", () => {
+    const st = defaultState();
+    const task = makeTask({ id: "t1", human_minutes: undefined, llm_minutes: 45, estimated_minutes: 45, logged_minutes: 0 });
+    st.tasks = [task];
+    st.blocks = [{
+      id: "b1", date: "2026-11-26", start: "2026-11-26T16:00", end: "2026-11-26T16:45",
+      kind: "task", bucket: "Biology", title: "Lab report", load: 5, quiet: true, locked: false, status: "planned", task_id: "t1",
+    }];
+    // This block's own timer is running with only ~2 min elapsed (the stub).
+    st.timer = {
+      state: "running", bucket: "Biology", task_id: "t1", block_id: "b1",
+      planned_min: 45, started_at: new Date(NOW.getTime() - 2 * 60000).toISOString(), elapsed_sec: 0,
+    };
+    const { engine, store } = engineWith(st);
+    const before = engine.cfc.updates;
+    engine.completeBlock("b1", 90); // user-confirmed actual: 90, not the 2-min stub
+    expect(engine.cfc.updates).toBe(before + 1); // exactly one observe, no double-train
+    const last = engine.cfc.history[engine.cfc.history.length - 1];
+    expect(last?.y).toBeCloseTo(Math.log(90 / 45), 5); // final actual / estimate
+    const ses = store.state.sessions.filter((s) => s.task_id === "t1");
+    expect(ses).toHaveLength(1);
+    expect(ses[0].actual_min).toBe(90);
+    expect(store.state.tasks.find((t) => t.id === "t1")?.logged_minutes).toBe(90);
+    // Momentum recorded the final minutes too (a hit at >= 80% of planned).
+    const ev = (store.state.momentum?.events ?? []).filter((e) => e.key === "b1");
+    expect(ev).toHaveLength(1);
+    expect(ev[0].minutes).toBe(90);
+    expect(ev[0].kind).toBe("hit");
+  });
+
+  it("tryOut trials run on the ready clone and restore the parent LLM trace state (verify-r3 RISK:7)", async () => {
+    const st = defaultState();
+    st.tasks = [makeTask({ id: "t1", title: "Lab report" })];
+    const store = new Store(null, false);
+    store.state = st;
+    const llm = new LLMClient();
+    let chats = 0;
+    // Pretend the real model is loaded: ready status + a fake engine whose chat
+    // writes trace fields on the LOADING client (like the native closure does).
+    (llm as unknown as { status: unknown }).status = { state: "ready", progress: 1, text: "ready", model: "relay:auto" };
+    (llm as unknown as { engine: unknown }).engine = {
+      chat: async () => {
+        chats++;
+        llm.lastNotice = "trial pollution";
+        llm.lastUsage = { prompt_tokens: 1, completion_tokens: 1, reasoning_tokens: 0, cached_tokens: 0, cost: 0, context_window: 1000, model: "trial" } as never;
+        return JSON.stringify({ steps: [{ step: "Read the lab", minutes: 30, load: 3 }, { step: "Write it up", minutes: 30, load: 3 }] });
+      },
+    };
+    llm.lastNotice = "parent notice";
+    llm.lastRepairs = ["parent repair"];
+    const engine = new Engine(store, llm, () => NOW);
+    // Invoke tryOut directly (run() would also need a full command round-trip):
+    // the trial's plan_work must reach the model via the clone's breakDown…
+    const tryOut = (engine as unknown as { tryOut: (calls: unknown[], text: string, now: Date) => Promise<{ outcomes: { tone?: string }[] }> }).tryOut.bind(engine);
+    const tried = await tryOut(
+      [{ tool: "plan_work", args: { items: [{ what: "Lab report", minutes: 60 }], date: "2026-11-27", window: null } }],
+      "plan the lab report friday", NOW,
+    );
+    expect(chats).toBeGreaterThan(0);
+    expect(tried.outcomes[0].tone).toBe("ok");
+    // …and the shared-engine trace writes during the trial must be rolled back.
+    expect(llm.lastNotice).toBe("parent notice");
+    expect(llm.lastUsage).toBeNull();
+    expect(llm.lastRepairs).toEqual(["parent repair"]);
   });
 
   it("clear_day leaves a blackout even with 0 blocks and spares piano", async () => {

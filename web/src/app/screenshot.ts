@@ -9,6 +9,10 @@ type TextDetectorCtor = new () => { detect(img: ImageBitmap): Promise<{ rawValue
 
 let worker: Promise<{ recognize(img: Blob): Promise<{ data: { text: string } }>; terminate(): Promise<unknown> }> | null = null;
 let idleTimer: ReturnType<typeof setTimeout> | null = null;
+/** Serializes OCR: concurrent readImage calls share one worker, so queue them
+ *  instead of racing recognize/terminate/idle-cleanup on the same worker. */
+let ocrChain: Promise<unknown> = Promise.resolve();
+let ocrInFlight = 0;
 
 function scheduleWorkerCleanup() {
   if (idleTimer) clearTimeout(idleTimer);
@@ -19,10 +23,19 @@ function scheduleWorkerCleanup() {
   }, 60_000);
 }
 
+function clearIdleTimer() {
+  if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+}
+
 /** Downscale large screenshots (>1600px) before OCR to prevent WASM/canvas OOM spikes. */
 async function downscaleForOCR(file: Blob): Promise<Blob> {
   if (typeof createImageBitmap !== "function" || typeof document === "undefined") return file;
-  const bmp = await createImageBitmap(file);
+  let bmp: ImageBitmap;
+  try {
+    bmp = await createImageBitmap(file);
+  } catch {
+    return file;
+  }
   try {
     const maxEdge = 1600;
     if (bmp.width <= maxEdge && bmp.height <= maxEdge) return file;
@@ -39,16 +52,35 @@ async function downscaleForOCR(file: Blob): Promise<Blob> {
   }
 }
 
-/** OCR in the browser. Uses the built-in TextDetector when present, otherwise tesseract.js (lazy-loaded). */
-export async function readImage(file: Blob, onProgress: (p: number, msg: string) => void = () => {}): Promise<string> {
+/** OCR in the browser. Uses the built-in TextDetector when present, otherwise tesseract.js (lazy-loaded).
+ *  Concurrent calls are serialized onto the shared worker (see ocrChain). */
+export function readImage(file: Blob, onProgress: (p: number, msg: string) => void = () => {}): Promise<string> {
+  const run = () => readImageOnce(file, onProgress);
+  if (ocrInFlight === 0) {
+    ocrInFlight++;
+    const p = run();
+    ocrChain = p.then(() => { ocrInFlight--; }, () => { ocrInFlight--; });
+    return p;
+  }
+  ocrInFlight++;
+  const p = ocrChain.then(run, run);
+  ocrChain = p.then(() => { ocrInFlight--; }, () => { ocrInFlight--; });
+  return p;
+}
+
+async function readImageOnce(file: Blob, onProgress: (p: number, msg: string) => void = () => {}): Promise<string> {
+  clearIdleTimer();
   const TD = (window as unknown as { TextDetector?: TextDetectorCtor }).TextDetector;
   if (TD) {
-    const bmp = await createImageBitmap(file);
+    let bmp: ImageBitmap | null = null;
     try {
-      const lines = await new TD().detect(bmp);
-      if (lines.length) return lines.map((l) => l.rawValue).join("\n");
+      try { bmp = await createImageBitmap(file); } catch { bmp = null; }
+      if (bmp) {
+        const lines = await new TD().detect(bmp);
+        if (lines.length) return lines.map((l) => l.rawValue).join("\n");
+      }
     } catch { /* fall through */ } finally {
-      bmp.close();
+      bmp?.close();
     }
   }
   const input = await downscaleForOCR(file);
@@ -56,10 +88,20 @@ export async function readImage(file: Blob, onProgress: (p: number, msg: string)
   worker ??= import("tesseract.js").then((T) => T.createWorker("eng", 1, {
     logger: (m: { status: string; progress: number }) => onProgress(m.progress, m.status),
   }));
-  const w = await worker;
+  let w: Awaited<typeof worker>;
+  try {
+    w = await worker;
+  } catch (e) {
+    worker = null;
+    throw e;
+  }
   try {
     const r = await w.recognize(input);
     return r.data.text;
+  } catch (e) {
+    worker = null;
+    try { await w.terminate(); } catch { /* already gone */ }
+    throw e;
   } finally {
     scheduleWorkerCleanup();
   }

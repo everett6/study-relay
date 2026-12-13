@@ -297,6 +297,75 @@ export function sanitizeHttpUrl(
 }
 
 /**
+ * Validate a relay URL with the relay restriction, falling back to a known
+ * safe relay URL (the localhost default) when the stored value is missing or
+ * would be rejected (e.g. a public http:// URL that must never be opened).
+ */
+export function sanitizeRelayUrlOrFallback(
+  raw: string | null | undefined,
+  fallback = DEFAULT_RELAY_URL
+): string {
+  return (
+    parseSafeRelayUrl(raw) ??
+    parseSafeRelayUrl(fallback) ??
+    DEFAULT_RELAY_URL
+  );
+}
+
+function hostnameFromUrlOrHost(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(
+      /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) || trimmed.startsWith("//")
+        ? trimmed.startsWith("//")
+          ? `https:${trimmed}`
+          : trimmed
+        : `https://${trimmed}`
+    );
+    if (parsed.hostname) return parsed.hostname;
+  } catch {
+    // Fall through to manual bare-host parsing below.
+  }
+  // Bare host[:port][/path] or bracketed IPv6 that URL parsing rejected.
+  let host = trimmed.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/, 1)[0] ?? "";
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    host = end >= 0 ? host.slice(1, end) : host.slice(1);
+  } else {
+    host = host.replace(/:\d+$/, "");
+  }
+  return host || null;
+}
+
+function normalizeHostnameForCompare(hostname: string): string {
+  let host = hostname.toLowerCase().trim();
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  host = host.replace(/\.$/, "");
+  if (host.startsWith("www.")) host = host.slice(4);
+  return host;
+}
+
+/**
+ * True when `urlStr`'s hostname is the relay host (or a subdomain of it).
+ * Compares URL hostnames directly so localhost and IP-literal relay hosts
+ * (which normalizeDomainToken rejects) work correctly.
+ */
+export function isRelayHost(
+  urlStr: string | null | undefined,
+  relayUrlStr: string | null | undefined
+): boolean {
+  const candidateRaw = hostnameFromUrlOrHost(urlStr);
+  const relayRaw = hostnameFromUrlOrHost(relayUrlStr);
+  if (!candidateRaw || !relayRaw) return false;
+  const candidate = normalizeHostnameForCompare(candidateRaw);
+  const relay = normalizeHostnameForCompare(relayRaw);
+  if (!candidate || !relay) return false;
+  return candidate === relay || candidate.endsWith("." + relay);
+}
+
+/**
  * Strictly validate a hostname to alphanumeric characters, dots, and hyphens.
  */
 export function isValidDomain(raw: string | null | undefined): boolean {
@@ -419,6 +488,35 @@ export async function openSafeUrl(
   options?: { currentTab?: boolean; fallback?: string }
 ): Promise<void> {
   const safe = sanitizeHttpUrl(rawUrl, options?.fallback ?? DEFAULT_RELAY_URL);
+  if (options?.currentTab) {
+    window.location.assign(safe);
+    return;
+  }
+  try {
+    const api = getExtensionApi();
+    if (api?.tabs?.create) {
+      await api.tabs.create({ url: safe });
+      return;
+    }
+  } catch {
+    // Fall back to window.open below if tabs.create fails.
+  }
+  window.open(safe, "_blank", "noopener,noreferrer");
+}
+
+/**
+ * Open a relay URL only after relay validation (parseSafeRelayUrl), so a
+ * public http:// relay URL is never opened and cannot leak the relay token
+ * in cleartext. Falls back to the localhost default when invalid.
+ */
+export async function openSafeRelayUrl(
+  rawUrl: string | null | undefined,
+  options?: { currentTab?: boolean; fallback?: string }
+): Promise<void> {
+  const safe = sanitizeRelayUrlOrFallback(
+    rawUrl,
+    options?.fallback ?? DEFAULT_RELAY_URL
+  );
   if (options?.currentTab) {
     window.location.assign(safe);
     return;

@@ -179,14 +179,47 @@ func TestRenderPDF_MultiPage(t *testing.T) {
 	}
 
 	pdf := RenderPDF("Multi-page Test", "Course", "Subtitle", "Intro content", problems)
-
-	// Should have multiple pages (check for multiple Page objects in xref)
 	pdfStr := string(pdf)
 
-	// Count page objects in trailer /Pages
-	if !strings.Contains(pdfStr, "/Count 2") && !strings.Contains(pdfStr, "/Count 3") &&
-		!strings.Contains(pdfStr, "/Count 4") && !strings.Contains(pdfStr, "/Count 5") {
-		t.Logf("PDF may not have multi-page structure: %s", pdfStr[:min(500, len(pdfStr))])
+	// Parse /Count N from the Pages object.
+	var count int
+	idx := strings.Index(pdfStr, "/Count ")
+	if idx < 0 {
+		t.Fatal("missing /Count in Pages object")
+	}
+	if _, err := fmt.Sscanf(pdfStr[idx:], "/Count %d", &count); err != nil {
+		t.Fatalf("parse /Count: %v", err)
+	}
+	if count < 2 {
+		t.Fatalf("expected multi-page PDF (/Count >= 2), got /Count %d", count)
+	}
+
+	// Every page must have its own content stream: exactly /Count
+	// content streams, page objects, and /Contents references.
+	if n := strings.Count(pdfStr, "/Type /Page "); n != count {
+		t.Errorf("page objects = %d, want %d (/Count)", n, count)
+	}
+	if n := strings.Count(pdfStr, "<< /Length "); n != count {
+		t.Errorf("content streams = %d, want %d (one per page)", n, count)
+	}
+	if n := strings.Count(pdfStr, "/Contents "); n != count {
+		t.Errorf("/Contents refs = %d, want %d", n, count)
+	}
+	kids := pdfStr[strings.Index(pdfStr, "/Kids ["):]
+	kids = kids[:strings.Index(kids, "]")+1]
+	if n := strings.Count(kids, " 0 R"); n != count {
+		t.Errorf("/Kids entries = %d, want %d: %s", n, count, kids)
+	}
+
+	// Text from late problems must be present (not truncated to page 1).
+	if !strings.Contains(pdfStr, "Problem 50") {
+		t.Error("last problem missing from PDF content")
+	}
+	extracted := ExtractReadableText("multi.pdf", "application/pdf", pdf)
+	// Extraction caps at 16KB, so with 50 verbose problems the tail may be
+	// cut; require substantial multi-page coverage instead of Problem 50.
+	if !strings.Contains(extracted, "Problem 10") {
+		t.Errorf("extracted text missing later problems: %q", extracted[:min(200, len(extracted))])
 	}
 
 	// Basic validity

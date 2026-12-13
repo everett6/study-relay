@@ -78,21 +78,30 @@ func recordGrades(list []CourseGrade, fresh []gradeIn, now time.Time) []CourseGr
 				break
 			}
 		}
+		if i < 0 { // loose match (TS matchCourse): normalized-name equality/prefix
+			for j := range out {
+				if normCourseName(out[j].Course) == normCourseName(f.Course) {
+					i = j
+					break
+				}
+			}
+		}
 		if i < 0 {
 			out = append(out, CourseGrade{Course: f.Course, History: []GradePoint{}})
 			i = len(out) - 1
 		}
 		g := &out[i]
 		g.History = append([]GradePoint(nil), g.History...)
-		g.Updated = now.Format(localLayout)
 		if f.Grade != nil {
 			g.Grade = f.Grade
 		}
 		if f.Score == nil {
 			// Canvas temporarily omitting a score must not wipe the last known
-			// score/history (gradeTrend/gradeFocus would lose the trend).
+			// score/history (gradeTrend/gradeFocus would lose the trend), and
+			// must not bump Updated (gradesStale would call it fresh).
 			continue
 		}
+		g.Updated = now.Format(localLayout)
 		v := round1(*f.Score)
 		g.Score = &v
 		if n := len(g.History); n > 0 && g.History[n-1].Date == day {

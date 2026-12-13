@@ -34,7 +34,7 @@ type View = "today" | "week" | "board" | "tasks" | "inbox";
 
 // ------------------------------------------------------------------ worksheets (Google Drive vault)
 let tasksMode: "list" | "matrix" | "classwork" | "worksheets" = "list";
-let wsQuery = "", wsTrack = "", wsBusy = false, wsLoaded = false;
+let wsQuery = "", wsTrack = "", wsBusy = false, wsLoaded = false, wsFoldersLoaded = false;
 let wsWorksheets: WorksheetItem[] = [], wsFolders: DriveFolderItem[] = [];
 let wsStatus: DriveStatusInfo | null = null, wsLastSync: string | undefined;
 
@@ -49,6 +49,7 @@ async function refreshWorksheets(sync = false): Promise<void> {
     wsStatus = res.status ?? null;
     wsLastSync = res.last_sync;
     wsLoaded = true;
+    wsFoldersLoaded = true;
   } catch (err) {
     toast(`Worksheets unavailable: ${(err as Error).message}`, "warn");
   } finally {
@@ -84,6 +85,24 @@ async function worksheetDownload(w: WorksheetItem, format: "pdf" | "md" | "html"
   }
 }
 
+/** Download by worksheet id when no full WorksheetItem (or download_url) is at hand (#523 #13). */
+async function worksheetDownloadById(worksheetId: string, title?: string, fallbackUrl?: string): Promise<void> {
+  try {
+    await downloadWorksheetFile(worksheetId, "pdf", title || "worksheet");
+  } catch (err) {
+    if (fallbackUrl) { window.open(fallbackUrl, "_blank", "noopener"); return; }
+    toast(`Download failed: ${(err as Error).message}`, "warn");
+  }
+}
+
+/** Relay-pushed worksheets win once loaded (even when genuinely empty); the fetched cache is
+ *  only a fallback before the first successful fetch, so an empty server list never
+ *  resurrects stale cached entries (#523 #12). */
+const relayWorksheets = (): WorksheetItem[] =>
+  (wsLoaded ? wsWorksheets : (store.state.worksheets?.length ? store.state.worksheets : wsWorksheets));
+const relayFolders = (): DriveFolderItem[] =>
+  (wsFoldersLoaded ? wsFolders : (store.state.drive_folders?.length ? store.state.drive_folders : wsFolders));
+
 /** Seed the relay's track Drive folders once per session (safe when offline/unconfigured). */
 let trackSeedDone = false;
 async function seedTrackDriveFolders(): Promise<void> {
@@ -103,24 +122,25 @@ function taskWorksheetBar(t: Task): HTMLElement | null {
     downloadUrl: t.download_url,
     driveUrl: t.drive_url,
     onDownload: () => {
-      const w = (store.state.worksheets ?? wsWorksheets).find((x) => x.id === t.worksheet_id);
+      const w = relayWorksheets().find((x) => x.id === t.worksheet_id);
       if (w) void worksheetDownload(w, "pdf");
+      else if (t.worksheet_id) void worksheetDownloadById(t.worksheet_id, t.title, t.download_url);
       else if (t.download_url) window.open(t.download_url, "_blank", "noopener");
     },
   });
 }
 
 /** The Worksheets tab inside Tasks. */
-function WorksheetsPanel(s: State): HTMLElement {
-  const worksheets = (s.worksheets?.length ? s.worksheets : wsWorksheets).filter((w) =>
+function WorksheetsPanel(_s: State): HTMLElement {
+  const worksheets = relayWorksheets().filter((w) =>
     (!wsQuery || `${w.title} ${w.subtitle ?? ""} ${w.course ?? ""} ${w.track ?? ""}`.toLowerCase().includes(wsQuery.toLowerCase()))
     && (!wsTrack || w.track === wsTrack));
-  const allWs = s.worksheets?.length ? s.worksheets : wsWorksheets;
+  const allWs = relayWorksheets();
   const allTracks = [...new Set(allWs.map((w) => w.track).filter(Boolean) as string[])];
   return renderWorksheetsPanel({
     worksheets,
     allTracks,
-    folders: s.drive_folders?.length ? s.drive_folders : wsFolders,
+    folders: relayFolders(),
     status: wsStatus,
     lastSync: wsLastSync,
     query: wsQuery,
@@ -148,7 +168,7 @@ function openWorksheetEditor(w?: WorksheetItem): void {
   const close = sheet(w ? "Edit worksheet" : "New worksheet", h("div", { class: "stack" },
     renderWorksheetEditorForm({
       initial: w,
-      folders: (store.state.drive_folders?.length ? store.state.drive_folders : wsFolders),
+      folders: relayFolders(),
       onSubmit: (input) => {
         // Close only on success; on failure keep the sheet open so the input isn't lost.
         void worksheetAction(w ? "Worksheet saved." : "Worksheet created.", () => createOrUpdateWorksheet(input))
@@ -207,6 +227,10 @@ const color = (b: Pick<Block, "bucket">) => COLORS[b.bucket] ?? "teal";
 const mins = (b: Block) => Math.round((parseLocal(b.end).getTime() - parseLocal(b.start).getTime()) / 60000);
 const now = () => engine.clock();
 let askInFlight = false;
+/** Inbox item pre-filled into the ask box via "Event"; marked accepted only once that ask
+ *  actually succeeds with a change (#523 #8). Cleared when the draft is cleared/edited away. */
+let pendingInboxAcceptId: string | null = null;
+function clearPendingInboxAccept(): void { pendingInboxAcceptId = null; }
 
 function updateAskPrompts() {
   const prompts = document.getElementById("ask-prompts");
@@ -249,10 +273,11 @@ app.append(
         }, prompt))),
     h("form", { class: "ask", onsubmit: (e: Event) => { e.preventDefault(); void ask(); } },
       h("button", { type: "button", class: "icon-btn", "aria-label": "Attach an image", title: "Attach an image (or paste / drag one in)", onclick: pickImage }, svg(ICON.camera)),
-      h("input", { id: "ask", placeholder: "Ask your coach or tell it what to change…", autocomplete: "off", "aria-label": "Message", oninput: updateAskPrompts }),
+      h("input", { id: "ask", placeholder: "Ask your coach or tell it what to change…", autocomplete: "off", "aria-label": "Message", oninput: () => { updateAskPrompts(); if (pendingInboxAcceptId && !(document.getElementById("ask") as HTMLInputElement).value.trim()) clearPendingInboxAccept(); } }),
       h("button", { type: "button", class: "icon-btn mic", "aria-label": "Voice mode", title: "Talk to it", onclick: openVoice }, svg(ICON.mic)),
       h("button", { type: "submit", class: "icon-btn send", "aria-label": "Send" }, svg(ICON.send)))),
   h("div", { id: "spotify-dock", class: "spotify-dock card", hidden: true, "aria-label": "Focus Music" }),
+  h("div", { id: "unreadable-banner" }),
   h("div", { id: "toasts", "aria-live": "polite" }),
   h("div", { id: "overlay" }),
   h("input", { type: "file", id: "file", accept: "image/*", hidden: true, onchange: (e: Event) => {
@@ -337,7 +362,8 @@ function renderChrome() {
   document.getElementById("date")!.textContent = t.toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric" });
   const dot = document.getElementById("sync")!;
   dot.className = `sync-dot ${store.status}`;
-  dot.title = store.status === "synced" ? "Synced with relay" : store.status === "offline" ? `Offline: changes are saved and will sync (${store.lastError})` : store.status === "error" ? `The relay refused the last save: ${store.lastError}` : "Syncing…";
+  dot.title = store.status === "synced" ? "Synced with relay" : store.status === "offline" ? `Offline: changes are saved and will sync (${store.lastError})` : store.status === "error" ? `The relay refused the last save: ${store.lastError}` : (store.status as string) === "unreadable" ? `Local copy unreadable: ${store.lastError || "this browser's local storage could not be read — changes are not being saved locally"}` : "Syncing…";
+  renderUnreadableBanner();
   const newCount = s.inbox.filter((i) => i.status === "new").length + s.drafts.filter((d) => d.status === "draft" || d.status === "failed").length;
   const badge = document.getElementById("inbox-badge")!;
   badge.textContent = newCount ? String(newCount) : "";
@@ -349,14 +375,28 @@ function renderChrome() {
 }
 
 let offlineAsked = false;
+/** #529 #1: a clear, persistent warning when the local copy can't be read/written. */
+function renderUnreadableBanner(): void {
+  const host = document.getElementById("unreadable-banner");
+  if (!host) return;
+  if ((store.status as string) !== "unreadable") { host.replaceChildren(); return; }
+  host.replaceChildren(h("div", { class: "unreadable-banner card pad", role: "alert" },
+    h("strong", null, "Local copy unreadable. "),
+    h("span", null, "This browser couldn't read or save its local copy of your schedule, so edits may not be kept on this device. Your relay copy is safe — try reloading, or sign in again if this keeps happening."),
+    store.lastError ? h("span", { class: "muted small" }, ` (${store.lastError})`) : null,
+    h("button", { type: "button", class: "btn sm ghost", onclick: () => location.reload() }, "Reload")));
+}
 function askOffline(): void {
   offlineAsked = true;
-  const pick = (use: boolean) => { store.settleOffline(use); close(); };
+  let settled = false;
+  const pick = (use: boolean) => { settled = true; store.settleOffline(use); close(); };
   const close = sheet("Changes that never reached the relay", h("div", { class: "stack" },
     h("p", { class: "muted" }, "This device has changes made offline, and the relay changed too. Which copy do you want to keep? Closing this asks again next time."),
     h("div", { class: "row end" },
       h("button", { class: "btn ghost", onclick: () => pick(false) }, "Keep the relay's"),
-      h("button", { class: "btn primary", onclick: () => pick(true) }, "Use this device's"))));
+      h("button", { class: "btn primary", onclick: () => pick(true) }, "Use this device's"))),
+    // #523 #6: X/Escape/scrim dismiss leaves it unsettled — re-ask next render.
+    { onClose: () => { if (!settled) offlineAsked = false; } });
 }
 
 function render() {
@@ -1554,8 +1594,10 @@ function pickTime(bodyEl: HTMLElement, date: string) {
     let ghostShown = false;
     const startX = e.clientX, startY = e.clientY;
     const move = (ev: PointerEvent) => {
-      if (isTouch && !ghostShown) return; // touch: only a deliberate long-press/drag creates a block; plain scroll/tap passes through
-      // macOS trackpad jitter (<6px) must not spawn a drag ghost or swallow the click.
+      // Touch: a deliberate drag (past the jitter threshold) engages drag-select; a plain
+      // tap/scroll never shows the ghost and still opens the add-block sheet on release.
+      // (#523 #16 — the old `isTouch && !ghostShown` guard ran before ghostShown could ever
+      // be set for touch, so touch drag-select was dead.)
       if (!ghostShown && isClickJitter(ev.clientX - startX, ev.clientY - startY)) return;
       if (!ghostShown) { ghostShown = true; bodyEl.append(ghost); }
       to = at(ev.clientY, Math.ceil);
@@ -1570,6 +1612,7 @@ function pickTime(bodyEl: HTMLElement, date: string) {
       ghost.remove();
       if (ev.type === "pointercancel") return;
       const dragged = ghostShown && Math.abs(to - from) >= 15 && !isClickJitter(ev.clientX - startX, ev.clientY - startY);
+      void isTouch; // touch and mouse now share the same movement-threshold path above
       const a = dragged ? Math.min(from, to) : from, z = dragged ? Math.max(from, to) : from + 60;
       openAddBlock({ date, start: hmOf(a), end: hmOf(Math.min(z, 24 * 60 - 1)) });
     };
@@ -2156,8 +2199,9 @@ function TaskRow(t: Task, rank?: TaskRank, cw?: ClassworkEval) {
       (t.worksheet_id || t.download_url) ? h("button", { class: "icon-btn sm", "aria-label": `Download worksheet for ${t.title}`,
         title: "Download worksheet (PDF)", onclick: (e: Event) => {
           e.stopPropagation();
-          const w = (store.state.worksheets ?? wsWorksheets).find((x) => x.id === t.worksheet_id);
+          const w = relayWorksheets().find((x) => x.id === t.worksheet_id);
           if (w) void worksheetDownload(w, "pdf");
+          else if (t.worksheet_id) void worksheetDownloadById(t.worksheet_id, t.title, t.download_url);
           else if (t.download_url) window.open(t.download_url, "_blank", "noopener");
         } }, svg(ICON.download)) : null),
     h("button", { class: "icon-btn sm done-btn", "aria-label": `Mark ${t.title} done`, title: "Done", onclick: () => { engine.markDone(t.id); confetti(); } }, svg(ICON.check)));
@@ -2526,7 +2570,7 @@ function InboxCard(it: InboxItem, i: number) {
         engine.setInboxStatus(it.id, "accepted");
         toast("Added to your tasks.", "ok");
       } }, svg(ICON.plus), "Task"),
-      h("button", { class: "btn sm ghost", onclick: () => { const inp = document.getElementById("ask") as HTMLInputElement; inp.value = `I have ${it.subject || "an event"} on `; inp.focus(); engine.setInboxStatus(it.id, "accepted"); } }, "Event"),
+      h("button", { class: "btn sm ghost", onclick: () => { const inp = document.getElementById("ask") as HTMLInputElement; inp.value = `I have ${it.subject || "an event"} on `; pendingInboxAcceptId = it.id; updateAskPrompts(); inp.focus(); } }, "Event"),
       it.source === "email" ? h("button", { class: "btn sm ghost", onclick: () => void replyTo(it) }, svg(ICON.mail), "Reply") : null,
       h("button", { class: "btn sm ghost muted", onclick: () => engine.setInboxStatus(it.id, "dismissed") }, "Dismiss")));
 }
@@ -3039,9 +3083,19 @@ async function ask(textIn?: string, speak = false): Promise<Reply[]> {
   }
   dock.classList.add("thinking");
   const t0 = performance.now();
+  // #523 #4: snapshot pending attachments so a failed turn can restore them (withAttachments
+  // consumes + revokes them). Files survive revocation, so restore rebuilds fresh object URLs.
+  const savedAttachments = attachments.map((a) => a.file);
+  const pendingInboxId = pendingInboxAcceptId;
   try {
     const text = await withAttachments(typed);
     const replies = await engine.run(text);
+    // #523 #8: only now — the ask succeeded and actually changed something — accept the inbox item.
+    const changed = replies.some((r) => r.tone === "ok") || /is done|Added|Saved|Moved|Changed|Updated|Cleared|Planned|Stopped|Forgot|Swapped/i.test(replies.map((r) => r.text).join(" "));
+    if (pendingInboxId && changed) {
+      engine.setInboxStatus(pendingInboxId, "accepted");
+      clearPendingInboxAccept();
+    }
     const ms = Math.round(performance.now() - t0);
     const aiErr = llm.lastError;
     if (llm.ready) { aiConn = aiErr ? { ok: false, ms, error: aiErr, at: Date.now() } : { ok: true, ms, at: Date.now() }; renderModelChip(); }
@@ -3106,6 +3160,15 @@ async function ask(textIn?: string, speak = false): Promise<Reply[]> {
   } catch (e) {
     // Never leave the dock stuck on "Thinking with X…" when the turn throws.
     if (thinkBox) { thinkBox.hidden = true; thinkBox.replaceChildren(); }
+    // #523 #4: restore the composed message + attachments so nothing is silently lost.
+    if (!textIn && !input.value.trim()) {
+      input.value = typed;
+      updateAskPrompts();
+    }
+    if (savedAttachments.length && !attachments.length) {
+      attachments = savedAttachments.map((file) => ({ file, url: URL.createObjectURL(file), text: readImage(file).catch(() => "") }));
+      renderAttachments();
+    }
     toast(`Something went wrong: ${(e as Error).message ?? e}`, "warn");
     return [];
   } finally {
@@ -3153,7 +3216,16 @@ function openVoice() {
       if (!text) { said.textContent = "I didn't hear anything. Tap Done to close, or just talk."; await new Promise((r) => setTimeout(r, 600)); continue; }
       if (/^(stop|bye|goodbye|that's all|thanks|thank you|done)\.?$/i.test(text)) { await voice.speak("Talk soon!"); stop(); return; }
       orb.className = "orb thinking";
-      const replies = await engine.run(text);
+      // #523 #5: voice shares the single askInFlight mutex with typed ask() — never run
+      // two engine.run turns concurrently (they race lastReply/pendingAsk). Wait for a
+      // typed turn already in flight to finish, then take the mutex for this turn.
+      while (askInFlight && active) await new Promise((r) => setTimeout(r, 50));
+      if (!active) return;
+      askInFlight = true;
+      let replies: Reply[];
+      try { replies = await engine.run(text); }
+      catch (e) { replies = [{ tone: "warn", text: `Something went wrong: ${(e as Error).message ?? e}` }]; }
+      finally { askInFlight = false; }
       for (const r of replies) toast(r.text, r.tone ?? "info");
       answer.textContent = replies.map((r) => r.text).join(" ");
       orb.className = "orb speaking";
@@ -3539,13 +3611,26 @@ function openLoginSheet(preferPairing = false) {
   let settled = false;
   // Only settle AFTER a verified pull; on failure restore any previously-working token.
   const finishSignIn = async (prevToken: string | null) => {
-    const ok = await store.pull();
+    // After clearLocalSession(), pull() alone is generation-guarded away — load() first
+    // clears the guard/reopens the channel AND already pulls internally (store.load ends
+    // with `await this.pull()`). So when sessionCleared, load() IS the verification pull:
+    // a second pull() would return false ("nothing changed") even on a valid same-version
+    // sign-in and wrongly reject it (#561 BUG:1). Accept on synced status, not pull()'s
+    // changed-flag. Non-cleared sign-ins still verify with an explicit pull().
+    let ok: boolean;
+    if (sessionCleared) {
+      try { await store.load(); } catch { /* status/lastError below surface any failure */ }
+      ok = store.status === "synced";
+    } else {
+      ok = await store.pull();
+    }
     if (!ok || isAuthErrorText(store.lastError) || store.status !== "synced") {
       if (prevToken) localStorage.setItem("relay_token", prevToken); else localStorage.removeItem("relay_token");
       showErr("Sign-in didn't verify against the relay. Check your credentials and try again.");
       return false;
     }
     settled = true;
+    sessionCleared = false; // signed in + load()ed: background polling may resume
     tokenHintShown = false; // next auth episode may auto-open the sheet again
     store.lastError = "";
     localStorage.setItem("setup_done", "1");
@@ -3808,7 +3893,7 @@ function openProtectedBlocks() {
 
 function openStudyGraph() {
   openStudyGraphSheet({
-    state: store.state,
+    state: () => store.state,
     now,
     sheet,
     toast,
@@ -3946,8 +4031,11 @@ function openSettings() {
         h("button", { type: "button", class: "btn ghost sm", onclick: () => { const n = engine.clearSampleData(); toast(n ? `Cleared ${n} sample task(s).` : "No sample data found.", "ok"); } }, "Clear sample data"),
         h("button", { type: "button", class: "btn ghost sm", onclick: () => {
           localStorage.removeItem("relay_token");
+          sessionCleared = true; // boot 5s poll/visibility pull must not resurrect the cleared copy
           try { void Promise.resolve((store as unknown as { clearLocalSession?: () => Promise<void> | void }).clearLocalSession?.()).catch(() => {}); } catch { /* helper optional */ }
-          tokenHintShown = false;
+          // #523 #7: mark shown BEFORE the explicit open so the queued rAF render()'s auth
+          // branch never stacks a second identical login sheet on top of this one.
+          tokenHintShown = true;
           close();
           render();
           openLoginSheet();
@@ -4530,6 +4618,9 @@ async function openSetupWizard() {
 // ------------------------------------------------------------------ boot
 document.documentElement.dataset.motion = localStorage.getItem("motion") === "off" ? "off" : "on";
 let tokenHintShown = false;
+/** True between Sign out (clearLocalSession) and the next successful sign-in's store.load():
+ *  background pulls stay gated so the cleared session can't be resurrected (#529 #2 wiring). */
+let sessionCleared = false;
 {
   const m = location.hash.match(/^#pair=([A-Za-z0-9_-]{16,128})$/);
   if (m) {
@@ -4593,6 +4684,7 @@ document.addEventListener("keydown", (e) => {
   void refreshGrades();
   void seedTrackDriveFolders(); // once per session: register the track Drive folders with the relay
   setInterval(async () => {
+    if (sessionCleared) return; // signed out: never pull the cleared copy back (#529 #2)
     if (document.hidden && store.status === "synced") return; // an unsaved edit still retries in the background
     if (await store.pull()) engine.afterSync();
   }, 5000);
@@ -4603,7 +4695,7 @@ document.addEventListener("keydown", (e) => {
   }, 60000); // close out passed blocks, refresh countdowns
   setInterval(() => { if (!document.hidden) void refreshGrades(); }, 120000); // Canvas auto sync every 2 min
   document.addEventListener("visibilitychange", async () => {
-    if (document.hidden) return;
+    if (document.hidden || sessionCleared) return;
     if (await store.pull()) engine.afterSync();
     void refreshGrades(); // a tab left open all day still picks up new Canvas work
   });

@@ -8,7 +8,7 @@ import {
   formatMinutes,
   formatSyncAgo,
   modeLabel,
-  openSafeUrl,
+  openSafeRelayUrl,
   parseDomainList,
   parseSafeRelayUrl,
   sendExtMessage,
@@ -59,6 +59,20 @@ const insightsListEl = document.getElementById("insights-list") as HTMLElement;
 let state: PopupStateResponse | null = null;
 let formHydrated = false;
 let clearConfirmArmed = false;
+// Dirty tracking for relay inputs: once the user edits relayUrl/relayToken,
+// refreshState/hydrateForms must not overwrite their in-progress edits.
+let relayUrlDirty = false;
+let relayTokenDirty = false;
+let lastHydratedRelayUrl = "";
+let lastHydratedRelayToken = "";
+let tokenFetchedOnce = false;
+
+function resetRelayDirtyTracking(hydratedUrl: string, hydratedToken: string): void {
+  relayUrlDirty = false;
+  relayTokenDirty = false;
+  lastHydratedRelayUrl = hydratedUrl;
+  lastHydratedRelayToken = hydratedToken;
+}
 
 function showNotice(
   target: HTMLElement,
@@ -112,11 +126,56 @@ function renderChipPreview(
 }
 
 function hydrateForms(next: PopupStateResponse, force = false): void {
+  const isInitialHydrate = !formHydrated;
   if (formHydrated && !force) return;
   formHydrated = true;
 
-  relayUrlInput.value = next.settings.relayUrl || "http://localhost:8000";
-  relayTokenInput.value = next.settings.relayToken || "";
+  const nextRelayUrl = next.settings.relayUrl || "http://localhost:8000";
+  const nextRelayToken = next.settings.relayToken || "";
+
+  // Preserve dirty relay inputs on refresh: never overwrite an input the
+  // user edited since the last hydrate (dirty flag / value differs from the
+  // last hydrated value) or is currently focused on. Later refreshes arrive
+  // with relayToken:"" (includeToken:false), so an empty token must never
+  // clobber the token field.
+  const urlUntouched =
+    !relayUrlDirty &&
+    document.activeElement !== relayUrlInput &&
+    relayUrlInput.value === lastHydratedRelayUrl;
+  const tokenUntouched =
+    !relayTokenDirty &&
+    document.activeElement !== relayTokenInput &&
+    relayTokenInput.value === lastHydratedRelayToken;
+  // Post-save force refresh: the input holds exactly what was just saved
+  // (possibly un-normalized), so adopting the saved value is safe.
+  const urlMatchesSaved =
+    parseSafeRelayUrl(relayUrlInput.value) === parseSafeRelayUrl(nextRelayUrl);
+
+  if (isInitialHydrate) {
+    relayUrlInput.value = nextRelayUrl;
+    relayTokenInput.value = nextRelayToken;
+    lastHydratedRelayUrl = nextRelayUrl;
+    lastHydratedRelayToken = nextRelayToken;
+    relayUrlDirty = false;
+    relayTokenDirty = false;
+  } else {
+    if ((urlUntouched || urlMatchesSaved) && document.activeElement !== relayUrlInput) {
+      relayUrlInput.value = nextRelayUrl;
+      lastHydratedRelayUrl = nextRelayUrl;
+      relayUrlDirty = false;
+    }
+    if (nextRelayToken) {
+      if (tokenUntouched && document.activeElement !== relayTokenInput) {
+        relayTokenInput.value = nextRelayToken;
+        lastHydratedRelayToken = nextRelayToken;
+        relayTokenDirty = false;
+      }
+    } else {
+      // Token was just saved from the input itself; adopt its current value.
+      lastHydratedRelayToken = relayTokenInput.value;
+      relayTokenDirty = false;
+    }
+  }
   syncEnabledInput.checked = Boolean(next.settings.syncEnabled);
 
   defaultModeSelect.value = next.settings.mode;
@@ -443,7 +502,11 @@ function renderAll(next: PopupStateResponse, forceForms = false): void {
 }
 
 async function refreshState(forceForms = false): Promise<PopupStateResponse> {
-  const fresh = await fetchPopupState(false, true);
+  // Fetch the relay token only on the initial hydrate; later refreshes use
+  // includeToken:false so the token is not repeatedly round-tripped.
+  const includeToken = !tokenFetchedOnce;
+  const fresh = await fetchPopupState(false, includeToken);
+  tokenFetchedOnce = true;
   renderAll(fresh, forceForms);
   return fresh;
 }
@@ -477,6 +540,7 @@ async function handleSaveAndSync(ev: Event): Promise<void> {
         syncEnabled: syncEnabledInput.checked,
       },
     });
+    resetRelayDirtyTracking(normalizedUrl, relayTokenInput.value.trim());
     const syncRes = await sendExtMessage<{
       ok?: boolean;
       error?: string;
@@ -694,7 +758,14 @@ function wireEvents(): void {
     void handleHeaderSync();
   });
   headerOpenFlowBtn.addEventListener("click", () => {
-    void openSafeUrl(state?.settings?.relayUrl ?? relayUrlInput.value);
+    void openSafeRelayUrl(state?.settings?.relayUrl ?? relayUrlInput.value);
+  });
+
+  relayUrlInput.addEventListener("input", () => {
+    relayUrlDirty = relayUrlInput.value !== lastHydratedRelayUrl;
+  });
+  relayTokenInput.addEventListener("input", () => {
+    relayTokenDirty = relayTokenInput.value !== lastHydratedRelayToken;
   });
 
   relayForm.addEventListener("submit", (ev) => {

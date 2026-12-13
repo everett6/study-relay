@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -53,6 +54,11 @@ func smtpDial(c SMTPConfig) (*smtp.Client, error) {
 				cl.Close()
 				return nil, fmt.Errorf("secure connection to %s failed", host)
 			}
+		} else if (c.User != "" || c.Password != "") && !loopbackHost(host) {
+			// Fail closed: never send credentials or message DATA in cleartext
+			// when STARTTLS is absent (possible STARTTLS-strip downgrade).
+			cl.Close()
+			return nil, fmt.Errorf("%s does not offer STARTTLS; refusing to send credentials or mail in cleartext", host)
 		}
 	}
 	if c.User != "" {
@@ -110,7 +116,10 @@ func discordErr(status int, what string) string {
 }
 
 func (s *Server) discordGet(ctx context.Context, u string, auth bool, out any) (int, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return 0, fmt.Errorf("discord unreachable")
+	}
 	if auth {
 		req.Header.Set("Authorization", "Bot "+s.integ().Discord.BotToken)
 	}
@@ -240,7 +249,10 @@ func (s *Server) testIntegrations(ctx context.Context) map[string]Check {
 	llmConfigured := strings.TrimSpace(s.cfg.LocalLLMURL) != "" || strings.TrimSpace(os.Getenv("LOCAL_LLM_URL")) != "" || llmKey != ""
 	c = Check{Configured: llmConfigured}
 	if c.Configured {
-		if llmKey == "" && isCloudLLM(baseURL) {
+		if err := checkPostableURL(baseURL); err != nil {
+			// Never send the LLM key to an unvalidated/attacker-chosen host.
+			c.Detail = "invalid LOCAL_LLM_URL: " + err.Error()
+		} else if llmKey == "" && isCloudLLM(baseURL) {
 			c.Detail = "no API key yet: add it in Settings → Connections"
 		} else {
 			reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -280,8 +292,11 @@ func (s *Server) testIntegrations(ctx context.Context) map[string]Check {
 
 	for k, v := range out {
 		if v.Configured {
+			key := strings.SplitN(k, "_", 2)[0]
 			if v.OK {
-				s.integ().setErr(strings.SplitN(k, "_", 2)[0], nil)
+				s.integ().setErr(key, nil)
+			} else if v.Detail != "" {
+				s.integ().setErr(key, fmt.Errorf("%s", v.Detail))
 			}
 		} else {
 			v.Detail = "not set up"
@@ -330,7 +345,11 @@ func (s *Server) getIntegrationsConfigHTTP(w http.ResponseWriter, _ *http.Reques
 	})
 }
 
+var dotEnvMu sync.Mutex
+
 func upsertDotEnv(path string, updates map[string]string) error {
+	dotEnvMu.Lock()
+	defer dotEnvMu.Unlock()
 	if len(updates) == 0 {
 		return nil
 	}
@@ -364,9 +383,32 @@ func upsertDotEnv(path string, updates map[string]string) error {
 			lines = append(lines, k+"="+v)
 		}
 	}
-	tmp := path + ".tmp"
 	content := strings.Join(lines, "\n") + "\n"
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+	// Write via a fresh O_EXCL temp file in the same directory (never follow a
+	// pre-planted symlink at path+".tmp"), fsync, then rename over the target.
+	dir := filepath.Dir(path)
+	if dir == "" {
+		dir = "."
+	}
+	tf, err := os.CreateTemp(dir, ".env-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := tf.Name()
+	defer os.Remove(tmp)
+	if err := tf.Chmod(0o600); err != nil {
+		tf.Close()
+		return err
+	}
+	if _, err := tf.WriteString(content); err != nil {
+		tf.Close()
+		return err
+	}
+	if err := tf.Sync(); err != nil {
+		tf.Close()
+		return err
+	}
+	if err := tf.Close(); err != nil {
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -428,6 +470,16 @@ func (s *Server) saveIntegrationsConfigHTTP(w http.ResponseWriter, r *http.Reque
 	if v := cleanEnvVal(in.DiscordWebhook); v != "" {
 		if err := validateExternalURL(v); err != nil {
 			httpError(w, http.StatusBadRequest, "discord_webhook_url: "+err.Error())
+			return
+		}
+	}
+	if v := cleanEnvVal(in.LocalLLMURL); v != "" {
+		// LOCAL_LLM_URL receives the API key in testIntegrations/chat: it must be
+		// a plain http(s) URL with a host, no credentials, no metadata host.
+		// Loopback/private hosts stay allowed (local Ollama/LM Studio) via
+		// checkPostableURL, which testIntegrations also re-checks before sending.
+		if err := checkPostableURL(v); err != nil {
+			httpError(w, http.StatusBadRequest, "local_llm_url: "+err.Error())
 			return
 		}
 	}

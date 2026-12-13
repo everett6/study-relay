@@ -33,7 +33,14 @@ function idb(): Promise<IDBDatabase | null> {
 
 export async function kvGet<T>(key: string): Promise<T | undefined> {
   const db = await idb();
-  if (!db) return undefined;
+  // IndexedDB exists but could not be opened (blocked/failed): that is NOT an
+  // empty local copy — surface it so load() can mark the copy unreadable and
+  // refuse to pull/rebase over it. Headless environments (no indexedDB at all,
+  // e.g. Node/vitest) keep returning undefined cleanly.
+  if (!db) {
+    if (typeof indexedDB !== "undefined") throw new Error("IndexedDB unavailable (blocked or failed to open)");
+    return undefined;
+  }
   return new Promise((res, rej) => {
     let r: IDBRequest;
     try { r = db.transaction(STORE).objectStore(STORE).get(key); }
@@ -47,7 +54,13 @@ export async function kvGet<T>(key: string): Promise<T | undefined> {
 
 export async function kvSet(key: string, value: unknown): Promise<void> {
   const db = await idb();
-  if (!db) return;
+  if (!db) {
+    // Same contract as kvGet: with IndexedDB present a null handle means the
+    // write did NOT happen — throw so persistKv can surface it (mark the local
+    // copy unreadable) instead of silently pretending the save succeeded.
+    if (typeof indexedDB !== "undefined") throw new Error("IndexedDB unavailable (blocked or failed to open)");
+    return;
+  }
   await new Promise<void>((res, rej) => {
     let tx: IDBTransaction;
     try { tx = db.transaction(STORE, "readwrite"); } catch (e) { rej(e); return; }
@@ -63,7 +76,7 @@ export class RelayError extends Error {}
 const failed = (status: number, msg: string): Error => (status < 500 ? new RelayError(msg) : new Error(msg));
 
 export type Mutation = (s: State) => void;
-export type SyncStatus = "offline" | "syncing" | "synced" | "error";
+export type SyncStatus = "offline" | "syncing" | "synced" | "error" | "unreadable";
 
 export interface Transport {
   /** `since` is the version already held: when nothing changed the relay may leave the state out. */
@@ -429,6 +442,26 @@ export class Store {
    *  local state may just be the blank defaultState() of a fresh/unauthenticated
    *  browser, which must never be treated as conflicting offline edits. */
   private syncedOnce = false;
+  /** Bumped by load() and clearLocalSession(): async continuations (pull/flush)
+   *  capture the generation at entry and abandon their results when it has moved
+   *  on, so a flush/pull that was in flight across a sign-out (or a fresh load)
+   *  can never resurrect the previous user's document. */
+  private generation = 0;
+  /** True after clearLocalSession() until the next load(): pull/flush/save are
+   *  inert, so nothing re-persists the cleared document locally or remotely. */
+  private detached = false;
+  /** The IndexedDB copy could not be read/written (see kvGet/kvSet): status is
+   *  "unreadable" and pull/flush/rebase refuse to overwrite local state until a
+   *  later load() succeeds. Never set in headless runs without IndexedDB. */
+  private localUnreadable = false;
+
+  private markUnreadable(msg: string): void {
+    this.localUnreadable = true;
+    this.persistError = msg;
+    this.lastError = msg;
+    this.status = "unreadable";
+    this.emit();
+  }
 
   get hasSynced(): boolean {
     return this.syncedOnce;
@@ -459,11 +492,36 @@ export class Store {
   private emit() { for (const fn of this.listeners) fn(this.state); }
 
   async load(): Promise<void> {
+    // A fresh load invalidates any pull/flush still in flight from a previous
+    // session and re-arms the store after clearLocalSession() (sign-in calls
+    // load() before pull()): reopen the channel and read IDB again below.
+    this.generation++;
+    this.detached = false;
+    this.localUnreadable = false;
+    // Reset session bookkeeping so a second load() (boot + sign-in, retry after
+    // a failed sign-in) cannot append duplicate restored placeholders or replay
+    // stale mutations from the previous session.
+    this.pending = [];
+    this.tried.clear();
+    this.restoredCount = 0;
+    this.putSent = 0;
+    this.unsent = false;
+    this.offline = null;
+    if (this.status === "unreadable") this.status = "offline";
     if (this.persist) {
-      const saved = await kvGet<{ version: number; state: State; unsent?: boolean; pendingCount?: number; put_sent?: number; put_id?: string }>("doc")
-        .catch(() => undefined);
+      let saved: { version: number; state: State; unsent?: boolean; pendingCount?: number; put_sent?: number; put_id?: string } | undefined;
+      let kept: State | null = null;
+      try {
+        saved = await kvGet<{ version: number; state: State; unsent?: boolean; pendingCount?: number; put_sent?: number; put_id?: string }>("doc");
+        kept = (await kvGet<State | null>("unsent")) ?? null;
+      } catch (e) {
+        // A broken/blocked IDB is not an empty store: surface "unreadable" and
+        // refuse to pull/rebase over whatever might still be in there.
+        this.markUnreadable(`Local copy unreadable: ${String(e)}`);
+        this.openChannel();
+        return;
+      }
       if (saved) { this.state = normalize(saved.state); this.version = saved.version; this.revision++; if (saved.version > 0) this.syncedOnce = true; }
-      const kept = await kvGet<State | null>("unsent").catch(() => null);
       if (kept) this.offline = normalize(kept);
       if (saved?.unsent) {
         this.unsent = true;
@@ -505,6 +563,10 @@ export class Store {
 
   /** Apply a local edit now; it is pushed to the relay in the background. */
   update(fn: Mutation): void {
+    // Signed out (detached) or local copy unreadable: edits must not mutate the
+    // blank/next session's state, queue pending, or broadcast — they would leak
+    // into the next session's flush. load() re-arms.
+    if (this.detached || this.localUnreadable) return;
     const m: Mutation = (st) => { fn(st); this.afterMutate?.(st); };
     m(this.state);
     this.revision++;
@@ -516,6 +578,7 @@ export class Store {
 
   /** Replace the whole document (used by undo / offline settlement). Pushed to the relay like any other edit. */
   replace(next: State): void {
+    if (this.detached || this.localUnreadable) return; // see update()
     const m: Mutation = (st) => {
       const liveBrowserUsage = st.browser_usage;
       for (const key of Object.keys(st) as (keyof State)[]) delete (st as unknown as Record<string, unknown>)[key];
@@ -537,20 +600,29 @@ export class Store {
   }
 
   private persistKv(key: string, value: unknown): void {
-    if (!this.persist) return;
-    void kvSet(key, value).catch((e) => {
-      // Surface persistence failures instead of swallowing them: the local copy may be stale.
-      const msg = `Local save failed: ${String(e)}`;
-      if (this.persistError !== msg) {
-        this.persistError = msg;
-        this.lastError = msg;
-        if (this.status === "synced") this.status = "error";
+    if (!this.persist || this.detached) return;
+    void kvSet(key, value).then(() => {
+      // Recovery: a write that succeeds again clears a latched "unreadable"
+      // (e.g. transient quota/private-mode errors) so sync can resume without
+      // a manual reload. Only the persist latch clears; status follows.
+      if (this.localUnreadable && !this.detached) {
+        this.localUnreadable = false;
+        this.persistError = "";
+        if (this.status === "unreadable") this.status = this.pending.length ? "offline" : "synced";
         this.emit();
       }
+    }).catch((e) => {
+      if (this.detached) return; // signed out meanwhile: nothing to surface into the blank session
+      // Surface persistence failures instead of swallowing them: the local copy
+      // may be stale/unwritable, so mark it unreadable — pull/flush then refuse
+      // to overwrite it (and the UI can show the status) until a load() works.
+      const msg = `Local copy unreadable: ${String(e)}`;
+      if (this.persistError !== msg || this.status !== "unreadable") this.markUnreadable(msg);
     });
   }
 
   private save() {
+    if (this.detached) return;
     this.persistKv("doc", { version: this.version, state: this.state, unsent: this.pending.length > 0, pendingCount: this.pending.length, put_sent: this.putSent, put_id: this.state.meta.put_id });
     this.notifyTabs();
   }
@@ -560,6 +632,16 @@ export class Store {
    *  (optionally: `(store as any).clearLocalSession?.()`) so the next user on this browser
    *  never inherits the previous user's schedule. Does not touch the relay token itself. */
   async clearLocalSession(): Promise<void> {
+    // Invalidate every in-flight pull/flush continuation first: when they
+    // resolve they must not bump version/syncedOnce or re-save the old doc.
+    this.generation++;
+    this.detached = true;
+    this.stopPolling();
+    if (this.channel) {
+      try { this.channel.close(); } catch { /* best-effort */ }
+      this.channel = null;
+    }
+    this.persistError = "";
     this.pending = [];
     this.tried.clear();
     this.restoredCount = 0;
@@ -590,6 +672,7 @@ export class Store {
 
   /** Move to a newer relay copy and put the edits it doesn't have back on top. */
   private rebase(r: { version: number; state: State }): void {
+    if (this.detached || this.localUnreadable) return; // never overwrite a cleared/unreadable local copy
     const putId = r.state.meta?.put_id ?? "";
     const held = putId ? this.tried.get(putId) : undefined;
     if (held !== undefined) {
@@ -659,14 +742,17 @@ export class Store {
 
   /** Fetch the relay's document. Pending local edits are replayed on top of it. */
   async pull(): Promise<boolean> {
-    if (!this.transport) return false;
+    if (!this.transport || this.detached || this.localUnreadable) return false;
+    const gen = this.generation;
     const prevStatus = this.status;
     const prevError = this.lastError;
     try {
       await this.flushing; // never judge the relay's copy while our own save is on its way
+      if (gen !== this.generation || this.detached || this.localUnreadable) return false; // signed out / reloaded meanwhile
       this.status = "syncing";
       const before = this.version;
       const r = await this.transport.get(this.version);
+      if (gen !== this.generation || this.detached || this.localUnreadable) return false;
       if (this.flushing || this.version !== before) return false; // it went out meanwhile; this copy is old
       if (r.version === this.version && !this.pending.length) {
         this.status = "synced";
@@ -687,6 +773,7 @@ export class Store {
       this.emit();
       return true;
     } catch (e) {
+      if (gen !== this.generation || this.detached || this.localUnreadable) return false;
       this.status = e instanceof RelayError ? "error" : "offline";
       this.lastError = String(e);
       if (prevStatus !== this.status || prevError !== this.lastError) this.emit();
@@ -695,11 +782,14 @@ export class Store {
   }
 
   flush(): Promise<void> {
-    if (!this.transport || !this.pending.length) return Promise.resolve();
+    if (!this.transport || !this.pending.length || this.detached || this.localUnreadable) return Promise.resolve();
     if (this.flushing) return this.flushing.then(() => this.flush());
-    this.flushing = (async () => {
+    const gen = this.generation;
+    const stale = () => gen !== this.generation || this.detached || this.localUnreadable;
+    const run = (async () => {
       let lastErr: unknown = null;
       for (let attempt = 0; attempt < 4 && this.pending.length; attempt++) {
+        if (stale()) return; // session cleared/reloaded (or IDB unreadable) mid-flight: abandon silently
         const sent = this.pending.length;
         this.putSent = sent;
         const id = Math.random().toString(36).slice(2, 12);
@@ -709,6 +799,7 @@ export class Store {
           this.tried.set(id, sent);
           this.save();
           const r = await this.transport!.put(this.version, this.state);
+          if (stale()) return; // cleared while the put was in flight: do not adopt its version or re-save
           if (r.ok) {
             this.version = r.version;
             this.syncedOnce = true;
@@ -722,6 +813,7 @@ export class Store {
           } else this.rebase(r); // someone else (MCP, another tab) wrote first
           if (!this.pending.length) this.status = "synced";
         } catch (e) {
+          if (stale()) return;
           lastErr = e;
           if (e instanceof RelayError) { this.tried.delete(id); this.putSent = 0; } // refused, so it is not stored
           this.status = e instanceof RelayError ? "error" : "offline";
@@ -729,14 +821,16 @@ export class Store {
           break;
         }
       }
+      if (stale()) return;
       // Retry cap hit (e.g. repeated 409s): never leave the status stuck on "syncing".
       if (this.status === "syncing") {
         this.status = this.pending.length ? "error" : "synced";
         if (this.pending.length && !this.lastError) this.lastError = lastErr ? String(lastErr) : "Sync did not finish; changes are saved locally and will retry.";
       }
       this.emit();
-    })().finally(() => { this.flushing = null; });
-    return this.flushing;
+    })();
+    this.flushing = run;
+    return run.finally(() => { if (this.flushing === run) this.flushing = null; });
   }
 
   /** Poll so MCP edits from Claude show up within a few seconds. */

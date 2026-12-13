@@ -25,8 +25,11 @@ export interface DnrRule {
     };
   };
   condition: {
-    urlFilter: string;
+    urlFilter?: string;
+    regexFilter?: string;
     resourceTypes: string[];
+    initiatorDomains?: string[];
+    requestDomains?: string[];
   };
 }
 
@@ -105,6 +108,7 @@ export interface ExtensionApi {
     ): Promise<void> | void;
     clear(name: string): Promise<boolean> | void;
     get?: (name: string) => Promise<{ name: string; scheduledTime: number } | undefined>;
+    getAll?: () => Promise<Array<{ name: string; scheduledTime: number }>>;
     onAlarm?: {
       addListener(cb: (alarm: { name: string }) => void): void;
     };
@@ -243,24 +247,50 @@ export async function getActiveFocusedTab(
 ): Promise<ExtensionTab | null> {
   if (!api?.tabs?.query) return null;
   const requireFocused = options.requireFocused ?? true;
+  let focusConfirmed = false;
+  let focusedWindowId: number | undefined;
   if (api.windows?.getLastFocused) {
     try {
       const win = await api.windows.getLastFocused();
-      if (requireFocused && win && win.focused === false) {
-        return null;
-      }
       if (win?.incognito) {
         return { incognito: true };
       }
+      if (win && win.focused === true) {
+        focusConfirmed = true;
+        focusedWindowId = win.id;
+      } else if (requireFocused) {
+        // Focus unconfirmed (focused===false or unknown shape): do NOT fall
+        // through to a currentWindow query, which could return a tab from an
+        // unfocused window and be mistaken for the user's active tab.
+        return null;
+      }
     } catch {
-      // Fall back to tabs.query when getLastFocused rejects in restricted states.
+      if (requireFocused) return null;
+      // Non-focused callers may still fall back to tabs.query below.
     }
+  } else if (requireFocused) {
+    // No way to confirm focus at all.
+    return null;
   }
   try {
     const tabs = await api.tabs.query({ active: true, lastFocusedWindow: true });
     if (Array.isArray(tabs) && tabs.length > 0) {
-      return tabs[0] ?? null;
+      const tab = tabs[0] ?? null;
+      if (!requireFocused) return tab;
+      // requireFocused: only accept when focus was confirmed above and the
+      // tab belongs to that window (when window ids are known).
+      if (!focusConfirmed) return null;
+      if (
+        tab &&
+        typeof focusedWindowId === "number" &&
+        typeof tab.windowId === "number" &&
+        tab.windowId !== focusedWindowId
+      ) {
+        return null;
+      }
+      return tab;
     }
+    if (requireFocused) return null;
     const fallback = await api.tabs.query({ active: true, currentWindow: true });
     return Array.isArray(fallback) && fallback.length > 0 ? (fallback[0] ?? null) : null;
   } catch {

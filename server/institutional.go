@@ -224,6 +224,19 @@ func (s *Server) exportJSONHTTP(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"version": v, "state": sanitizeStateForClient(*st), "audit": entries})
 }
 
+// csvSafe neutralizes spreadsheet-formula injection: a cell starting with
+// =, +, -, @, tab or CR becomes a formula on open in Excel/Sheets.
+func csvSafe(v string) string {
+	if v == "" {
+		return v
+	}
+	switch v[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + v
+	}
+	return v
+}
+
 func (s *Server) exportCSVHTTP(w http.ResponseWriter, _ *http.Request) {
 	_, st, err := s.store.Get()
 	if err != nil {
@@ -240,10 +253,10 @@ func (s *Server) exportCSVHTTP(w http.ResponseWriter, _ *http.Request) {
 		if t.HumanMinutes != nil {
 			est = *t.HumanMinutes
 		}
-		_ = cw.Write([]string{"task", t.ID, t.Course, t.Title, t.Status, strconv.Itoa(est), fmt.Sprintf("%.1f", t.LoggedMinutes), t.DueAt})
+		_ = cw.Write([]string{"task", csvSafe(t.ID), csvSafe(t.Course), csvSafe(t.Title), csvSafe(t.Status), strconv.Itoa(est), fmt.Sprintf("%.1f", t.LoggedMinutes), csvSafe(t.DueAt)})
 	}
 	for _, se := range st.Sessions {
-		_ = cw.Write([]string{"session", se.ID, se.Bucket, se.TaskID, se.Outcome, strconv.Itoa(se.PlannedMin), fmt.Sprintf("%.1f", se.ActualMin), se.EndedAt})
+		_ = cw.Write([]string{"session", csvSafe(se.ID), csvSafe(se.Bucket), csvSafe(se.TaskID), csvSafe(se.Outcome), strconv.Itoa(se.PlannedMin), fmt.Sprintf("%.1f", se.ActualMin), csvSafe(se.EndedAt)})
 	}
 	cw.Flush()
 }

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -549,6 +551,60 @@ func browserDayWeight(d BrowserUsageDay) int {
 	return total
 }
 
+// mergeBrowserUsageDayAdditive additively merges two reports of the same day
+// (per-domain seconds/visits/blocked, hourly buckets, blocked/bypass counts,
+// bypass logs) so two browsers reporting one day both keep their data (#11).
+// Category: prefer a non-neutral category from either side.
+func mergeBrowserUsageDayAdditive(exDay, inDay BrowserUsageDay) BrowserUsageDay {
+	out := exDay
+	out.ByDomain = make(map[string]DomainUsageStat, len(exDay.ByDomain)+len(inDay.ByDomain))
+	for d, st := range exDay.ByDomain {
+		out.ByDomain[d] = st
+	}
+	for d, st := range inDay.ByDomain {
+		cur := out.ByDomain[d]
+		if cur.Category == "" || cur.Category == "neutral" {
+			cur.Category = st.Category
+		}
+		cur.Seconds = clampInt(cur.Seconds+st.Seconds, 0, maxBrowserDailyDomSec)
+		cur.Visits = clampInt(cur.Visits+st.Visits, 0, maxBrowserDailyDomSec)
+		cur.Blocked = clampInt(cur.Blocked+st.Blocked, 0, maxBrowserDailyDomSec)
+		out.ByDomain[d] = cur
+	}
+	out.HourlyStudySec = mergeHourlySec(cloneHourly(exDay.HourlyStudySec), inDay.HourlyStudySec)
+	out.HourlyDistSec = mergeHourlySec(cloneHourly(exDay.HourlyDistSec), inDay.HourlyDistSec)
+	out.BlockedAttempts = clampInt(exDay.BlockedAttempts+inDay.BlockedAttempts, 0, maxBrowserDailyDomSec)
+	out.Bypasses = clampInt(exDay.Bypasses+inDay.Bypasses, 0, maxBrowserDailyDomSec)
+	// Bypass logs: union, de-duplicated on (at, domain, reason), newest last, capped.
+	seen := map[string]bool{}
+	logs := []BrowserBypassLog{}
+	for _, lg := range append(append([]BrowserBypassLog{}, exDay.BypassLogs...), inDay.BypassLogs...) {
+		k := lg.At + "|" + lg.Domain + "|" + lg.Reason
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		logs = append(logs, lg)
+	}
+	if len(logs) > maxBrowserBypassesDay {
+		logs = logs[len(logs)-maxBrowserBypassesDay:]
+	}
+	out.BypassLogs = logs
+	trimDayDomains(&out, maxBrowserDomainsDay)
+	return out
+}
+
+func cloneHourly(m map[string]int) map[string]int {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]int, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
 func mergeBrowserUsage(incoming, existing *BrowserUsage) *BrowserUsage {
 	if existing == nil {
 		return incoming
@@ -557,7 +613,8 @@ func mergeBrowserUsage(incoming, existing *BrowserUsage) *BrowserUsage {
 		return existing
 	}
 	cfg := incoming.Config
-	if isBrowserConfigOlder(incoming.Config.UpdatedAt, existing.Config.UpdatedAt) {
+	staleIncoming := isBrowserConfigOlder(incoming.Config.UpdatedAt, existing.Config.UpdatedAt)
+	if staleIncoming {
 		cfg = existing.Config
 	}
 	days := make(map[string]BrowserUsageDay, len(existing.Days)+len(incoming.Days))
@@ -565,8 +622,20 @@ func mergeBrowserUsage(incoming, existing *BrowserUsage) *BrowserUsage {
 		days[k] = exDay
 	}
 	for k, inDay := range incoming.Days {
-		if exDay, ok := days[k]; !ok || browserDayWeight(inDay) > browserDayWeight(exDay) {
+		if staleIncoming {
+			// A stale-config snapshot is an old copy of the same usage, not a
+			// second device's deltas: keep the server day (no additive double-count).
+			continue
+		}
+		if exDay, ok := days[k]; !ok {
 			days[k] = inDay
+		} else if browserDayWeight(inDay) == 0 || browserDayWeight(exDay) == 0 {
+			// One side is empty for this day: take the other side wholesale.
+			if browserDayWeight(inDay) > browserDayWeight(exDay) {
+				days[k] = inDay
+			}
+		} else {
+			days[k] = mergeBrowserUsageDayAdditive(exDay, inDay)
 		}
 	}
 	return &BrowserUsage{
@@ -590,6 +659,7 @@ func (s *Server) getBrowserUsageHTTP(w http.ResponseWriter, _ *http.Request) {
 }
 
 type browserUsagePost struct {
+	IdempotencyKey  string                     `json:"idempotency_key"`
 	Browser         string                     `json:"browser"`
 	Date            string                     `json:"date"`
 	Deltas          map[string]DomainUsageStat `json:"deltas"`
@@ -656,8 +726,9 @@ func trimDayDomains(day *BrowserUsageDay, limit int) {
 
 func pruneBrowserUsageDays(days map[string]BrowserUsageDay, now time.Time) {
 	cutoff := now.AddDate(0, 0, -browserUsageRetainDays).Format(dateLayout)
+	future := now.AddDate(0, 0, 2).Format(dateLayout) // tolerate 1-day clock skew, drop far-future
 	for k := range days {
-		if _, err := time.Parse(dateLayout, k); err != nil || k < cutoff {
+		if _, err := time.Parse(dateLayout, k); err != nil || k < cutoff || k > future {
 			delete(days, k)
 		}
 	}
@@ -686,6 +757,43 @@ func (s *Server) postBrowserUsageHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, "date must be YYYY-MM-DD")
 		return
 	}
+	if dateStr > now.AddDate(0, 0, 2).Format(dateLayout) {
+		httpError(w, http.StatusBadRequest, "date is too far in the future")
+		return
+	}
+	// Idempotency (#541): duplicate retries of the same batch must not double-count.
+	// The dedupe scope includes a hash of the payload (date + deltas + config):
+	// one batch key legitimately spans several per-date POSTs (and a config-only
+	// POST), so keying on the bare batch key would silently drop day-2..N.
+	// Identical retries hash identically and dedupe; distinct payloads apply.
+	idemKey := strings.TrimSpace(body.IdempotencyKey)
+	if idemKey == "" {
+		idemKey = strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+	}
+	idemScope := ""
+	idemCommitted := false
+	if idemKey != "" {
+		idemScope = idemKey + "|" + browserUsagePayloadHash(dateStr, &body)
+		// Atomic claim under the lock: concurrent retries cannot both pass.
+		if !s.claimBrowserIdempotency(idemScope) {
+			_, cur, gerr := s.store.Get()
+			if gerr != nil {
+				httpError(w, http.StatusInternalServerError, gerr.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "duplicate": true,
+				"insights": ComputeBrowserInsights(cur.BrowserUsage, now),
+				"config":   normalizeBrowserUsageView(cur.BrowserUsage).Config,
+			})
+			return
+		}
+		defer func() {
+			if !idemCommitted {
+				s.unclaimBrowserIdempotency(idemScope)
+			}
+		}()
+	}
 	if body.Config != nil && !isValidFocusMode(body.Config.Mode) {
 		httpError(w, http.StatusBadRequest, "invalid focus mode")
 		return
@@ -694,14 +802,21 @@ func (s *Server) postBrowserUsageHTTP(w http.ResponseWriter, r *http.Request) {
 
 	_, updated, err := s.store.Update(func(st *State) error {
 		bu := ensureBrowserUsage(st)
-		if body.Config != nil {
+		if body.Config != nil && !isBrowserConfigOlder(body.Config.UpdatedAt, bu.Config.UpdatedAt) {
+			// LWW on the client's own timestamp (#12): a stale device must not
+			// overwrite newer settings, and the winner's stamp is preserved
+			// (falling back to server time only when the client sent none).
+			stamp := strings.TrimSpace(body.Config.UpdatedAt)
+			if stamp == "" {
+				stamp = now.Format(time.RFC3339)
+			}
 			bu.Config = BrowserFocusConfig{
 				Mode:            body.Config.Mode,
 				Blocklist:       sanitizeDomainList(body.Config.Blocklist),
 				Allowlist:       sanitizeDomainList(body.Config.Allowlist),
 				BlockYTShorts:   body.Config.BlockYTShorts,
 				BlockYouTubeAll: body.Config.BlockYouTubeAll,
-				UpdatedAt:       now.Format(time.RFC3339),
+				UpdatedAt:       stamp,
 			}
 		}
 
@@ -781,6 +896,7 @@ func (s *Server) postBrowserUsageHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	idemCommitted = true
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
@@ -999,4 +1115,74 @@ func ComputeBrowserInsights(u *BrowserUsage, now time.Time) BrowserInsights {
 		out.Insights = out.Insights[:4]
 	}
 	return out
+}
+
+// Bounded recent idempotency keys for pushBrowserUsage retries (#541).
+// claimBrowserIdempotency atomically marks a scoped key seen; it returns
+// false when the key was already claimed (duplicate retry). On failure the
+// caller unclaims so a legitimate retry can still apply.
+func (s *Server) claimBrowserIdempotency(key string) bool {
+	s.browserIdemMu.Lock()
+	defer s.browserIdemMu.Unlock()
+	if s.browserIdem == nil {
+		s.browserIdem = map[string]bool{}
+	}
+	if s.browserIdem[key] {
+		return false
+	}
+	for len(s.browserIdem) >= 256 {
+		for k := range s.browserIdem {
+			delete(s.browserIdem, k)
+			break
+		}
+	}
+	s.browserIdem[key] = true
+	return true
+}
+
+func (s *Server) unclaimBrowserIdempotency(key string) {
+	s.browserIdemMu.Lock()
+	defer s.browserIdemMu.Unlock()
+	delete(s.browserIdem, key)
+}
+
+// seenBrowserIdempotency retained for tests/diagnostics.
+func (s *Server) seenBrowserIdempotency(key string) bool {
+	s.browserIdemMu.Lock()
+	defer s.browserIdemMu.Unlock()
+	_, ok := s.browserIdem[key]
+	return ok
+}
+
+func (s *Server) recordBrowserIdempotency(key string) {
+	s.browserIdemMu.Lock()
+	defer s.browserIdemMu.Unlock()
+	if s.browserIdem == nil {
+		s.browserIdem = map[string]bool{}
+	}
+	if _, exists := s.browserIdem[key]; exists {
+		return
+	}
+	for len(s.browserIdem) >= 256 {
+		for k := range s.browserIdem {
+			delete(s.browserIdem, k)
+			break
+		}
+	}
+	s.browserIdem[key] = true
+}
+
+// browserUsagePayloadHash scopes idempotency dedupe to one concrete payload:
+// same batch key + same date/deltas/config = retry (dedupe); same batch key +
+// different date or payload = a distinct per-date POST (must apply).
+func browserUsagePayloadHash(dateStr string, body *browserUsagePost) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s|%d|%d|%d|%v|%v|%v", dateStr, body.BlockedAttempts, body.Bypasses, len(body.BypassLogs), body.Deltas, body.HourlyStudySec, body.HourlyDistSec)
+	for _, lg := range body.BypassLogs {
+		fmt.Fprintf(h, "|%s/%s/%s/%d", lg.At, lg.Domain, lg.Reason, lg.Min)
+	}
+	if body.Config != nil {
+		fmt.Fprintf(h, "|cfg:%s:%v:%v:%v:%v:%s", body.Config.Mode, body.Config.Blocklist, body.Config.Allowlist, body.Config.BlockYTShorts, body.Config.BlockYouTubeAll, body.Config.UpdatedAt)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }

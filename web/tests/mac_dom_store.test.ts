@@ -541,3 +541,30 @@ describe("normalize preserves class-note knowledge fields", () => {
     expect("course_contexts" in out).toBe(false);
   });
 });
+
+describe("imp-web-ui audit fixes (#523 #1-3,#9-11,#13-15,#17-19)", () => {
+  it("resolveStudyGraphState accepts both a snapshot and a () => State getter", async () => {
+    const { resolveStudyGraphState } = await import("../src/app/studyGraphView");
+    const st = defaultState();
+    const now = () => new Date();
+    const base = { now, sheet: vi.fn(), toast: vi.fn(), api: vi.fn() } as unknown as Record<string, unknown>;
+    expect(resolveStudyGraphState({ ...base, state: st } as never)).toBe(st);
+    let cur = st;
+    const getterDeps = { ...base, state: () => cur } as never;
+    expect(resolveStudyGraphState(getterDeps)).toBe(st);
+    const fresh = defaultState();
+    cur = fresh;
+    expect(resolveStudyGraphState(getterDeps)).toBe(fresh);
+  });
+
+  it("fetchLinkedAccounts distinguishes unsupported 404 from transient errors", async () => {
+    const { fetchLinkedAccounts, isUnsupportedLinkedAccountsError } = await import("../src/app/linkedAccountsView");
+    expect(isUnsupportedLinkedAccountsError(new Error("404 /api/linked/accounts"))).toBe(true);
+    expect(isUnsupportedLinkedAccountsError(new Error("500 Internal Server Error"))).toBe(false);
+    await expect(fetchLinkedAccounts((async () => { throw new Error("404 /api/linked/accounts"); }) as never))
+      .resolves.toEqual({ supported: false, accounts: [] });
+    const transient = await fetchLinkedAccounts((async () => { throw new Error("Failed to fetch"); }) as never);
+    expect(transient.supported).toBe(false);
+    expect((transient as { error?: string }).error).toContain("Failed to fetch");
+  });
+});

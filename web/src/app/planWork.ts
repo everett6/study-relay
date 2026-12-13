@@ -145,8 +145,9 @@ export function schedulePieces(state: State, pieces: Piece[], tasks: Task[], opt
   // the best start for a block of `len` minutes on `day`, not before `notBefore`, or null
   const bestSlot = (day: Date, len: number, load: number, notBefore: number, bucket?: string, anyWindow = false, includeSoftBuffers = false, ignorePinned = false, protectDinner = true): Date | null => {
     let best: { at: Date; score: number } | null = null;
-    // "no AIME in the morning" (goal_windows) holds for blocks placed from chat too unless overriding
-    const wins = !includeSoftBuffers && bucket ? r.goal_windows?.[bucket] : undefined;
+    // "no AIME in the morning" (goal_windows) holds for blocks placed from chat too, including
+    // the soft-buffer fallback — only an explicit opts.override drops it.
+    const wins = bucket && !(includeSoftBuffers && opts.override) ? r.goal_windows?.[bucket] : undefined;
     const okWin = (m: number) => !wins?.length || wins.some((w) => (w === "morning" ? m < 720 : w === "afternoon" ? m >= 720 && m < 1020 : m >= 1020));
     const wLo = anyWindow ? 0 : lo;
     const wHi = anyWindow ? 1439 : hi;

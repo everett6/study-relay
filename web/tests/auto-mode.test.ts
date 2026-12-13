@@ -157,3 +157,65 @@ describe("auto mode memory", () => {
     expect(a.client.distrusted).toEqual([]);
   });
 });
+
+describe("audit #524 #5/#7: trial clone + repair trace", () => {
+  it("cloneForTrial shares readiness/engine without mutating the parent's trace state", async () => {
+    memoryStorage();
+    const a = await auto();
+    a.client.lastNotice = "parent notice";
+    a.client.lastRepairs = ["parent repair"];
+    const clone = a.client.cloneForTrial();
+    expect(clone.ready).toBe(true);
+    expect(clone.status.state).toBe("ready");
+    expect(clone.lastNotice).toBe("");
+    expect(clone.lastRepairs).toEqual([]);
+    // The trial path (breakDown) must reach the model, not the template fallback.
+    // The fake relay answers every chat with the default {calls:[],reply:"ok"} JSON,
+    // which checkSteps rejects — so assert the model was actually CALLED (the relay
+    // saw a breakdown request) rather than the by:"model" outcome. The shared native
+    // engine writes lastNotice on the PARENT during chat (it closes over `this`), so
+    // snapshot/restore it around the trial exactly like a real trial would need to.
+    const savedNotice = a.client.lastNotice;
+    const savedRepairs = a.client.lastRepairs;
+    const before = a.sent.length;
+    const bd = await clone.breakDown(
+      { course: "Biology", title: "Lab report", description: "Write up the mitosis lab", comments: [], points: null, category: "homework" },
+      60, 3, 15,
+    );
+    a.client.lastNotice = savedNotice;
+    a.client.lastRepairs = savedRepairs;
+    expect(a.sent.length).toBeGreaterThan(before);
+    expect(bd.steps.length).toBeGreaterThan(0);
+    // Parent untouched by the trial.
+    expect(a.client.lastNotice).toBe("parent notice");
+    expect(a.client.lastRepairs).toEqual(["parent repair"]);
+  });
+
+  it("a fresh LLMClient is not ready (the old tryOut bug)", () => {
+    expect(new LLMClient().ready).toBe(false);
+  });
+
+  it("command preserves the dropped-tools repair note alongside repairCalls fixes (audit #524 #7)", async () => {
+    memoryStorage();
+    // First relay answer: an unoffered tool (delete_task) that must be dropped,
+    // plus a surviving set_schedule call that repairCalls rewrites into a one-day
+    // shift_day ("I woke up late" + weekend_start, no permanent wording). The
+    // second answer satisfies the ungrounded-claims re-ask with a grounded reply.
+    let n = 0;
+    const a = await auto(undefined, () => {
+      n++;
+      if (n === 1) return JSON.stringify({
+        calls: [
+          { tool: "delete_task", args: { task_query: "essay" } },
+          { tool: "set_schedule", args: { weekend_start: "09:45" } },
+        ],
+        reply: "I shifted today's schedule to start at 9:45.",
+      });
+      return JSON.stringify({ calls: [{ tool: "shift_day", args: { date: "2026-11-30", start: "09:45", override: false } }], reply: "I shifted today's schedule to start at 9:45." });
+    });
+    const r = await a.say("I woke up late, move the schedule to 9:45");
+    expect(r.calls.some((c) => c.tool === "shift_day")).toBe(true);
+    expect(a.client.lastRepairs.some((s) => /dropped 1 call\(s\) for tools not offered/.test(s))).toBe(true);
+    expect(a.client.lastRepairs.some((s) => /became a one-day move/.test(s))).toBe(true);
+  });
+});

@@ -850,9 +850,28 @@ func BuildStudyGraph(st *State, now time.Time) *StudyGraph {
 			cID := ensureConceptNode(g, c)
 			g.addEdge(StudyGraphEdge{Source: nodeID, Target: cID, Relation: "covers_concept", Confidence: "INFERRED", Score: 0.80})
 		}
-		// Link nodes from the same class to that class's notes.
-		for nID := range noteConcepts {
-			_ = nID
+		// Link this distilled node to same-class notes whose concepts overlap
+		// (shared concept nodes), so class-note linkage is real, not a dead loop.
+		if subj != "" {
+			myConcepts := map[string]bool{}
+			for _, c := range matchConcepts(label + " " + cn.Detail + " " + subj) {
+				myConcepts[ensureConceptNode(g, c)] = true
+			}
+			for nID, cIDs := range noteConcepts {
+				if _, ok := g.nodeIdx[nID]; !ok {
+					continue
+				}
+				shared := false
+				for _, cID := range cIDs {
+					if myConcepts[cID] {
+						shared = true
+						break
+					}
+				}
+				if shared {
+					g.addEdge(StudyGraphEdge{Source: nodeID, Target: nID, Relation: "from_class_note", Confidence: "INFERRED", Score: 0.70})
+				}
+			}
 		}
 	}
 	for _, p := range st.TeacherProfiles {

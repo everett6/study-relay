@@ -378,10 +378,22 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
   // render() aborts while an input inside #view is focused, so a full render
   // would freeze typing; swapping only the host keeps focus/cursor intact.
   let resultsHost: HTMLElement | null = null;
+  let inspectorHost: HTMLElement | null = null;
+  let top3Host: HTMLElement | null = null;
   let renderGridFn: (() => HTMLElement) | null = null;
   let renderScatterFn: (() => HTMLElement) | null = null;
+  let renderInspectorFn: (() => void) | null = null;
+  let renderTop3Fn: (() => void) | null = null;
   const rerenderResultsInPlace = () => {
     refilter();
+    const filteredIds = new Set(filtered.map((r) => r.task.id));
+    if (selectedTaskId && !filteredIds.has(selectedTaskId)) {
+      selectedTaskId = filtered[0]?.task.id ?? null;
+    } else if (!selectedTaskId && filtered.length) {
+      selectedTaskId = filtered[0].task.id;
+    }
+    renderInspectorFn?.();
+    renderTop3Fn?.();
     if (!resultsHost) { deps.render(); return; }
     const fresh = viewMode === "scatter" ? renderScatterFn?.() : renderGridFn?.();
     if (fresh) resultsHost.replaceChildren(fresh);
@@ -1166,8 +1178,10 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
   };
 
   // Feature 5 & 6 & 7: Inline Task Inspector Drawer
-  const selRank = selectedTaskId ? allRanked.find((r) => r.task.id === selectedTaskId) : undefined;
   const renderInspector = () => {
+    const selRank = selectedTaskId
+      ? (filtered.find((r) => r.task.id === selectedTaskId) ?? allRanked.find((r) => r.task.id === selectedTaskId))
+      : undefined;
     if (!selRank) {
       return h("aside", { class: "mx-inspector" }, h("p", { class: "muted small" }, "Click any task card or scatter bubble to edit priority, estimate, Today status, or start focus."));
     }
@@ -1188,6 +1202,21 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
         h("small", { class: "muted" }, selRank.why),
       ),
       h("div", { class: "mx-insp-controls" },
+        h("div", null,
+          h("small", { class: "lbl" }, "Quadrant"),
+          h("div", { class: "seg mx-quadrant-move", role: "group", "aria-label": "Move task to quadrant" },
+            ...QUAD_ORDER.map((q) =>
+              h("button", {
+                type: "button",
+                class: `mx-quadrant-move-btn q-${q}${selRank.quadrant === q ? " on" : ""}`,
+                "aria-pressed": String(selRank.quadrant === q),
+                "aria-label": `Move ${tk.title} to ${QUADRANT[q].label}`,
+                title: `Move to ${QUADRANT[q].label}`,
+                onclick: () => { if (selRank.quadrant !== q) deps.onMoveQuadrant(tk.id, q); },
+              }, QUADRANT[q].label),
+            ),
+          ),
+        ),
         h("div", null,
           h("small", { class: "lbl" }, "Priority"),
           h("div", { class: "seg", role: "group", "aria-label": "Priority" },
@@ -1243,33 +1272,38 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
   };
 
   // Feature 10: Top-3 "Do This Next" Ranked Queue
-  const top3 = filtered.slice(0, 3);
-  const top3Strip = top3.length
-    ? h(
-        "div",
-        { class: "mx-top3" },
-        h("div", { class: "mx-top3-head" }, h("b", { class: "small" }, "Recommended Next Queue"), h("span", { class: "muted small" }, "Score blends urgency, grade impact & quick-win bonus")),
-        h(
+  const buildTop3Strip = () => {
+    const top3 = filtered.slice(0, 3);
+    return top3.length
+      ? h(
           "div",
-          { class: "mx-top3-cards" },
-          top3.map((r, idx) =>
-            h(
-              "div",
-              { class: "mx-top3-card" },
-              h("span", { class: "rank-n" }, String(idx + 1)),
-              h("div", { class: "mx-top3-info", onclick: () => { selectedTaskId = r.task.id; deps.render(); } },
-                h("b", null, r.task.title),
-                h("small", { class: "muted" }, `${r.task.course || "Personal"} · ${remMinutes(r.task)}m · ${QUADRANT[r.quadrant].label}`),
+          { class: "mx-top3" },
+          h("div", { class: "mx-top3-head" }, h("b", { class: "small" }, "Recommended Next Queue"), h("span", { class: "muted small" }, "Score blends urgency, grade impact & quick-win bonus")),
+          h(
+            "div",
+            { class: "mx-top3-cards" },
+            top3.map((r, idx) =>
+              h(
+                "div",
+                { class: "mx-top3-card" },
+                h("span", { class: "rank-n" }, String(idx + 1)),
+                h("div", { class: "mx-top3-info", onclick: () => { selectedTaskId = r.task.id; deps.render(); } },
+                  h("b", null, r.task.title),
+                  h("small", { class: "muted" }, `${r.task.course || "Personal"} · ${remMinutes(r.task)}m · ${QUADRANT[r.quadrant].label}`),
+                ),
+                h("button", { type: "button", class: "btn primary sm", onclick: () => deps.onFocusTask(r.task.id) }, svg(ICON.play), "Start"),
               ),
-              h("button", { type: "button", class: "btn primary sm", onclick: () => deps.onFocusTask(r.task.id) }, svg(ICON.play), "Start"),
             ),
           ),
-        ),
-      )
-    : null;
+        )
+      : null;
+  };
+  const top3Strip = buildTop3Strip();
 
   renderGridFn = renderGrid;
   renderScatterFn = renderScatterMap;
+  renderInspectorFn = () => { inspectorHost?.replaceChildren(renderInspector()); };
+  renderTop3Fn = () => { top3Host?.replaceChildren(...(buildTop3Strip() ? [buildTop3Strip()!] : [])); };
 
   const rootEl = h(
     "section",
@@ -1283,9 +1317,9 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
     batchBar,
     h("div", { class: "mx-main-layout" },
       (resultsHost = h("div", { class: "mx-results-host" }, viewMode === "scatter" ? renderScatterMap() : renderGrid())),
-      renderInspector(),
+      (inspectorHost = h("div", { class: "mx-inspector-host" }, renderInspector())),
     ),
-    top3Strip,
+    (top3Host = h("div", { class: "mx-top3-host" }, ...(top3Strip ? [top3Strip] : []))),
     h("p", { class: "muted small" }, "Drag tasks across quadrants (or bubbles across the 2D scatter map) to reprioritize and automatically re-plan. Keys: j/k or ↑/↓ cycle · 1-4 move quadrant · t Today · d Done · f Focus."),
   );
   matrixRootEl = rootEl;

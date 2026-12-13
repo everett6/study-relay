@@ -18,6 +18,7 @@ import {
   buildOfflineSummary, queuePendingClassNote, loadPendingClassNote, loadPendingClassNotes, clearPendingClassNote,
   discardPendingClassNote, retryPendingClassNote, retryPendingClassNotes, finishClassAndSendToCloud, MAX_PENDING_SEND_ATTEMPTS,
   pickRecorderMimeType, inferAudioFileInfo, chunkBlobFromParts, audioBlobFilename, isFreeModelId,
+  audioPartFilename, uploadClassAudioParts, PROFILE_LEARN_CONFIDENCE,
   reservoirAddFrame, reservoirVoiceSignature, MAX_VOICED_FRAMES, AudioLevelMeter, Dictation,
   type TeacherClassProfile, type VoiceSignature,
 } from "../src/app/classNotes";
@@ -144,6 +145,10 @@ describe("distillation helpers", () => {
     expect(isFreeModelId("x/y:free")).toBe(true);
     expect(isFreeModelId("")).toBe(true);
     expect(isFreeModelId("paid/model")).toBe(false);
+    // Audit #524 #8: the openrouter/free auto-router is a valid free model too.
+    expect(normalizeFreeModels([{ id: "openrouter/free", name: "Router" }, { id: "paid/model" }]))
+      .toEqual([{ id: "openrouter/free", name: "Router" }]);
+    expect(isFreeModelId("openrouter/free")).toBe(true);
   });
 
   it("distillTranscriptWithModel refuses to send a paid model id", async () => {
@@ -744,6 +749,109 @@ describe("end-of-class cloud pipeline", () => {
     expect(body.client_id).toBe("fixed-123");
   });
 
+  it("does not learn into a profile from a low-confidence classification (audit #524 #6)", async () => {
+    const storage = fakeStorage();
+    const apiFn = vi.fn(async () => ({ name: "n.md" }));
+    const onProfilesChanged = vi.fn();
+    // No className and no confirmedClass: classification runs on a bare classes[]
+    // name with no learned evidence, so confidence stays below the learn threshold.
+    const res = await finishClassAndSendToCloud({
+      text: "some generic lesson words",
+      classes: ["AP Bio"], profiles: [], apiFn: apiFn as never, storage,
+      onDistillTranscript: async () => "# Summary\nGeneric.",
+      when: new Date(2026, 0, 5, 9, 0, 0),
+      onProfilesChanged,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.classification.confidence).toBeLessThan(PROFILE_LEARN_CONFIDENCE);
+    // Nothing learned: no new profile, nothing persisted, payload carries no profile.
+    // (onProfilesChanged still fires with the unchanged prior profiles — the session
+    // callback is how the UI re-renders; only persistence/learning is gated.)
+    expect(res.profiles).toEqual([]);
+    expect(loadTeacherProfiles(storage)).toEqual([]);
+    expect(res.payload.teacher_profile).toBeUndefined();
+    expect(onProfilesChanged).toHaveBeenCalledWith([]);
+  });
+
+  it("learns when the class is confirmed even at low classifier confidence (audit #524 #6)", async () => {
+    const storage = fakeStorage();
+    const apiFn = vi.fn(async () => ({ name: "n.md" }));
+    const res = await finishClassAndSendToCloud({
+      text: "some generic lesson words",
+      classes: ["AP Bio"], profiles: [], confirmedClass: true,
+      apiFn: apiFn as never, storage,
+      onDistillTranscript: async () => "# Summary\nGeneric.",
+      when: new Date(2026, 0, 5, 9, 0, 0),
+    });
+    expect(res.ok).toBe(true);
+    expect(res.profiles[0]?.class_name).toBe("AP Bio");
+    expect(loadTeacherProfiles(storage)).toHaveLength(1);
+  });
+
+  it("does not persist learned profiles when the cloud POST fails (audit #524 #6)", async () => {
+    const storage = fakeStorage();
+    const failing = vi.fn(async () => { throw new Error("drive down"); });
+    const onProfilesChanged = vi.fn();
+    const res = await finishClassAndSendToCloud({
+      text: "mitosis chloroplast photosynthesis",
+      className: "AP Bio", teacher: "Dr. Rivera", profiles: [],
+      apiFn: failing as never, storage,
+      onDistillTranscript: async () => "# Summary\nCells.",
+      when: new Date(2026, 0, 5, 9, 0, 0),
+      onProfilesChanged,
+    });
+    expect(res.ok).toBe(false);
+    expect(res.queued).toBe(true);
+    // Storage stays untouched until a send succeeds, AND the returned profiles are
+    // the PRIOR ones (verify-r3 RISK:8): callers assign result.profiles into their
+    // session state, so handing back the unpersisted learned profile would poison
+    // the next finish in the same session.
+    expect(res.profiles).toEqual([]);
+    expect(loadTeacherProfiles(storage)).toEqual([]);
+    expect(onProfilesChanged).not.toHaveBeenCalled();
+  });
+
+  it("a sheet-copied predicted className does not count as explicit and does not learn at low confidence (verify-r3 BUG:4)", async () => {
+    const storage = fakeStorage();
+    const apiFn = vi.fn(async () => ({ name: "n.md" }));
+    // Mirrors the sheet: prediction copied into the class input, passed back with
+    // classNameExplicit:false. Bare classes[] name → confidence stays low.
+    const res = await finishClassAndSendToCloud({
+      text: "some generic lesson words",
+      className: "AP Bio", classNameExplicit: false,
+      classes: ["AP Bio"], profiles: [], apiFn: apiFn as never, storage,
+      onDistillTranscript: async () => "# Summary\nGeneric.",
+      when: new Date(2026, 0, 5, 9, 0, 0),
+    });
+    expect(res.ok).toBe(true);
+    expect(res.classification.confidence).toBeLessThan(PROFILE_LEARN_CONFIDENCE);
+    expect(res.profiles).toEqual([]);
+    expect(res.payload.teacher_profile).toBeUndefined();
+    expect(loadTeacherProfiles(storage)).toEqual([]);
+  });
+
+  it("existing profiles alone do not make a low-confidence guess learnable (verify-r3 BUG:4)", async () => {
+    const storage = fakeStorage();
+    const apiFn = vi.fn(async () => ({ name: "n.md" }));
+    const existing: TeacherClassProfile[] = [{
+      class_name: "Algebra", teacher: "Mr. Chen", keywords: { integral: 2 },
+      hours: Array(24).fill(0), weekdays: Array(7).fill(0), note_count: 3, confirmed_count: 0,
+      updated_at: "2026-01-01T00:00:00.000Z",
+    }];
+    const res = await finishClassAndSendToCloud({
+      text: "some generic lesson words",
+      className: "AP Bio", classNameExplicit: false,
+      classes: ["AP Bio"], profiles: existing, apiFn: apiFn as never, storage,
+      onDistillTranscript: async () => "# Summary\nGeneric.",
+      when: new Date(2026, 0, 5, 9, 0, 0),
+    });
+    expect(res.ok).toBe(true);
+    expect(res.classification.confidence).toBeLessThan(PROFILE_LEARN_CONFIDENCE);
+    // Prior profiles returned unchanged; no AP Bio profile created from the guess.
+    expect(res.profiles.map((p) => p.class_name)).toEqual(["Algebra"]);
+    expect(res.profiles[0].note_count).toBe(3);
+  });
+
   it("voiceSignatureFromSamples handles non-power-of-two frame sizes", () => {
     const sr = 16000;
     const samples = new Float32Array(8192);
@@ -971,5 +1079,75 @@ describe("pending-send queue legacy attempt tracking", () => {
     const names = res.candidates.map((c) => c.className.toLowerCase());
     expect(new Set(names).size).toBe(names.length);
     expect(names.filter((n) => n === "ap bio")).toHaveLength(1);
+  });
+
+  it("lexical saturation runs on the raw hit sum, not a double-shrunk ratio (audit #524 #2)", () => {
+    // A profile with MANY keywords: a short chunk matching only a few strong terms
+    // must still score meaningfully. The old code divided by lexMax (sum of all
+    // weights) and THEN saturated, shrinking partial matches to ~0.06.
+    // Repeated terms build heavy weights (each occurrence adds, capped at 3/chunk
+    // in updateTeacherClassProfile), so 20 notes of the same 3 terms make them
+    // dominate the profile while 40 filler terms stay light.
+    let profiles: TeacherClassProfile[] = [];
+    for (let i = 0; i < 20; i++) {
+      profiles = updateTeacherClassProfile(profiles, {
+        className: "AP Bio", teacher: "Dr. Rivera",
+        text: "mitosis mitosis mitosis chloroplast chloroplast chloroplast photosynthesis photosynthesis photosynthesis",
+        when: new Date(2026, 0, 5, 9),
+      });
+    }
+    profiles = updateTeacherClassProfile(profiles, {
+      className: "AP Bio", teacher: "Dr. Rivera",
+      text: Array.from({ length: 40 }, (_, i) => `term${i}`).join(" "),
+      when: new Date(2026, 0, 6, 9),
+    });
+    const res = classifyTeacherClass({
+      text: "mitosis chloroplast photosynthesis",
+      profiles, when: new Date(2026, 0, 12, 9),
+    });
+    expect(res.className).toBe("AP Bio");
+    // Raw-sum saturation: 3 heavy hits -> lexSat saturates toward 1 and the
+    // vocabulary reason fires. The double-shrunk score (~0.06) would not.
+    expect(res.reasons.join(" ")).toMatch(/vocabulary matches AP Bio/);
+    expect(res.confidence).toBeGreaterThan(0.1);
+  });
+});
+
+describe("audio backup parts (audit #524 #3)", () => {
+  it("names numbered parts and keeps a single recording plain", () => {
+    const mp4 = new Blob(["x"], { type: "audio/mp4" });
+    expect(audioPartFilename(mp4, 0, 3)).toBe("recording-part01.m4a");
+    expect(audioPartFilename(mp4, 2, 3)).toBe("recording-part03.m4a");
+    expect(audioPartFilename(mp4, 0, 1)).toBe("recording.m4a");
+    expect(audioPartFilename(mp4)).toBe("recording.m4a");
+  });
+
+  it("uploads chunks as separate numbered parts in order, never one concatenated blob", async () => {
+    const chunks = [
+      new Blob(["a"], { type: "audio/mp4" }),
+      new Blob(["b"], { type: "audio/mp4" }),
+      new Blob(["c"], { type: "audio/mp4" }),
+    ];
+    const seen: Array<{ idx: number; count: number; name: string }> = [];
+    const upload = async (b: Blob, _cls: string, _folder: string, idx: number, count: number) => {
+      seen.push({ idx, count, name: audioPartFilename(b, idx, count) });
+      return { name: audioPartFilename(b, idx, count), url: "" };
+    };
+    const names = await uploadClassAudioParts(chunks, "AP Bio", "", upload);
+    expect(seen.map((s) => s.idx)).toEqual([0, 1, 2]);
+    expect(seen.every((s) => s.count === 3)).toBe(true);
+    expect(names).toEqual(["recording-part01.m4a", "recording-part02.m4a", "recording-part03.m4a"]);
+  });
+
+  it("stops at the first failed part so the caller can warn", async () => {
+    const chunks = [new Blob(["a"]), new Blob(["b"]), new Blob(["c"])];
+    const calls: number[] = [];
+    const upload = async (_b: Blob, _c: string, _f: string, idx: number) => {
+      calls.push(idx);
+      if (idx === 1) throw new Error("drive down");
+      return { name: `part${idx}`, url: "" };
+    };
+    await expect(uploadClassAudioParts(chunks, "AP Bio", "", upload)).rejects.toThrow(/drive down/);
+    expect(calls).toEqual([0, 1]);
   });
 });

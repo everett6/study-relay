@@ -91,33 +91,50 @@ func (v *Vault) WriteFile(id, ext string, data []byte) (sha256Hex string, size i
 		return "", 0, err
 	}
 
-	// Create temp file in the same directory for atomic rename
-	tmpPath := path + ".tmp"
-	f, err := os.Create(tmpPath)
+	// Create temp file in the same directory for atomic rename.
+	// os.CreateTemp uses O_EXCL with a random suffix, so a pre-planted
+	// symlink at a predictable ".tmp" path cannot redirect the write.
+	f, err := os.CreateTemp(v.dir, ".tmp-*")
 	if err != nil {
 		return "", 0, fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := f.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+
+	// Restrict permissions before any data lands in the file.
+	if err := f.Chmod(0600); err != nil {
+		f.Close()
+		cleanup()
+		return "", 0, fmt.Errorf("chmod temp file: %w", err)
 	}
 
 	n, err := f.Write(data)
 	if err != nil {
 		f.Close()
-		os.Remove(tmpPath)
+		cleanup()
 		return "", 0, fmt.Errorf("write temp file: %w", err)
 	}
 
+	if err := f.Sync(); err != nil {
+		f.Close()
+		cleanup()
+		return "", 0, fmt.Errorf("sync temp file: %w", err)
+	}
+
 	if err := f.Close(); err != nil {
-		os.Remove(tmpPath)
+		cleanup()
 		return "", 0, fmt.Errorf("close temp file: %w", err)
 	}
 
-	if err := os.Chmod(tmpPath, 0600); err != nil {
-		os.Remove(tmpPath)
-		return "", 0, fmt.Errorf("chmod temp file: %w", err)
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return "", 0, fmt.Errorf("rename temp file: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, path); err != nil {
-		os.Remove(tmpPath)
-		return "", 0, fmt.Errorf("rename temp file: %w", err)
+	// Best-effort fsync of the directory so the rename itself is durable.
+	if dirF, err := os.Open(v.dir); err == nil {
+		_ = dirF.Sync()
+		_ = dirF.Close()
 	}
 
 	hash := SHA256Hex(data)
@@ -135,6 +152,18 @@ func (v *Vault) ReadFile(id, ext string) ([]byte, error) {
 		return nil, fmt.Errorf("read file: %w", err)
 	}
 	return data, nil
+}
+
+// Delete removes a single vault file for id+ext (no-op if absent).
+func (v *Vault) Delete(id, ext string) error {
+	path, err := v.SafePath(id, ext)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove %s: %w", path, err)
+	}
+	return nil
 }
 
 // DeleteAll removes all files with the given id and any allowed extension.

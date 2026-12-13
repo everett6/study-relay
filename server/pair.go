@@ -37,15 +37,35 @@ func relayToken(addr, dbPath string) (token, tokenFile string, err error) {
 		return "", "", nil
 	}
 	p := tokenPath(dbPath)
-	if b, err := os.ReadFile(p); err == nil && len(strings.TrimSpace(string(b))) >= 16 {
-		return strings.TrimSpace(string(b)), p, nil
+	// Adopt a pre-existing token file only if it is a regular file (not a
+	// symlink), owned by us, and not group/world-readable; otherwise replace
+	// it safely with O_EXCL so a planted symlink cannot redirect the write.
+	if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm()&0o077 == 0 {
+		if b, err := os.ReadFile(p); err == nil && len(strings.TrimSpace(string(b))) >= 16 {
+			return strings.TrimSpace(string(b)), p, nil
+		}
 	}
 	buf := make([]byte, 24)
 	if _, err := rand.Read(buf); err != nil {
 		return "", "", err
 	}
 	t := hex.EncodeToString(buf)
-	if err := os.WriteFile(p, []byte(t+"\n"), 0o600); err != nil {
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			// Unsafe pre-existing file (symlink/loose perms): remove and retry once.
+			_ = os.Remove(p)
+			f, err = os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		}
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("can't save %s: %w", p, err)
+	}
+	if _, err := f.WriteString(t + "\n"); err != nil {
+		f.Close()
+		return "", "", fmt.Errorf("can't save %s: %w", p, err)
+	}
+	if err := f.Close(); err != nil {
 		return "", "", fmt.Errorf("can't save %s: %w", p, err)
 	}
 	return t, p, nil

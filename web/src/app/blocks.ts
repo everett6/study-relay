@@ -486,15 +486,25 @@ export function nextFreeSlotForBlock(
   const isAime = b.bucket === "AIME" || /\baime\b/i.test(`${b.title} ${b.task_id ? st.tasks.find((t) => t.id === b.task_id)?.title ?? "" : ""}`);
   const aimeDays = new Set(st.blocks.filter((x) => x.id !== b.id && !x.deleted_at && x.status !== "missed"
     && (x.bucket === "AIME" || /\baime\b/i.test(x.title))).map((x) => x.date));
-  for (let i = 0; i < 7; i++) {
+  const todayKey = fmtDate(now);
+  const nowHHMM = hhmm(now);
+  // Start at max(b.date, today): an overdue still-"planned" block must never be
+  // offered a slot earlier today or on a past date.
+  const startOffset = b.date >= todayKey ? 0 : Math.round((parseLocal(`${todayKey}T00:00`).getTime() - parseLocal(`${b.date}T00:00`).getTime()) / 86400000);
+  for (let i = startOffset; i < startOffset + 7; i++) {
     const dayDate = addDaysLocal(parseLocal(`${b.date}T00:00`), i);
     const d = fmtDate(dayDate);
     if ((st.rules.rest_days ?? []).includes(isoDow(dayDate))) continue;
     if (isAime && !aimeGapOk(d, aimeDays, 1)) continue;
-    const minStartHHMM = i === 0 ? b.start.slice(11) : undefined;
+    // On the block's own day only later slots qualify; on today, slots at/before
+    // now never qualify (the later of the two bounds wins).
+    const ownDayMin = i === 0 ? b.start.slice(11) : undefined;
+    const todayMin = d === todayKey ? nowHHMM : undefined;
+    const minStartHHMM = ownDayMin && todayMin ? (ownDayMin > todayMin ? ownDayMin : todayMin) : ownDayMin ?? todayMin;
     const pick = pickBestSlot(st, d, dur, { goal: b.bucket !== SCHOOL ? b.bucket : undefined, taskId: b.task_id, now, ignoreBlockIds: [b.id], minStartHHMM });
     if ("error" in pick) continue;
     if (i === 0 && pick.start <= b.start.slice(11)) continue; // must actually move later/somewhere else
+    if (d === todayKey && pick.start <= nowHHMM) continue; // never a slot at/before now
     return { date: d, start: pick.start, end: pick.end, note: pick.note };
   }
   return { error: "No later free slot this week for that block." };

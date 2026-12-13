@@ -153,6 +153,32 @@ func (c *Config) DownloadFileRclone(ctx context.Context, folderID, filename stri
 	conf := c.RcloneConf
 	remote := c.RcloneRemote
 
+	const maxSize = 25 * 1024 * 1024
+
+	// Best-effort size pre-check via lsjson so an oversize file is rejected
+	// before any bytes are downloaded. If the pre-check itself fails (file
+	// not found by name, transient error), fall through to copyto, which is
+	// still bounded by --max-size below and the post-read cap.
+	{
+		preArgs := []string{
+			"lsjson",
+			"--files-only",
+			"--drive-root-folder-id", folderID,
+			"--config", conf,
+			fmt.Sprintf("%s:%s", remote, filename),
+		}
+		preCmd := exec.CommandContext(ctx, bin, preArgs...)
+		if out, preErr := cappedCmdOutput(preCmd); preErr == nil {
+			if items, perr := parseRcloneLSJSON(out); perr == nil {
+				for _, item := range items {
+					if item.Name == filename && item.Size > maxSize {
+						return nil, errors.New("file exceeds 25 MB limit")
+					}
+				}
+			}
+		}
+	}
+
 	// Create temp directory
 	tmpDir, err := os.MkdirTemp("", "drivesync-download-*")
 	if err != nil {
@@ -165,6 +191,7 @@ func (c *Config) DownloadFileRclone(ctx context.Context, folderID, filename stri
 	// Try rclone copyto with export for Google Workspace docs
 	args := []string{
 		"copyto",
+		"--max-size", "25M",
 		"--drive-root-folder-id", folderID,
 		"--drive-export-formats", "pdf",
 		"--config", conf,
@@ -184,8 +211,8 @@ func (c *Config) DownloadFileRclone(ctx context.Context, folderID, filename stri
 		return nil, err
 	}
 
-	// Read the downloaded file (cap at 25 MB)
-	const maxSize = 25 * 1024 * 1024
+	// Read the downloaded file (cap at 25 MB; enforced above by --max-size
+	// and the lsjson pre-check, re-checked here on the actual bytes).
 	f, err := os.Open(tmpPath)
 	if err != nil {
 		return nil, err
@@ -219,6 +246,32 @@ func (c *Config) UploadFileRclone(ctx context.Context, folderID, filename string
 	bin := c.rcloneBin()
 	conf := c.RcloneConf
 	remote := c.RcloneRemote
+
+	const maxSize = 25 * 1024 * 1024
+
+	// Best-effort size pre-check via lsjson so an oversize file is rejected
+	// before any bytes are downloaded. If the pre-check itself fails (file
+	// not found by name, transient error), fall through to copyto, which is
+	// still bounded by --max-size below and the post-read cap.
+	{
+		preArgs := []string{
+			"lsjson",
+			"--files-only",
+			"--drive-root-folder-id", folderID,
+			"--config", conf,
+			fmt.Sprintf("%s:%s", remote, filename),
+		}
+		preCmd := exec.CommandContext(ctx, bin, preArgs...)
+		if out, preErr := cappedCmdOutput(preCmd); preErr == nil {
+			if items, perr := parseRcloneLSJSON(out); perr == nil {
+				for _, item := range items {
+					if item.Name == filename && item.Size > maxSize {
+						return nil, errors.New("file exceeds 25 MB limit")
+					}
+				}
+			}
+		}
+	}
 
 	// Create temp directory and write file
 	tmpDir, err := os.MkdirTemp("", "drivesync-upload-*")

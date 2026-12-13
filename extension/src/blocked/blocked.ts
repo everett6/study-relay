@@ -7,13 +7,12 @@ import { clear,
   isValidDomain,
   normalizeDomainToken,
   openOptionsPage,
-  openSafeUrl,
+  openSafeRelayUrl,
   parseSafeHttpUrl,
+  parseSafeRelayUrl,
   sendExtMessage,
   svgIcon
 } from "../shared/dom";
-
-import { evaluateBlock } from "../shared/blocker";
 
 import type { PopupStateResponse } from "../shared/types";
 
@@ -234,10 +233,18 @@ async function init(): Promise<void> {
   }
 
   if (state?.settings?.relayUrl) {
-    resolvedRelayUrl = state.settings.relayUrl;
+    resolvedRelayUrl =
+      parseSafeRelayUrl(state.settings.relayUrl) ?? resolvedRelayUrl;
   }
 
-  resolvedDomain = queryDomain ?? normalizeDomainToken(state?.lastBlockedDomain);
+  const lastBlockedDomain = normalizeDomainToken(state?.lastBlockedDomain);
+  // Strictly require ?domain= to match the background-recorded last blocked
+  // domain; otherwise ignore the query value (it is attacker-controllable via
+  // a crafted blocked-page URL) and use lastBlockedDomain.
+  const domainMatchesLastBlocked = Boolean(
+    queryDomain && lastBlockedDomain && queryDomain === lastBlockedDomain
+  );
+  resolvedDomain = domainMatchesLastBlocked ? queryDomain : lastBlockedDomain;
   clear(domainChipEl);
   domainChipEl.append(
     svgIcon("ban", 13),
@@ -275,7 +282,7 @@ async function init(): Promise<void> {
   }
 
   backBtn.addEventListener("click", () => {
-    void openSafeUrl(resolvedRelayUrl, { currentTab: true });
+    void openSafeRelayUrl(resolvedRelayUrl, { currentTab: true });
   });
 
   openOptionsBtn.addEventListener("click", () => {
@@ -317,13 +324,11 @@ async function init(): Promise<void> {
       return;
     }
 
-    // Verify domain is legitimate for bypass - prevent open-redirect abuse
+    // Verify domain is legitimate for bypass - prevent open-redirect abuse.
+    // Strictly require the resolved domain to match the background-recorded
+    // last blocked domain.
     const domainMatchesLastBlocked = safeDomain === normalizeDomainToken(state?.lastBlockedDomain);
-    const blockDecision = state
-      ? evaluateBlock("https://" + safeDomain + "/", state.settings, state.relay, [], Date.now())
-      : { blocked: false };
-
-    if (!domainMatchesLastBlocked && !blockDecision.blocked) {
+    if (!domainMatchesLastBlocked) {
       showBypassFeedback("This site is not blocked by Study Flow.", "warn");
       return;
     }

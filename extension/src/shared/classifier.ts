@@ -133,14 +133,22 @@ export function normalizeDomainPattern(raw: string | null | undefined): string |
   return candidate;
 }
 
+/** Hard cap for a normalized domain list. Keeps settings/storage and DNR
+ *  rule generation bounded even if a huge list is pasted or synced. */
+export const MAX_DOMAIN_LIST_LENGTH = 4500;
+
 /**
- * Deduplicate and normalize a list of domain patterns.
+ * Deduplicate and normalize a list of domain patterns, capped at
+ * `MAX_DOMAIN_LIST_LENGTH` entries (first occurrences win, preserving the
+ * caller's priority order — callers that care about custom-first priority
+ * should pass custom domains first).
  */
 export function normalizeDomainList(list: readonly string[] | undefined): string[] {
   if (!Array.isArray(list)) return [];
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of list) {
+    if (out.length >= MAX_DOMAIN_LIST_LENGTH) break;
     const clean = normalizeDomainPattern(item);
     if (clean && !seen.has(clean)) {
       seen.add(clean);

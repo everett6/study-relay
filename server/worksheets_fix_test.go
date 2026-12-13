@@ -60,11 +60,11 @@ func TestDriveSyncKeepsFilesAndStaysQuiet(t *testing.T) {
 		t.Fatalf("read_worksheet = %v, %v", res["readable_text"], err)
 	}
 
-	before := s.store.Version()
+	before, _ := s.store.Version()
 	if _, err := s.syncDriveAll(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if after := s.store.Version(); after != before {
+	if after, _ := s.store.Version(); after != before {
 		t.Fatalf("quiet sync pass rewrote the plan: version %d -> %d", before, after)
 	}
 }

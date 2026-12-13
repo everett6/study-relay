@@ -789,6 +789,29 @@ export class LLMClient {
 
   constructor(onChange: (s: LLMStatus) => void = () => {}) { this.onChange = onChange; }
 
+  /**
+   * A throwaway trial copy for Engine.tryOut: shares the loaded model engine and
+   * readiness/status with this client (so breakDown/summarize take the real path),
+   * but owns fresh per-turn trace state. The device engine is shared read-only in
+   * practice — trials never load/unload models, and the engine's chat() only reads
+   * the request. `paidPausedUntil` is a store-backed getter, so the clone reads
+   * the same pause window. NOTE: the native/browser engine closures capture the
+   * LOADING client (`this`), so chat() during a trial still writes trace fields
+   * (lastNotice/lastUsage/lastPromptTokens) on the parent — Engine.tryOut
+   * snapshots and restores those around the trial (verify-r3 RISK:7).
+   */
+  cloneForTrial(): LLMClient {
+    const copy = new LLMClient(() => {});
+    copy.status = { ...this.status };
+    copy.engine = this.engine;
+    copy.native = this.native;
+    copy.deviceEngine = this.deviceEngine;
+    copy.device = { ...this.device };
+    copy.thinking = this.thinking;
+    copy.chatHistory = [...this.chatHistory];
+    return copy;
+  }
+
   static async supported(): Promise<boolean> { return (await checkWebGPU()).ok; }
 
 
@@ -1238,7 +1261,7 @@ export class LLMClient {
       // a weekly-hours goal used for a session on a day belongs on the calendar
       const rep = repairCalls(text, modelCalls, now, state);
       modelCalls = rep.calls;
-      this.lastRepairs = rep.fixed;
+      this.lastRepairs = [...this.lastRepairs, ...rep.fixed];
       const durationQuestion = modelCalls.length === 1 && modelCalls[0].tool === "ask_user"
         && /(?:how long|duration|what time.*end|when.*end|end time)/i.test(String(modelCalls[0].args.question ?? ""));
       if (durationQuestion && rules.length === 1 && rules[0].tool === "add_event" && rules[0].args.end == null) {

@@ -429,12 +429,12 @@ export function normalizeFreeModels(raw: unknown): FreeModelOption[] {
     const id = typeof r.id === "string" ? r.id : "";
     if (id) all.push({ id, name: typeof r.name === "string" && r.name ? r.name : id });
   }
-  return all.filter((m) => m.id.includes(":free"));
+  return all.filter((m) => m.id.includes(":free") || m.id === "openrouter/free");
 }
 
-/** True when a model id is explicitly a :free variant (or empty = relay default). */
+/** True when a model id is explicitly a :free variant, the openrouter/free auto-router, or empty = relay default. */
 export function isFreeModelId(model: string): boolean {
-  return !model || model.includes(":free");
+  return !model || model.includes(":free") || model === "openrouter/free";
 }
 
 export async function fetchFreeModels(apiFn: ApiFn = api): Promise<FreeModelOption[]> {
@@ -960,10 +960,11 @@ export function classifyTeacherClass(opts: ClassifyOpts): ClassificationResult {
         if (hits) lex += score * Math.min(1, hits / 3);
       }
     }
-    if (lexMax > 0) lex /= lexMax;
-    // Saturating lexical score: lexMax (sum of up to 60 keyword weights) dilutes
-    // a short chunk to ~0 even on a perfect match. Use lex / (lex + 1.5) instead
-    // so a few strong hits already score meaningfully, capped at 1.
+    // Saturate on the RAW weighted hit sum (before any lexMax normalization):
+    // lexMax (sum of up to 60 keyword weights) dilutes a short chunk to ~0 even
+    // on a perfect match, so a few strong hits must already score meaningfully.
+    // Audit #524 #2: dividing by lexMax first and saturating again double-shrank
+    // partial matches to ~0.06 and capped the score at 0.4.
     const lexSat = profile && lexMax > 0 ? Math.min(1, lex / (lex + 1.5)) : 0;
     let nodeScore = 0;
     const classNodes = (opts.nodes ?? []).filter((n) => (n.class_name || "").toLowerCase() === cand.className.trim().toLowerCase());
@@ -1236,9 +1237,21 @@ export interface PendingClassNotePayload {
 export const MAX_PENDING_SEND_ATTEMPTS = 5;
 const MAX_PENDING_PAYLOADS = 5;
 
+/** Minimum classifier confidence before finishClassAndSendToCloud learns into a teacher profile (audit #524 #6). */
+export const PROFILE_LEARN_CONFIDENCE = 0.5;
+
 export interface EndOfClassInput {
   text: string;
   className?: string;
+  /**
+   * True only when `className` was typed/set by the user (or restored from the
+   * last-class draft) — NOT when the sheet copied its own prediction into the
+   * input. Callers that auto-fill the predicted class must pass false so the
+   * profile-learn gate judges the classifier's confidence, not the copy
+   * (audit #524 #6 / verify-r3 BUG:4). Defaults to true when className is set
+   * (direct API callers pass an explicit class).
+   */
+  classNameExplicit?: boolean;
   teacher?: string;
   confirmedClass?: boolean;
   voice?: VoiceSignature | null;
@@ -1463,7 +1476,11 @@ export async function finishClassAndSendToCloud(input: EndOfClassInput): Promise
   let className = (input.className ?? "").trim();
   let teacher = (input.teacher ?? "").trim();
   let classification: ClassificationResult;
-  if (className) {
+  // A non-explicit className (the sheet copied its own prediction into the input)
+  // must be judged by the classifier's real confidence, not the synthetic
+  // explicit-class confidence below (verify-r3 BUG:4).
+  const nonExplicitClass = Boolean(className) && input.classNameExplicit === false;
+  if (className && !nonExplicitClass) {
     const match = profiles.find((p) => p.class_name.toLowerCase() === className.toLowerCase());
     classification = {
       className,
@@ -1478,8 +1495,10 @@ export async function finishClassAndSendToCloud(input: EndOfClassInput): Promise
       text, voice: input.voice ?? null, when, profiles, nodes,
       courseContexts: input.courseContexts ?? [], classes: input.classes ?? [], events: input.events ?? [],
     });
-    className = classification.className;
-    teacher = classification.teacher;
+    // Keep the caller's (possibly predicted) label as the display class, but judge
+    // learning by the classifier's confidence for that same class.
+    className = nonExplicitClass ? className : classification.className;
+    teacher = teacher || classification.teacher;
   }
 
   let summary = "";
@@ -1504,13 +1523,33 @@ export async function finishClassAndSendToCloud(input: EndOfClassInput): Promise
 
   const mergedNodes = mergeClassNoteNodes(nodes, distillNodes.length ? distillNodes : extractNodesFromText(text, nodes, className, when.toISOString()));
   if (!distilled) summary = buildOfflineSummary(text, mergedNodes, className);
-  const learned = className
+  // Confidence gate (audit #524 #6 / verify-r3 BUG:4): a low-confidence
+  // auto-classification must not train the teacher profile — learning
+  // keywords/hours/voice from a guess poisons the wrong class permanently.
+  // Learn only when the class was confirmed by the user, explicitly set by the
+  // user (classNameExplicit — the sheet copies its own prediction into the class
+  // input, so a bare className proves nothing), the classifier is confident
+  // enough, or a course context for the class matched the text (real syllabus
+  // evidence, not a bare classes[] name — cold-start confidence is
+  // evidence-capped low by design). Otherwise keep the prior profiles untouched
+  // (the payload still carries the best-guess class label, just no learned
+  // teacher_profile).
+  const confirmed = input.confirmedClass === true;
+  const explicitClass = input.classNameExplicit === false
+    ? false
+    : Boolean((input.className ?? "").trim());
+  const contextMatched = classification.reasons.some((r) => /syllabus\/unit/.test(r))
+    || (input.courseContexts ?? []).some((c) => c.course.trim().toLowerCase() === className.trim().toLowerCase()
+      && tokenizeForKeywords(text).some((tok) => courseKeywordSet(c).has(tok)));
+  const learnable = confirmed || explicitClass || contextMatched
+    || classification.confidence >= PROFILE_LEARN_CONFIDENCE;
+  const learned = className && learnable
     ? updateTeacherClassProfile(profiles, {
         className, teacher: teacher || undefined, text, nodes: mergedNodes,
-        voice: input.voice ?? null, when, confirmed: input.confirmedClass === true,
+        voice: input.voice ?? null, when, confirmed,
       })
     : profiles;
-  const teacherProfile = className
+  const teacherProfile = className && learnable
     ? learned.find((p) => p.class_name.toLowerCase() === className.toLowerCase())
     : undefined;
 
@@ -1530,17 +1569,29 @@ export async function finishClassAndSendToCloud(input: EndOfClassInput): Promise
   };
 
   try { input.onNodesChanged?.(mergedNodes); } catch { /* best-effort */ }
-  try { input.onProfilesChanged?.(learned); } catch { /* best-effort */ }
-  saveTeacherProfiles(learned, storage);
+  // Persist learned profiles only once the cloud POST succeeds (or when the class
+  // was confirmed — the student vouched for it, so learning stands even offline).
+  // A rejected/queued send must not leave a poisoned profile behind (#524 #6).
+  const persistProfiles = () => {
+    try { input.onProfilesChanged?.(learned); } catch { /* best-effort */ }
+    saveTeacherProfiles(learned, storage);
+  };
 
   try {
     await apiFn("/api/class-notes", payload);
+    persistProfiles();
     discardPendingClassNote(payload.client_id, storage);
     return { ok: true, payload, classification, profiles: learned, nodes: mergedNodes, summary, distilled, queued: false };
   } catch (e) {
+    if (confirmed) persistProfiles();
     queuePendingClassNote(payload, storage);
     return {
-      ok: false, payload, classification, profiles: learned, nodes: mergedNodes, summary, distilled,
+      // Return the PRIOR profiles on failure (unless confirmed, where persistProfiles
+      // already stored the learned ones): callers assign result.profiles back into
+      // their session state, and handing back unlearned-but-unpersisted profiles
+      // would let the next finish in the same session learn on top of a guess
+      // (verify-r3 RISK:8).
+      ok: false, payload, classification, profiles: confirmed ? learned : profiles, nodes: mergedNodes, summary, distilled,
       queued: true, error: (e as Error).message,
     };
   }
@@ -1743,6 +1794,40 @@ export function audioBlobFilename(b: Blob, base: string): string {
   const named = b as File;
   if (typeof named.name === "string" && named.name) return named.name;
   return `${base}.${inferAudioFileInfo(b.type || "").ext}`;
+}
+
+/**
+ * Filename for one numbered audio-backup part (audit #524 #3). Each ChunkRecorder
+ * piece is a standalone recording, so parts upload as separate files — concatenating
+ * them into one Blob makes an unplayable MP4 on Safari (the moov atom describes only
+ * the first chunk). A single part keeps the plain `recording.<ext>` name.
+ */
+export function audioPartFilename(b: Blob, partIndex?: number, partCount?: number): string {
+  const base = audioBlobFilename(b, "recording");
+  if (partIndex == null || !partCount || partCount <= 1) return base;
+  const dot = base.lastIndexOf(".");
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : "";
+  return `${stem}-part${String(partIndex + 1).padStart(2, "0")}${ext}`;
+}
+
+/**
+ * Upload every recorded chunk as its own numbered audio part (audit #524 #3) —
+ * never one concatenated Blob. Returns the uploaded names; throws on the first
+ * failed part so the caller can warn (earlier parts may already be saved).
+ */
+export async function uploadClassAudioParts(
+  chunks: Blob[],
+  className: string,
+  folderId = "",
+  upload: (b: Blob, className: string, folderId: string, partIndex: number, partCount: number) => Promise<{ name: string; url: string }> = uploadClassAudioBlob,
+): Promise<string[]> {
+  const names: string[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const r = await upload(chunks[i], className, folderId, i, chunks.length);
+    names.push(r.name);
+  }
+  return names;
 }
 
 /** Keeps listening until stopped: browsers end a session after silence, so it restarts itself. */
@@ -2084,9 +2169,11 @@ export async function uploadClassAudioBlob(
   b: Blob,
   className: string,
   folderId = "",
+  partIndex?: number,
+  partCount?: number,
 ): Promise<{ name: string; url: string }> {
   const fd = new FormData();
-  const name = audioBlobFilename(b, "recording");
+  const name = audioPartFilename(b, partIndex, partCount);
   fd.append("file", b, name);
   fd.append("class", className || "Class");
   if (folderId) fd.append("folder_id", folderId);
@@ -2207,6 +2294,10 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   let finishClass: () => Promise<void> = async () => undefined;
   let prediction: ClassificationResult | null = null;
   let predictionConfirmed = false;
+  // Whether cls.value was typed/restored by the user vs copied from our own
+  // prediction — only the former counts as an explicit class for the
+  // profile-learn gate (verify-r3 BUG:4). Restored from LAST_CLASS at open = user-set.
+  let classExplicit = Boolean(cls.value.trim());
 
   const teacherInput = h("input", {
     class: "class-notes-teacher-input",
@@ -2241,10 +2332,18 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     const idx = prediction.candidates.findIndex((c) => c.className.toLowerCase() === cls.value.trim().toLowerCase());
     const next = prediction.candidates[(idx + 1) % prediction.candidates.length];
     cls.value = next.className;
+    classExplicit = false; // still the classifier's pick, just a different candidate
     if (next.teacher && !teacherInput.value.trim()) teacherInput.value = next.teacher;
     predictionConfirmed = false;
     renderNodes();
   };
+  cls.addEventListener("input", () => {
+    // Typing in the class field is the user setting the class themselves.
+    classExplicit = Boolean(cls.value.trim());
+    if (predictionConfirmed && prediction && cls.value.trim().toLowerCase() !== prediction.className.toLowerCase()) {
+      predictionConfirmed = false;
+    }
+  });
 
   // Recording controls: Start/Pause, chunk length, elapsed timer, live level bar.
   const startBtn = h("button", { type: "button", class: "btn primary class-notes-start-btn" }, "Start") as HTMLButtonElement;
@@ -2341,6 +2440,9 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
           }
         }
         if (done) { pending.shift(); continue; }
+        // Keep the failed blob for the audio backup (when enabled): the transcript
+        // drops it, but the recording itself must not silently vanish (#524 #3).
+        if (saveAudioBox.checked) recordedChunks.push(head.blob);
         pending.shift();
         const msg = `Dropped a recording piece that failed to transcribe after ${maxAttempts} tries (${lastErr?.message ?? "unknown error"}). The rest of the lecture is unaffected.`;
         live.textContent = msg;
@@ -2542,6 +2644,8 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       // drain() drops chunks after 3 attempts; force-drop any remainder so Save never deadlocks.
       if (pending.length) {
         const dropped = pending.length;
+        // Preserve force-dropped pieces for the audio backup when enabled (#524 #3).
+        if (saveAudioBox.checked) for (const p of pending) recordedChunks.push(p.blob);
         pending.length = 0;
         const msg = `Dropped ${dropped} recording piece(s) that couldn't be transcribed. Saving what transcribed successfully.`;
         live.textContent = msg; toast(msg, "warn");
@@ -2565,11 +2669,10 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       });
       let audioMsg = "";
       if (saveAudioBox.checked && recordedChunks.length) {
-        const audioBlob = recordedChunks.length === 1
-          ? recordedChunks[0]
-          : new Blob(recordedChunks, { type: recordedChunks[0].type || "audio/webm" });
-        await uploadClassAudioBlob(audioBlob, cls.value, folderId).then((au) => {
-          audioMsg = au.name ? ` + audio (${au.name})` : " + audio";
+        // Upload each standalone chunk as its own numbered part — concatenating
+        // Safari MP4 chunks into one Blob yields an unplayable file (#524 #3).
+        await uploadClassAudioParts(recordedChunks, cls.value, folderId).then((names) => {
+          audioMsg = names.length > 1 ? ` + audio (${names.length} parts)` : names[0] ? ` + audio (${names[0]})` : " + audio";
         }).catch((err) => {
           toast(`Transcript saved, but audio upload failed: ${(err as Error).message}`, "warn");
         });
@@ -2662,6 +2765,8 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       await drain(MAX_CHUNK_ATTEMPTS);
       if (pending.length) {
         const dropped = pending.length;
+        // Preserve force-dropped pieces for the audio backup when enabled (#524 #3).
+        if (saveAudioBox.checked) for (const p of pending) recordedChunks.push(p.blob);
         pending.length = 0;
         const msg = `Dropped ${dropped} recording piece(s) that couldn't be transcribed. Sending what transcribed successfully.`;
         live.textContent = msg; toast(msg, "warn");
@@ -2682,7 +2787,10 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
         });
         predictionConfirmed = false;
         if (prediction.className && !cls.value.trim()) {
+          // Auto-filled from our own prediction: NOT an explicit user choice, so
+          // the learn gate must judge confidence/confirmed, not this copy.
           cls.value = prediction.className;
+          classExplicit = false;
           if (prediction.teacher && !teacherInput.value.trim()) teacherInput.value = prediction.teacher;
         }
         renderPrediction();
@@ -2691,6 +2799,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       const result = await finishClassAndSendToCloud({
         text: text.value,
         className: cls.value.trim(),
+        classNameExplicit: classExplicit,
         teacher: teacherInput.value.trim() || undefined,
         confirmedClass: predictionConfirmed,
         voice: capturedVoice,
@@ -2716,11 +2825,9 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
         // Audio backup (same as Save) — the auto-send path must not skip it.
         let audioMsg = "";
         if (saveAudioBox.checked && recordedChunks.length) {
-          const audioBlob = recordedChunks.length === 1
-            ? recordedChunks[0]
-            : new Blob(recordedChunks, { type: recordedChunks[0].type || "audio/webm" });
-          await uploadClassAudioBlob(audioBlob, cls.value, extractDriveFolderId(folderInput.value)).then((au) => {
-            audioMsg = au.name ? ` + audio (${au.name})` : " + audio";
+          // Upload each standalone chunk as its own numbered part (#524 #3).
+          await uploadClassAudioParts(recordedChunks, cls.value, extractDriveFolderId(folderInput.value)).then((names) => {
+            audioMsg = names.length > 1 ? ` + audio (${names.length} parts)` : names[0] ? ` + audio (${names[0]})` : " + audio";
           }).catch((err) => {
             toast(`Notes sent, but audio upload failed: ${(err as Error).message}`, "warn");
           });

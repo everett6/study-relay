@@ -230,7 +230,7 @@ func (c *Config) getToken(ctx context.Context) (string, error) {
 		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			return "", fmt.Errorf("token refresh failed: %s: %s", resp.Status, string(body))
 		}
 
@@ -240,7 +240,7 @@ func (c *Config) getToken(ctx context.Context) (string, error) {
 			TokenType    string `json:"token_type"`
 			RefreshToken string `json:"refresh_token"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&tokenResp); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tokenResp); err != nil {
 			return "", err
 		}
 		c.cachedToken = tokenResp.AccessToken
@@ -304,7 +304,12 @@ func (c *Config) ListFolder(ctx context.Context, folderID string) ([]RemoteFile,
 
 	var allFiles []RemoteFile
 	pageToken := ""
-	for {
+	const maxListPages = 100
+	const maxListFiles = 100000
+	for page := 0; ; page++ {
+		if page >= maxListPages {
+			return nil, fmt.Errorf("list folder: exceeded %d page cap", maxListPages)
+		}
 		u := fmt.Sprintf("%s/drive/v3/files?q='%s'+in+parents+and+trashed=false&fields=nextPageToken,files(id,name,mimeType,modifiedTime,md5Checksum,size,webViewLink,parents)&pageSize=1000", base, folderID)
 		if pageToken != "" {
 			u += "&pageToken=" + url.QueryEscape(pageToken)
@@ -330,7 +335,7 @@ func (c *Config) ListFolder(ctx context.Context, folderID string) ([]RemoteFile,
 		}
 
 		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			resp.Body.Close()
 			return nil, fmt.Errorf("list folder failed: %s: %s", resp.Status, string(body))
 		}
@@ -355,6 +360,9 @@ func (c *Config) ListFolder(ctx context.Context, folderID string) ([]RemoteFile,
 		resp.Body.Close()
 
 		for _, f := range result.Files {
+			if len(allFiles) >= maxListFiles {
+				return nil, fmt.Errorf("list folder: exceeded %d file cap", maxListFiles)
+			}
 			size, _ := parseInt64(f.Size)
 			folderID := ""
 			if len(f.Parents) > 0 {
@@ -426,7 +434,7 @@ func (c *Config) DownloadFile(ctx context.Context, fileID string) ([]byte, error
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, fmt.Errorf("get file metadata failed: %s: %s", resp.Status, string(body))
 	}
 
@@ -436,7 +444,7 @@ func (c *Config) DownloadFile(ctx context.Context, fileID string) ([]byte, error
 		MimeType string `json:"mimeType"`
 		Size     string `json:"size"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&meta); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&meta); err != nil {
 		return nil, err
 	}
 
@@ -466,7 +474,7 @@ func (c *Config) DownloadFile(ctx context.Context, fileID string) ([]byte, error
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, fmt.Errorf("download file failed: %s: %s", resp.Status, string(body))
 	}
 
@@ -560,7 +568,7 @@ func (c *Config) UploadFile(ctx context.Context, folderID, filename string, data
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, fmt.Errorf("upload file failed: %s: %s", resp.Status, string(bodyBytes))
 	}
 
@@ -574,7 +582,7 @@ func (c *Config) UploadFile(ctx context.Context, folderID, filename string, data
 		WebViewLink  string   `json:"webViewLink"`
 		Parents      []string `json:"parents"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		return nil, err
 	}
 
@@ -654,7 +662,7 @@ func (c *Config) DownloadFilePublic(ctx context.Context, fileID string) ([]byte,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, fmt.Errorf("public download failed: %s: %s", resp.Status, string(body))
 	}
 

@@ -138,3 +138,42 @@ describe("Study Graph & Priority Matrix interactive map helpers", () => {
     expect(store.state.tasks.every((t) => t.status === "done")).toBe(true);
   });
 });
+
+describe("imp-web-ui audit fixes (#523 #17,#19 matrix)", () => {
+  it("source guards: inspector quadrant-move control + in-place top3/inspector sync without full render", async () => {
+    const { readFileSync } = await import("node:fs");
+    const src = readFileSync(new URL("../src/app/matrixView.ts", import.meta.url), "utf8");
+    expect(src).toContain("mx-quadrant-move-btn");
+    expect(src).toContain("Move task to quadrant");
+    expect(src).toContain("onMoveQuadrant(tk.id, q)");
+    expect(src).toContain("renderTop3Fn");
+    expect(src).toContain("renderInspectorFn");
+    expect(src).toContain("mx-top3-host");
+    expect(src).toContain("mx-inspector-host");
+    // In-place path must not steal focus via a full render when hosts exist.
+    const idx = src.indexOf("const rerenderResultsInPlace");
+    expect(src.slice(idx, idx + 900)).toContain("renderTop3Fn?.()");
+    expect(src.slice(idx, idx + 900)).toContain("renderInspectorFn?.()");
+  });
+
+  it("source guards: extension load seq + dirty guard, worksheets bar + alert dedupe, screenshot worker reset", async () => {
+    const { readFileSync } = await import("node:fs");
+    const ext = readFileSync(new URL("../src/app/extensionView.ts", import.meta.url), "utf8");
+    expect(ext).toContain("loadSeq");
+    expect(ext).toContain("formDirty");
+    expect(ext).toContain("refreshBtn.disabled = true");
+    const wv = readFileSync(new URL("../src/app/worksheetsView.ts", import.meta.url), "utf8");
+    expect(wv).toContain("if (worksheetId || downloadUrl)");
+    expect(wv).toContain("querySelectorAll('[role=\"alert\"]')");
+    const shot = readFileSync(new URL("../src/app/screenshot.ts", import.meta.url), "utf8");
+    expect(shot).toContain("clearIdleTimer()");
+    expect(shot).toContain("worker = null");
+    expect(shot).toContain("ocrChain");
+    const linked = readFileSync(new URL("../src/app/linkedAccountsView.ts", import.meta.url), "utf8");
+    expect(linked).toContain("clearInvite()");
+    expect(linked).toContain("linked-account-retry-btn");
+    const sg = readFileSync(new URL("../src/app/studyGraphView.ts", import.meta.url), "utf8");
+    expect(sg).toContain("State | (() => State)");
+    expect(sg).not.toContain("deps.state.tasks");
+  });
+});

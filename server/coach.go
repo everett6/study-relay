@@ -388,9 +388,9 @@ func trimMessagesToCtx(msgs []map[string]any, ctxCap int) []map[string]any {
 			}
 			const suffix = "...[truncated]"
 			if budget <= len(suffix) {
-				return s[:budget]
+				return truncateRunes(s, budget)
 			}
-			return s[:budget-len(suffix)] + suffix
+			return truncateRunes(s, budget-len(suffix)) + suffix
 		}
 		cloneMsg := func(m map[string]any, content string) map[string]any {
 			cp := make(map[string]any, len(m))
@@ -967,6 +967,7 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp, body = resp2, body2
+		recordModelOutcome(model, resp.StatusCode, time.Since(started).Milliseconds(), s.now())
 	}
 	// Free tiers rate-limit hard (429) and providers occasionally return 502/503/504.
 	// If we only have 1 model, retry with backoff; if a fallback pool is configured, fail over immediately.
@@ -995,6 +996,7 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			resp, body = resp2, body2
+			recordModelOutcome(model, resp.StatusCode, time.Since(started).Milliseconds(), s.now())
 		}
 	}
 	// A paid model the account can't pay for is answered by the relay's own default instead.
@@ -1078,14 +1080,26 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		model, requested = def, def
 		payload["model"] = def
-		payload["temperature"] = temp
 		delete(payload, "models")
 		delete(payload, "reasoning")
 		if fb := openRouterFallbacks(baseURL, def, os.Getenv("LOCAL_LLM_FALLBACKS")); len(fb) > 1 {
 			payload["models"] = fb
 		}
-		if thinking && strings.Contains(baseURL, "openrouter.ai") {
-			payload["reasoning"] = map[string]any{"enabled": true}
+		// Apply smallPaidModel shaping on this path too (they reject temperature).
+		if strings.Contains(baseURL, "openrouter.ai") && smallPaidModel(def) {
+			delete(payload, "temperature")
+			effort := "low"
+			if !thinking {
+				effort = "none"
+			} else if in.Purpose == "plan" {
+				effort = "medium"
+			}
+			payload["reasoning"] = map[string]any{"effort": effort}
+		} else {
+			payload["temperature"] = temp
+			if thinking && strings.Contains(baseURL, "openrouter.ai") {
+				payload["reasoning"] = map[string]any{"enabled": true}
+			}
 		}
 		raw, _ = json.Marshal(payload)
 		resp2, body2, err2 := sendReq(raw)
@@ -1094,6 +1108,7 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		resp, body = resp2, body2
+		recordModelOutcome(def, resp.StatusCode, time.Since(started).Milliseconds(), s.now())
 		notice = why + ", so " + def + " answered."
 		if daily, reset := openRouterDailyLimit(resp.StatusCode, resp.Header, body); daily {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"daily_limit": true, "reset_ms": reset.UnixMilli(),

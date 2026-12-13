@@ -190,6 +190,17 @@ function tzOffsetMs(tz: string, y: number, mo: number, d: number, h: number, mi:
   } catch { return null; }
 }
 
+/** FNV-1a (two seeds) over the full UID: short, stable, and sensitive to the whole string. */
+function icsHash(s: string): string {
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
+}
+
 /** Minimal VEVENT parser for the Canvas calendar feed (assignments show up as all-day or timed events). */
 export function parseICS(text: string, now: Date): Task[] {
   const unfolded = text.replace(/\r?\n[ \t]/g, "");
@@ -221,7 +232,9 @@ export function parseICS(text: string, now: Date): Task[] {
     const work_mode = detectWorkMode(title);
     const uid = get("UID") || `${title}-${dt}`;
     out.push({
-      id: `ics-${uid.replace(/[^\w-]/g, "").slice(0, 40)}`, source: "canvas", course, title, description: desc,
+      // Hash the FULL uid: truncating the raw uid made distinct events whose
+      // UIDs share a long prefix collide into one task id.
+      id: `ics-${uid.replace(/[^\w-]/g, "").slice(0, 12)}-${icsHash(uid)}`, source: "canvas", course, title, description: desc,
       category: cat, task_type: TASK_TYPE[cat], ...(work_mode ? { work_mode } : {}), due_at: fmtLocal(due), cognitive_load: 3, llm_minutes: 0,
       estimated_minutes: 0, human_minutes: null, confidence: 0, recommended_45m_blocks: [], est_source: "heuristic",
       logged_minutes: 0, status: "open",
@@ -291,7 +304,7 @@ export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]
   let flags: FlagIn[] | null = [];
   let flagsPartial = false;
   for (const c of courses) {
-    const past = await getAll<RawAssignment>(f, `/api/v1/courses/${c.id}/assignments?include[]=submission&bucket=past&order_by=-due_at&per_page=50`, 2)
+    const past = await getAll<RawAssignment>(f, `/api/v1/courses/${c.id}/assignments?include[]=submission&include[]=submission_comments&bucket=past&order_by=-due_at&per_page=50`, 2)
       .catch(() => null);
     if (!past) { flagsPartial = true; continue; }
     flags.push(...parseFlags(c, past, now));
@@ -383,6 +396,15 @@ export function mockESUHSD(now: Date): Task[] {
  *  only for those courses may a vanished Canvas assignment be treated as gone. */
 export function mergeTasks(existing: Task[], incoming: Task[], submitted: string[] = [], fetchedCourses?: string[]): { tasks: Task[]; added: number } {
   const byId = new Map(existing.map((t) => [t.id, t]));
+  // One-time migration for the #529 #11 ICS id change: a stored task with the
+  // OLD truncated id (`ics-<first 40 uid chars>`) whose incoming counterpart
+  // (same source/course/title/due) carries the new hashed id is adopted under
+  // the new id instead of orphaning + duplicating on the next sync.
+  for (const t of incoming) {
+    if (!t.id.startsWith("ics-") || byId.has(t.id)) continue;
+    const legacy = existing.find((x) => x.id.startsWith("ics-") && byId.has(x.id) && x.source === t.source && x.course === t.course && x.title === t.title && x.due_at === t.due_at && !incoming.some((y) => y.id === x.id));
+    if (legacy) { byId.delete(legacy.id); byId.set(t.id, { ...legacy, id: t.id }); }
+  }
   const submittedSet = new Set(submitted);
   let added = 0;
   for (const t of incoming) {
@@ -390,7 +412,7 @@ export function mergeTasks(existing: Task[], incoming: Task[], submitted: string
     // Local tombstones win: a dismissed/deleted Canvas task must not be resurrected by a sync.
     if (old && (old.status === "dismissed" || old.deleted_at != null)) continue;
     if (!old) { byId.set(t.id, t); added++; continue; }
-    byId.set(t.id, { ...old, title: t.title, course: t.course, description: t.description, comments: t.comments, due_at: old.due_override ?? t.due_at,
+    byId.set(t.id, { ...old, title: t.title, course: t.course, description: t.description, comments: t.comments ?? old.comments, due_at: old.due_override ?? t.due_at,
       points: t.points, category: old.est_source === "human" ? old.category : t.category, work_mode: old.work_mode ?? t.work_mode });
       // Never reopen a locally-"done" task merely because Canvas hasn't marked it submitted:
       // paper / in-class / manual-done work may never gain a submitted_at, and reopening it

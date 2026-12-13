@@ -470,6 +470,7 @@ function renderWorksheetCard(w: WorksheetItem, opts: WorksheetsPanelOpts): HTMLE
       const parsedMinutes = minInput.value.trim() === "" ? undefined : Number(minInput.value);
       const minutes = parsedMinutes !== undefined && Number.isFinite(parsedMinutes) ? parsedMinutes : undefined;
       if (!due && minutes === undefined) {
+        assignWrap.querySelectorAll('[role="alert"]').forEach((n) => n.remove());
         const warn = el("span", "Add a due date or estimated minutes first.", "muted small");
         warn.setAttribute("role", "alert");
         assignWrap.append(warn);
@@ -516,7 +517,7 @@ export function renderTaskWorksheetBar(opts: TaskWorksheetBarOpts): HTMLElement 
   label.style.fontWeight = "600";
   bar.append(label);
 
-  if (downloadUrl) {
+  if (worksheetId || downloadUrl) {
     const dlBtn = el("button", "Download Worksheet", "btn primary sm");
     dlBtn.onclick = () => onDownload("pdf");
     bar.append(dlBtn);

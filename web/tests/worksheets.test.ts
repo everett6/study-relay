@@ -333,29 +333,36 @@ describe("worksheetsApi", () => {
   });
 
   describe("downloadWorksheetFile", () => {
-    it("fetches, creates blob, triggers download, and revokes URL", async () => {
-      const mockBlob = new Blob(["test content"], { type: "application/pdf" });
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        headers: new Headers(),
-        blob: async () => mockBlob,
-      });
+    it("fetches, creates blob, triggers download, and revokes URL after a delay", async () => {
+      vi.useFakeTimers();
+      try {
+        const mockBlob = new Blob(["test content"], { type: "application/pdf" });
+        mockFetch.mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          blob: async () => mockBlob,
+        });
 
-      await downloadWorksheetFile("ws1", "pdf", "my-worksheet");
+        await downloadWorksheetFile("ws1", "pdf", "my-worksheet");
 
-      expect(mockFetch).toHaveBeenCalledWith(
-        "/api/worksheets/ws1/download?format=pdf",
-        expect.objectContaining({ headers: expect.objectContaining({ "Content-Type": "application/json" }) })
-      );
-      expect(mockCreateObjectURL).toHaveBeenCalledWith(mockBlob);
-      expect(mockDocument.createElement).toHaveBeenCalledWith("a");
-      expect(mockAnchor.href).toBe("blob:mock-url");
-      expect(mockAnchor.download).toBe("my-worksheet.pdf");
-      expect(mockDocument.body.appendChild).toHaveBeenCalledWith(mockAnchor);
-      expect(mockAnchor.click).toHaveBeenCalled();
-      expect(mockDocument.body.removeChild).toHaveBeenCalledWith(mockAnchor);
-      expect(mockRevokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/api/worksheets/ws1/download?format=pdf",
+          expect.objectContaining({ headers: expect.objectContaining({ "Content-Type": "application/json" }) })
+        );
+        expect(mockCreateObjectURL).toHaveBeenCalledWith(mockBlob);
+        expect(mockDocument.createElement).toHaveBeenCalledWith("a");
+        expect(mockAnchor.href).toBe("blob:mock-url");
+        expect(mockAnchor.download).toBe("my-worksheet.pdf");
+        expect(mockDocument.body.appendChild).toHaveBeenCalledWith(mockAnchor);
+        expect(mockAnchor.click).toHaveBeenCalled();
+        expect(mockDocument.body.removeChild).toHaveBeenCalledWith(mockAnchor);
+        expect(mockRevokeObjectURL).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(4000);
+        expect(mockRevokeObjectURL).toHaveBeenCalledWith("blob:mock-url");
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("throws on error response", async () => {

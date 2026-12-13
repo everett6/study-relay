@@ -17,7 +17,7 @@ import {
 import { SCHOOL, type State } from "../core/types";
 
 export interface StudyGraphSheetDeps {
-  state: State;
+  state: State | (() => State);
   now: () => Date;
   sheet: (
     title: string,
@@ -382,6 +382,11 @@ function renderContextLine(line: string): HTMLElement {
   );
 }
 
+/** Resolve the current State from either a snapshot or a getter (fresh after store rebases). */
+export function resolveStudyGraphState(deps: StudyGraphSheetDeps): State {
+  return typeof deps.state === "function" ? (deps.state as () => State)() : deps.state;
+}
+
 function renderBridgeCard(
   bridge: StudyBridge,
   deps: StudyGraphSheetDeps,
@@ -417,7 +422,7 @@ function renderBridgeCard(
   const actionBtns: HTMLElement[] = [];
   if (bridge.taskId && deps.onFocusTask) {
     const taskId = bridge.taskId;
-    const bucket = resolveTaskBucket(deps.state, bridge.subject, taskId);
+    const bucket = resolveTaskBucket(resolveStudyGraphState(deps), bridge.subject, taskId);
     actionBtns.push(
       h(
         "button",
@@ -487,7 +492,14 @@ function renderBridgeCard(
 
 /** Open the interactive Study Knowledge Graph Explorer sheet. */
 export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
-  let graph = buildStudyGraph(deps.state, deps.now());
+  const getState = () => resolveStudyGraphState(deps);
+  const rebuildGraph = () => {
+    graph = buildStudyGraph(getState(), deps.now());
+    nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+    clusters = buildClusterSummaries(graph);
+    bottlenecks = computeBottlenecks(graph, 6);
+  };
+  let graph = buildStudyGraph(getState(), deps.now());
   let nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
   let clusters = buildClusterSummaries(graph);
   let bottlenecks = computeBottlenecks(graph, 6);
@@ -567,16 +579,17 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
   let closeSheet: () => void = () => {};
 
   const linkedTaskForNode = (n: StudyNode): { taskId: string; bucket: string } | null => {
+    const cur = getState();
     if (n.kind === "task") {
       const rawId = typeof n.meta?.taskId === "string" ? n.meta.taskId : n.id.replace(/^task:/, "");
-      if (deps.state.tasks.some((t) => t.id === rawId && t.status === "open")) {
-        return { taskId: rawId, bucket: resolveTaskBucket(deps.state, n.subject ?? "", rawId) };
+      if (cur.tasks.some((t) => t.id === rawId && t.status === "open")) {
+        return { taskId: rawId, bucket: resolveTaskBucket(cur, n.subject ?? "", rawId) };
       }
     }
     for (const { other } of graph.adj.get(n.id) ?? []) {
       if (other.kind === "task" && other.meta?.status === "open") {
         const rawId = typeof other.meta?.taskId === "string" ? other.meta.taskId : other.id.replace(/^task:/, "");
-        return { taskId: rawId, bucket: resolveTaskBucket(deps.state, other.subject ?? n.subject ?? "", rawId) };
+        return { taskId: rawId, bucket: resolveTaskBucket(cur, other.subject ?? n.subject ?? "", rawId) };
       }
     }
     return null;
@@ -758,10 +771,7 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
           class: "btn ghost sm",
           onclick: () => {
             deps.onMarkTaskDone?.(taskRawId);
-            graph = buildStudyGraph(deps.state, deps.now());
-            nodeMap = new Map(graph.nodes.map((x) => [x.id, x]));
-            clusters = buildClusterSummaries(graph);
-            bottlenecks = computeBottlenecks(graph, 6);
+            rebuildGraph();
             hoveredNodeId = null;
             if (selectedNodeId && !nodeMap.has(selectedNodeId)) selectedNodeId = graph.nodes[0]?.id ?? null;
             renderBottlenecksSection();
@@ -1231,6 +1241,8 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
   };
 
   const refreshAll = () => {
+    rebuildGraph();
+    if (selectedNodeId && !nodeMap.has(selectedNodeId)) selectedNodeId = graph.nodes[0]?.id ?? null;
     updateFiltersUI();
     renderPathBanner();
     renderQueryResults(searchInput.value);

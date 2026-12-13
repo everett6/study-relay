@@ -58,6 +58,9 @@ func newTestServer(t *testing.T, cfg Config) (*Server, *fakeClock, string) {
 		cfg.CanvasBase = "https://esuhsd.instructure.com"
 	}
 	s := NewServer(store, cfg, la, clock.Now)
+	if !cfg.LoopbackOnly {
+		s.insecureTestMode = true // httptest requests carry a non-loopback default Host
+	}
 	st := DefaultState()
 	st.Tasks = []Task{
 		{ID: "phys", Course: "AP Physics C: Mechanics", Title: "Ch. 7 Problem Set", Category: "homework",
@@ -647,6 +650,7 @@ func TestSecurityGuards(t *testing.T) {
 	tokForm := url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
+		"client_id":     {reg["client_id"].(string)}, // #14: "none" auth must still identify as the issuing client
 		"redirect_uri":  {"https://gemini.google.com/callback"},
 		"code_verifier": {verifier},
 	}
@@ -1388,8 +1392,9 @@ func TestMovesIntoProtectedTimeWarn(t *testing.T) {
 	}
 	out, _ = callTool(t, h, "batch_update_schedule", map[string]any{"actions": []any{
 		map[string]any{"op": "schedule_block", "title": "X", "bucket": "AIME", "date": "2026-11-20", "start": "02:00", "end": "03:00"}}})
-	if out["warnings"] == nil {
-		t.Fatalf("no batch warning: %v", out)
+	// #9: invalid schedule_block is rejected pre-commit as an item error, not warned+committed.
+	if out["warnings"] != nil || (out["errors"] == nil && out["error"] == nil) {
+		t.Fatalf("invalid schedule_block must be rejected pre-commit: %v", out)
 	}
 }
 
@@ -1432,7 +1437,8 @@ func TestSyncSinceSkipsTheDocument(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &out)
 		return out
 	}
-	if out := get(fmt.Sprintf("?since=%d", s.store.Version())); out["state"] != nil || out["version"] == nil {
+	vNow, _ := s.store.Version()
+	if out := get(fmt.Sprintf("?since=%d", vNow)); out["state"] != nil || out["version"] == nil {
 		t.Fatalf("same version: %v", out)
 	}
 	if get("?since=0")["state"] == nil || get("")["state"] == nil {

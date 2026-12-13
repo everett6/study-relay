@@ -329,33 +329,51 @@ func (s *Server) oauthTokenHTTP(w http.ResponseWriter, r *http.Request) {
 	switch grant {
 	case "authorization_code":
 
-		// Peek first: the code is deleted only after redirect, client and
-		// PKCE checks all pass, so a failed exchange does not burn a legit code.
+		// Claim atomically under the first lock (single-use): delete now so two
+		// concurrent exchanges with the same code+verifier cannot both succeed.
+		// Restore on failure so a failed exchange does not burn a legit code.
 		s.oauth.mu.Lock()
 		c, ok := s.oauth.codes[code]
+		if ok {
+			delete(s.oauth.codes, code)
+		}
 		s.oauth.mu.Unlock()
-
+		restore := func() {
+			s.oauth.mu.Lock()
+			if _, taken := s.oauth.codes[code]; !taken {
+				s.oauth.codes[code] = c
+			}
+			s.oauth.mu.Unlock()
+		}
+		fail := func() {
+			if ok {
+				restore()
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		}
 		if !ok || time.Now().After(c.ExpiresAt) {
+			if ok {
+				restore()
+			}
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 			return
 		}
 		if c.RedirectURI != redirectURI {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			fail()
 			return
 		}
-		if c.ClientID != "" && clientID != "" && c.ClientID != clientID {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		// Require client binding: a code issued to client A must be redeemed
+		// identifying as A (auth method "none" included; #14).
+		if c.ClientID != "" && c.ClientID != clientID {
+			fail()
 			return
 		}
 		sum := sha256.Sum256([]byte(verifier))
 		got := base64.RawURLEncoding.EncodeToString(sum[:])
 		if subtle.ConstantTimeCompare([]byte(got), []byte(c.Challenge)) != 1 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+			fail()
 			return
 		}
-		s.oauth.mu.Lock()
-		delete(s.oauth.codes, code)
-		s.oauth.mu.Unlock()
 	case "refresh_token":
 		if !s.verifyOAuthToken(rt, "ort") {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})

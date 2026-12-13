@@ -757,3 +757,52 @@ func TestExtensionTaskAndTimer(t *testing.T) {
 		t.Fatalf("bogus timer action: %d", rec.Code)
 	}
 }
+
+func TestMergeLinkedAccountsTokenHash(t *testing.T) {
+	current := []LinkedAccount{
+		{ID: "known1", Name: "Mom", TokenHash: "server-hash-1"},
+		{ID: "known2", Name: "Revoked", TokenHash: "server-hash-2", Revoked: true},
+	}
+	incoming := []LinkedAccount{
+		// Known ID with a forged non-empty hash: server hash must win.
+		{ID: "known1", Name: "Mom renamed", TokenHash: "forged-hash"},
+		// Known ID, empty hash (normal browser round-trip): inherits server hash.
+		{ID: "known2", Name: "Revoked", TokenHash: ""},
+		// Unknown ID with a hash: must be blanked, never trusted.
+		{ID: "unknown1", Name: "Injected", TokenHash: "injected-hash"},
+	}
+	out := mergeLinkedAccounts(incoming, current)
+	if len(out) != 3 {
+		t.Fatalf("len(out) = %d, want 3: %+v", len(out), out)
+	}
+	byID := map[string]LinkedAccount{}
+	for _, a := range out {
+		byID[a.ID] = a
+	}
+	if byID["known1"].TokenHash != "server-hash-1" {
+		t.Errorf("known1 TokenHash = %q, want server-hash-1 (incoming forged hash must be ignored)", byID["known1"].TokenHash)
+	}
+	if byID["known1"].Name != "Mom renamed" {
+		t.Errorf("known1 Name = %q, want incoming rename preserved", byID["known1"].Name)
+	}
+	if byID["known2"].TokenHash != "server-hash-2" {
+		t.Errorf("known2 TokenHash = %q, want server-hash-2", byID["known2"].TokenHash)
+	}
+	if !byID["known2"].Revoked {
+		t.Error("known2 Revoked must stick from server")
+	}
+	if byID["unknown1"].TokenHash != "" {
+		t.Errorf("unknown1 TokenHash = %q, want blanked", byID["unknown1"].TokenHash)
+	}
+
+	// No current accounts: incoming hashes are still blanked.
+	out2 := mergeLinkedAccounts([]LinkedAccount{{ID: "x1", TokenHash: "h"}}, nil)
+	if len(out2) != 1 || out2[0].TokenHash != "" {
+		t.Errorf("empty-current merge = %+v, want one account with blank TokenHash", out2)
+	}
+	// Empty incoming: current preserved verbatim.
+	out3 := mergeLinkedAccounts(nil, current)
+	if len(out3) != 2 || out3[0].TokenHash != "server-hash-1" {
+		t.Errorf("empty-incoming merge = %+v, want current preserved", out3)
+	}
+}
