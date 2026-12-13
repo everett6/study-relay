@@ -393,6 +393,38 @@ type exploreArgs struct {
 	Refresh bool   `json:"refresh"`
 }
 
+// parseCourseTeacherPeriod extracts teacher and period from a Canvas course
+// name like "P-BIOLOGY - Q2000XX - NGUYEN - Period 04" -> ("Nguyen", "04").
+// Teacher is title-cased; period keeps its digits (e.g. "4"). Empty when absent.
+func parseCourseTeacherPeriod(name string) (teacher, period string) {
+	parts := strings.Split(name, " - ")
+	for i, p := range parts {
+		low := strings.ToLower(strings.TrimSpace(p))
+		if strings.HasPrefix(low, "period") {
+			rest := strings.TrimSpace(low[len("period"):])
+			rest = strings.Trim(rest, "#: ")
+			if rest != "" {
+				period = rest
+			}
+			continue
+		}
+		if i >= 1 && p == strings.ToUpper(p) && len(strings.Fields(p)) <= 3 && !strings.ContainsAny(p, "0123456789") {
+			w := strings.Fields(strings.ToLower(p))
+			for j := range w {
+				if len(w[j]) > 0 {
+					w[j] = strings.ToUpper(w[j][:1]) + w[j][1:]
+				}
+			}
+			teacher = strings.Join(w, " ")
+		}
+	}
+	return teacher, period
+}
+
+func (s *Server) canvasConfigured() bool {
+	return s.integ() != nil && s.integ().CanvasToken != ""
+}
+
 type canvasCacheEntry struct {
 	at  time.Time
 	out map[string]any
@@ -494,7 +526,8 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 	case "courses", "grades":
 		list := []map[string]any{}
 		for _, c := range pick {
-			m := map[string]any{"id": c.ID, "course": cleanCourse(c.Name), "full_name": c.Name}
+			teacher, period := parseCourseTeacherPeriod(c.Name)
+			m := map[string]any{"id": c.ID, "course": cleanCourse(c.Name), "full_name": c.Name, "teacher": teacher, "period": period}
 			if len(c.Enrollments) > 0 {
 				m["current_score"], m["current_grade"] = c.Enrollments[0].Score, c.Enrollments[0].Grade
 			}
@@ -545,7 +578,8 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 					continue
 				}
 				dirs := htmlText(x.Desc, 1500)
-				m := map[string]any{"course": cleanCourse(course.Name), "title": x.Name, "due_at": x.Due, "points": x.Points,
+				teacher, period := parseCourseTeacherPeriod(course.Name)
+				m := map[string]any{"course": cleanCourse(course.Name), "teacher": teacher, "period": period, "title": x.Name, "due_at": x.Due, "points": x.Points,
 					"directions": dirs, "details": htmlText(x.Desc, 400), "comments": cmtList, "url": x.URL}
 				if x.Submission != nil {
 					m["status"], m["score"], m["late"], m["missing"] = x.Submission.State, x.Submission.Score, x.Submission.Late, x.Submission.Miss
@@ -632,7 +666,8 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 			if err := s.canvasGet(ctx, "/api/v1/courses/"+c.ID.String()+"?include[]=syllabus_body", &full); err != nil {
 				return nil, err
 			}
-			return []map[string]any{{"course": cleanCourse(c.Name), "syllabus": htmlText(full.Syllabus, 3000)}}, nil
+			teacher, period := parseCourseTeacherPeriod(c.Name)
+			return []map[string]any{map[string]any{"course": cleanCourse(c.Name), "teacher": teacher, "period": period, "syllabus": htmlText(full.Syllabus, 3000)}}, nil
 		})
 		if err != nil {
 			return nil, err
@@ -653,8 +688,328 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 	return out, nil
 }
 
-// ------------------------------------------------------------------ Discord
+// knowledgeSnapshot builds the combined school/classes/syllabus/homework/
+// class-notes/teachers/graph snapshot shared by GET /api/knowledge and the
+// get_school_knowledge MCP tool. Live Canvas data is merged in when configured
+// and refresh is set or the cache is cold; Canvas failures degrade gracefully.
+func (s *Server) knowledgeSnapshot(topic, courseFilter, query string, refresh bool) (map[string]any, error) {
+	_, st, err := s.store.Get()
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	topic = strings.ToLower(strings.TrimSpace(topic))
+	if topic == "" {
+		topic = "all"
+	}
+	switch topic {
+	case "all", "school", "classes", "syllabus", "homework", "class_notes", "teachers", "graph":
+	default:
+		return nil, fmt.Errorf("topic must be all, school, classes, syllabus, homework, class_notes, teachers, or graph")
+	}
+	if len([]rune(courseFilter)) > 120 {
+		return nil, fmt.Errorf("course filter too long (max 120 letters)")
+	}
+	if len([]rune(query)) > 200 {
+		return nil, fmt.Errorf("query too long (max 200 letters)")
+	}
+	want := func(names ...string) bool {
+		if topic == "all" {
+			return true
+		}
+		for _, n := range names {
+			if topic == n {
+				return true
+			}
+		}
+		return false
+	}
+	cf := strings.ToLower(strings.TrimSpace(courseFilter))
+	q := strings.ToLower(strings.TrimSpace(query))
+	matchCourse := func(parts ...string) bool {
+		if cf == "" {
+			return true
+		}
+		return strings.Contains(strings.ToLower(strings.Join(parts, " ")), cf)
+	}
+	matchQuery := func(parts ...string) bool {
+		if q == "" {
+			return true
+		}
+		return strings.Contains(strings.ToLower(strings.Join(parts, " ")), q)
+	}
+	out := map[string]any{"topic": topic, "now": now.Format(localLayout)}
+	if cf != "" {
+		out["course_filter"] = courseFilter
+	}
+	if q != "" {
+		out["query"] = query
+	}
+	// School rules / rotation.
+	if want("school", "all") {
+		out["school"] = map[string]any{
+			"rules":       st.Rules,
+			"school_days": st.Rules.SchoolDays, "rest_days": st.Rules.RestDays,
+			"school_start": st.Rules.SchoolStart, "school_end": st.Rules.SchoolEnd,
+			"school_end_by_day": st.Rules.SchoolEndByDay,
+			"day_focus":         st.Rules.DayFocus, "goal_days": st.Rules.GoalDays,
+			"no_school_dates":     st.Rules.NoSchoolDates,
+			"is_school_day_today": isSchoolDay(st.Rules, now),
+			"holiday_today":       schoolHolidayName(now),
+		}
+	}
+	// Classes + syllabus from stored CourseContexts.
+	contexts := []CourseContext{}
+	for _, c := range sanitizeCourseContexts(st.CourseContexts) {
+		if !matchCourse(c.Course, c.Teacher, c.CurrentUnit) {
+			continue
+		}
+		if !matchQuery(c.Course, c.Teacher, c.Syllabus, c.CurrentUnit, strings.Join(moduleNames(c.Modules), " "), strings.Join(moduleNames(c.Announcements), " ")) {
+			continue
+		}
+		contexts = append(contexts, c)
+	}
+	if contexts == nil {
+		contexts = []CourseContext{}
+	}
+	// Live Canvas syllabus/assignments when configured and needed.
+	var liveSyllabus, liveAssignments []map[string]any
+	var canvasErr string
+	needCanvas := s.canvasConfigured() && (want("syllabus", "classes", "homework", "all"))
+	if needCanvas {
+		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		syl, serr := s.canvasExplore(ctx, exploreArgs{What: "syllabus", Course: courseFilter, Refresh: refresh})
+		if serr != nil {
+			canvasErr = serr.Error()
+		} else if v, ok := syl["syllabus"].([]map[string]any); ok {
+			liveSyllabus = v
+		}
+		if want("homework", "all") {
+			asg, aerr := s.canvasExplore(ctx, exploreArgs{What: "assignments", Course: courseFilter, Refresh: refresh})
+			if aerr != nil && canvasErr == "" {
+				canvasErr = aerr.Error()
+			} else if v, ok := asg["assignments"].([]map[string]any); ok {
+				liveAssignments = v
+			}
+		}
+		cancel()
+	}
+	if want("classes", "syllabus", "all") {
+		merged := mergeCourseContextsWithCanvas(contexts, liveSyllabus)
+		out["course_contexts"] = merged
+		out["classes"] = merged
+		if liveSyllabus != nil {
+			out["canvas_syllabus"] = liveSyllabus
+		}
+	}
+	// Open homework (state tasks) with directions.
+	if want("homework", "all") {
+		hw := []map[string]any{}
+		for _, t := range st.Tasks {
+			if t.Status != "open" || t.WorkMode == "classwork" {
+				continue
+			}
+			if !matchCourse(t.Course, t.Title) || !matchQuery(t.Course, t.Title, t.Description) {
+				continue
+			}
+			hw = append(hw, map[string]any{
+				"id": t.ID, "course": t.Course, "title": t.Title, "due_at": t.DueAt,
+				"category": t.Category, "task_type": t.TaskType, "est_minutes": t.EstMinutes,
+				"priority": t.Priority, "directions": t.Description, "first_step": t.FirstStep,
+				"points": t.Points,
+			})
+		}
+		sort.Slice(hw, func(i, j int) bool { return fmt.Sprint(hw[i]["due_at"]) < fmt.Sprint(hw[j]["due_at"]) })
+		if len(hw) > 60 {
+			hw = hw[:60]
+		}
+		out["open_homework"] = hw
+		if liveAssignments != nil {
+			out["canvas_assignments"] = liveAssignments
+		}
+	}
+	// Class notes + nodes.
+	if want("class_notes", "all") {
+		notes := []ClassNoteRecord{}
+		for _, n := range st.ClassNotes {
+			if !matchCourse(n.ClassName, n.Teacher) || !matchQuery(n.ClassName, n.Teacher, n.Summary, n.FileName) {
+				continue
+			}
+			notes = append(notes, n)
+		}
+		if notes == nil {
+			notes = []ClassNoteRecord{}
+		}
+		if len(notes) > 20 {
+			notes = notes[len(notes)-20:]
+		}
+		nodes := []ClassNoteNode{}
+		for _, n := range st.ClassNoteNodes {
+			if !matchCourse(n.ClassName, n.Subject, n.Label) || !matchQuery(n.Label, n.Detail, n.ClassName, n.Subject) {
+				continue
+			}
+			nodes = append(nodes, n)
+			if len(nodes) >= 60 {
+				break
+			}
+		}
+		if nodes == nil {
+			nodes = []ClassNoteNode{}
+		}
+		out["class_notes"] = notes
+		out["class_note_nodes"] = nodes
+	}
+	// Teacher profiles.
+	if want("teachers", "class_notes", "all") {
+		profs := []TeacherClassProfile{}
+		for _, p := range st.TeacherProfiles {
+			if !matchCourse(p.ClassName, p.Teacher, p.Subject) {
+				continue
+			}
+			if q != "" {
+				hay := p.ClassName + " " + p.Teacher + " " + p.Subject
+				for k := range p.Keywords {
+					hay += " " + k
+				}
+				if !strings.Contains(strings.ToLower(hay), q) {
+					continue
+				}
+			}
+			profs = append(profs, *sanitizeTeacherProfile(&p))
+		}
+		if profs == nil {
+			profs = []TeacherClassProfile{}
+		}
+		if len(profs) > 40 {
+			profs = profs[:40]
+		}
+		out["teacher_profiles"] = profs
+	}
+	// Worksheets (brief).
+	if want("all") {
+		ws := []map[string]any{}
+		for i := len(st.Worksheets) - 1; i >= 0 && len(ws) < 10; i-- {
+			w := st.Worksheets[i]
+			if !matchCourse(w.Course, w.Title, w.Track) {
+				continue
+			}
+			ws = append(ws, map[string]any{"id": w.ID, "title": w.Title, "course": w.Course, "track": w.Track, "subtitle": w.Subtitle})
+		}
+		out["worksheets"] = ws
+	}
+	// Study graph highlights / bottlenecks.
+	if want("graph", "all") {
+		g := BuildStudyGraph(st, now)
+		rep := queryBuiltStudyGraph(g, query, 400)
+		out["graph"] = map[string]any{
+			"stats": rep.Stats, "summary_lines": rep.SummaryLines,
+			"top_bridges": rep.TopBridges, "query_hits": rep.QueryHits,
+		}
+		out["bottlenecks"] = rep.SummaryLines
+	}
+	if canvasErr != "" {
+		out["canvas_note"] = "live Canvas unavailable: " + canvasErr
+	}
+	// Concise human-readable lines for agents that skim text content.
+	out["summary_lines"] = knowledgeSummaryLines(st, contexts, now)
+	return out, nil
+}
 
+func mergeCourseContextsWithCanvas(stored []CourseContext, live []map[string]any) []CourseContext {
+	if len(live) == 0 {
+		return stored
+	}
+	byCourse := map[string]int{}
+	out := append([]CourseContext(nil), stored...)
+	for i := range out {
+		byCourse[strings.ToLower(out[i].Course)] = i
+	}
+	for _, m := range live {
+		course, _ := m["course"].(string)
+		if course == "" {
+			continue
+		}
+		syl, _ := m["syllabus"].(string)
+		teacher, _ := m["teacher"].(string)
+		period, _ := m["period"].(string)
+		if idx, ok := byCourse[strings.ToLower(course)]; ok {
+			if out[idx].Syllabus == "" {
+				out[idx].Syllabus = syl
+			}
+			if out[idx].Teacher == "" {
+				out[idx].Teacher = teacher
+			}
+			if out[idx].Period == "" {
+				out[idx].Period = period
+			}
+			continue
+		}
+		out = append(out, CourseContext{Course: course, Teacher: teacher, Period: period, Syllabus: syl})
+		byCourse[strings.ToLower(course)] = len(out) - 1
+	}
+	return out
+}
+
+// knowledgeSummaryLines renders concise class/syllabus/recent-note lines.
+func knowledgeSummaryLines(st *State, contexts []CourseContext, now time.Time) []string {
+	lines := []string{}
+	for _, c := range contexts {
+		line := "Class: " + c.Course
+		if c.Teacher != "" {
+			line += " (" + c.Teacher + ")"
+		}
+		if c.Period != "" {
+			line += " period " + c.Period
+		}
+		if c.CurrentUnit != "" {
+			line += " — unit: " + c.CurrentUnit
+		}
+		lines = append(lines, line)
+		if c.Syllabus != "" {
+			syl := c.Syllabus
+			if len([]rune(syl)) > 300 {
+				syl = string([]rune(syl)[:300])
+			}
+			lines = append(lines, "Syllabus ("+c.Course+"): "+syl)
+		}
+		if len(lines) >= 20 {
+			break
+		}
+	}
+	for i := len(st.ClassNotes) - 1; i >= 0 && len(lines) < 20; i-- {
+		n := st.ClassNotes[i]
+		line := "Recent class note: " + n.ClassName
+		if n.Teacher != "" {
+			line += " (" + n.Teacher + ")"
+		}
+		if n.CreatedAt != "" {
+			line += " " + n.CreatedAt
+		}
+		if n.Summary != "" {
+			s := n.Summary
+			if len([]rune(s)) > 160 {
+				s = string([]rune(s)[:160])
+			}
+			line += " — " + s
+		}
+		lines = append(lines, line)
+	}
+	_ = now
+	return lines
+}
+
+func (s *Server) knowledgeHTTP(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	refresh := q.Get("refresh") == "1" || strings.EqualFold(q.Get("refresh"), "true")
+	out, err := s.knowledgeSnapshot(q.Get("topic"), q.Get("course"), q.Get("q"), refresh)
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// ------------------------------------------------------------------ Discord
 func (s *Server) pollDiscord(ctx context.Context) ([]InboxItem, error) {
 	d := s.integ().Discord
 	if d.BotToken == "" || len(d.ChannelIDs) == 0 {

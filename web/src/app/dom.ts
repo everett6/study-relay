@@ -88,7 +88,38 @@ export function toast(text: string, tone: "ok" | "warn" | "info" = "info", ms = 
 }
 
 // ------------------------------------------------------------------ sheets (bottom modal)
-const sheetStack: Array<{ close: () => void }> = [];
+const sheetStack: Array<{ close: () => void; card: HTMLElement }> = [];
+
+/** Elements inerted for the current sheet stack. Module-level (shared by nested
+ *  sheets and quick reopens) so close() can always restore exactly what open() inerted. */
+const inertedElements = new Set<HTMLElement>();
+
+function inertBackground(root: HTMLElement): void {
+  // #overlay lives INSIDE #app (see main.ts), so inerting "every child of body
+  // except #overlay" inerted #app itself — the ancestor wrapping the overlay —
+  // making the whole app and every sheet unclickable on macOS Safari/Chrome.
+  // Walk from root up to <body> instead: at each ancestor, inert only siblings
+  // that do NOT contain root. Never inert root, any ancestor containing root, or #toasts.
+  let container: HTMLElement | null = root.parentElement;
+  while (container) {
+    for (const sib of Array.from(container.children) as HTMLElement[]) {
+      if (sib === root || sib.contains(root)) continue;
+      if (sib.id === "toasts") continue;
+      if (inertedElements.has(sib) || sib.hasAttribute("inert")) continue;
+      try {
+        sib.setAttribute("inert", "");
+        inertedElements.add(sib);
+      } catch { /* inert unsupported */ }
+    }
+    if (container === document.body) break;
+    container = container.parentElement;
+  }
+}
+
+function restoreBackgroundInert(): void {
+  for (const el of inertedElements) el.removeAttribute("inert");
+  inertedElements.clear();
+}
 
 function focusableIn(card: HTMLElement): HTMLElement[] {
   return Array.from(card.querySelectorAll<HTMLElement>(
@@ -104,22 +135,15 @@ export function sheet(title: string, body: Node, opts: { wide?: boolean; classNa
     document.documentElement.style.overflow = "hidden";
   }
   openSheetCount++;
-  const card = h("div", { class: `sheet ${opts.wide ? "wide" : ""} ${opts.className ?? ""}`, role: "dialog", "aria-modal": "true", "aria-label": title },
+  const card = h("div", { class: `sheet ${opts.wide ? "wide" : ""} ${opts.className ?? ""}`, role: "dialog", "aria-modal": "true", "aria-label": title, tabindex: "-1" },
     h("div", { class: "sheet-head" }, h("h2", null, title), opts.locked ? null : h("button", { class: "icon-btn", "aria-label": "Close", onclick: () => close() }, svg(ICON.x))),
     body);
   const scrim = h("div", { class: "scrim", onclick: (e: Event) => { if (!opts.locked && e.target === scrim) close(); } }, card);
-  // Inert background siblings while this is the top sheet (best-effort; focus trap also guards).
-  const inerted: HTMLElement[] = [];
-  if (sheetStack.length === 0) {
-    for (const sib of Array.from(document.body.children) as HTMLElement[]) {
-      if (sib !== root && !(sib as HTMLElement).hasAttribute("inert")) {
-        try { (sib as HTMLElement).setAttribute("inert", ""); inerted.push(sib as HTMLElement); } catch { /* unsupported */ }
-      }
-    }
-  }
+  // Inert the background once per stack (never #overlay, its ancestors, or #toasts).
+  if (sheetStack.length === 0) inertBackground(root);
   root.appendChild(scrim);
   let closed = false;
-  const entry = { close: () => close() };
+  const entry = { close: () => close(), card };
   sheetStack.push(entry);
   const onKey = (e: KeyboardEvent) => {
     if (closed) return;
@@ -147,25 +171,31 @@ export function sheet(title: string, body: Node, opts: { wide?: boolean; classNa
     const idx = sheetStack.indexOf(entry);
     if (idx >= 0) sheetStack.splice(idx, 1);
     scrim.classList.add("out");
-    setTimeout(() => {
-      scrim.remove();
-      openSheetCount--;
-      if (openSheetCount === 0) {
-        document.documentElement.style.overflow = previousDocumentOverflow;
-        for (const el of inerted) el.removeAttribute("inert");
-      }
-    }, 260);
+    // Immediately stop swallowing clicks and restore the background. Waiting for the
+    // 260ms exit animation leaked inert="" on #app for nested/quick-reopened sheets.
+    scrim.style.pointerEvents = "none";
+    openSheetCount = Math.max(0, openSheetCount - 1);
+    if (sheetStack.length === 0) {
+      restoreBackgroundInert();
+      document.documentElement.style.overflow = previousDocumentOverflow;
+    }
+    setTimeout(() => scrim.remove(), 260);
     opts.onClose?.();
-    // Restore focus to opener (if still in document), else next sheet's card/first focusable.
+    // Restore focus after un-inerting: to the next sheet still open, else the opener.
     try {
-      if (opener && document.contains(opener) && typeof opener.focus === "function") opener.focus();
-      else if (sheetStack.length) {
-        const next = sheetStack[sheetStack.length - 1];
-        void next;
+      const next = sheetStack[sheetStack.length - 1];
+      if (next) {
+        const items = focusableIn(next.card);
+        (items[0] ?? next.card).focus();
+      } else if (opener && document.contains(opener) && typeof opener.focus === "function") {
+        opener.focus();
       }
     } catch { /* opener gone */ }
   }
-  requestAnimationFrame(() => (card.querySelector(opts.focusSelector ?? "input,textarea,button.primary") as HTMLElement | null)?.focus());
+  requestAnimationFrame(() => {
+    if (closed) return; // closed before this frame ran (quick close/reopen): never steal focus
+    (card.querySelector(opts.focusSelector ?? "input,textarea,button.primary") as HTMLElement | null)?.focus();
+  });
   return close;
 }
 

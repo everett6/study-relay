@@ -1035,7 +1035,13 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
                 : "#f59e0b"
             : COLOR_HEX[deps.courseColor(r.task.course || "x")] ?? "#6366f1";
 
-      const grp = svgEl("g", { transform: `translate(${cx.toFixed(1)}, ${cy.toFixed(1)})`, style: "cursor:grab" });
+      const grp = svgEl("g", {
+        transform: `translate(${cx.toFixed(1)}, ${cy.toFixed(1)})`,
+        style: "cursor:grab",
+        tabindex: "0",
+        role: "button",
+        "aria-label": `${r.task.title} (${r.task.course || "Personal"}) — activate to inspect`,
+      });
       if (isSel) {
         grp.appendChild(svgEl("circle", { r: rad + 5, fill: "none", stroke: "#4f46e5", "stroke-width": "2.4" }));
       }
@@ -1048,6 +1054,12 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
       grp.appendChild(txt);
 
       grp.addEventListener("pointerdown", (ev: PointerEvent) => {
+        // macOS Safari: ignore non-primary/right-button presses and stop the
+        // compat mouse/drag sequence so a plain click still selects on pointerup.
+        // Window-level move/up listeners (not setPointerCapture on the SVG node,
+        // which is flaky in Safari) keep the drag tracking the pointer.
+        if (ev.isPrimary === false || (ev.button !== undefined && ev.button !== 0)) return;
+        ev.preventDefault();
         ev.stopPropagation();
         const rect = scatterSvg.getBoundingClientRect();
         const sx = SCATTER_W / Math.max(1, rect.width);
@@ -1098,6 +1110,13 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
         window.addEventListener("pointercancel", onCancel);
       });
 
+      grp.addEventListener("keydown", (ev: KeyboardEvent) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          selectedTaskId = r.task.id;
+          deps.render();
+        }
+      });
       scatterSvg.appendChild(grp);
     });
 

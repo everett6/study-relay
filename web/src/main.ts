@@ -2,7 +2,7 @@ import "./styles.css";
 import type { Block, InboxItem, State, Subtimer, Task, WorkMode } from "./core/types";
 import { SCHOOL } from "./core/types";
 import { addDays, fmtDate, fmtLocal, hm12, isoDow, minutesBetween, parseLocal, startOfDay } from "./core/time";
-import { cushion, customTitle, fixedSpans, isDoTodayTask, isHiddenHold, isPianoItem, REVIEW } from "./core/schedule";
+import { cushion, customTitle, fixedSpans, isDoTodayTask, isHiddenHold, isPianoItem, REVIEW, scheduleQuality } from "./core/schedule";
 import { DEFAULT_TARGET, subjectFocus, type FocusLevel } from "./core/grades";
 import { Store, api, httpTransport } from "./core/store";
 import { fetchGrades, mergeTasks, proxyFetcher, syncCanvas, syncICS } from "./core/canvas";
@@ -15,7 +15,7 @@ import { MODE_COPY, recentRecord } from "./ai/momentum";
 import { Engine, TRACE_ACTIONS, uid, workKey, type Reply } from "./app/engine";
 import { CLASSWORK_QUAD, CW_CUTOFF, EFFORT_IMPACT, QUADRANT, rankClasswork, rankTasks, type ClassworkEval, type ClassworkQuad, type TaskRank } from "./core/matrix";
 import { MatrixMapView } from "./app/matrixView";
-import { checkRange, findAutoSlot, freeWindows, hmAdd } from "./app/blocks";
+import { checkRange, dayCapacity, describeDayCapacity, durationPresetLabel, DURATION_PRESETS, findAutoSlot, freeWindows, hmAdd, isAuthErrorText, isClickJitter, nextFreeSlotForBlock, parsePairingToken, pickBestSlot } from "./app/blocks";
 import { Voice, speechSupported } from "./app/voice";
 import { extractItems, fileFromClipboard, readImage, type Found } from "./app/screenshot";
 import { ICON, confetti, confirmSheet, h, ring, sheet, svg, toast } from "./app/dom";
@@ -359,8 +359,16 @@ function render() {
     renderQueued = false;
     const main = document.getElementById("view")!;
     renderChrome();
-    if (/\b401\b|bad relay token/.test(store.lastError)) {
-      main.replaceChildren();
+    if (isAuthErrorText(store.lastError) || (!store.hasSynced && store.version === 0)) {
+      // Never wipe the view blank: the schedule is safe on the relay, this device just isn't signed in.
+      // (Also covers the pre-load flash: version 0 + never synced = don't paint defaultState().)
+      main.replaceChildren(h("div", { class: "page" },
+        h("section", { class: "card pad stack", style: "--i:0" },
+          h("h1", null, "Sign in to load your schedule"),
+          h("p", { class: "muted" }, "Your schedule is saved on the relay — sign in or paste your pair link to load it. Nothing was changed on this device."),
+          h("div", { class: "row wrap" },
+            h("button", { type: "button", class: "btn primary", onclick: () => openLoginSheet() }, "Sign in"),
+            h("button", { type: "button", class: "btn ghost", onclick: () => openLoginSheet(true) }, "Paste pairing link")))));
       if (!tokenHintShown) {
         tokenHintShown = true;
         openLoginSheet();
@@ -489,8 +497,18 @@ function openClassNotesModal(): void {
   } catch { /* graph priming is best-effort; server nodes still load in the sheet */ }
   void openClassNotes(classNames(store.state), {
     initialNodes,
+    // Knowledge wiring (optional deps; harmless if the sheet doesn't support them yet).
+    initialProfiles: store.state.teacher_profiles ?? [],
+    initialCourseContexts: store.state.course_contexts ?? [],
+    initialEvents: store.state.events,
+    onProfilesChanged: (profiles) => {
+      store.update((st) => { st.teacher_profiles = profiles; });
+    },
     onNodesChanged: (nodes) => {
-      store.update((st) => { st.class_note_nodes = nodes; });
+      // Graph-seeded priming nodes (source "graph") must never pollute persisted
+      // class_note_nodes — only real lecture/server nodes are saved back.
+      const persisted = nodes.filter((n) => n.source !== "graph");
+      store.update((st) => { st.class_note_nodes = persisted; });
     },
     onAddTasks: (items) => {
       const created = items.map((it) => newTask(
@@ -718,6 +736,7 @@ function Today(s: State) {
           h("span", { class: "muted", style: "white-space:nowrap" }, left ? `${fmtMins(left)} of work left` : "All done"),
           addBlockButton("btn sm"),
           h("button", { class: "btn ghost sm", onclick: openDailyReview }, "Daily review"))),
+      h("p", { class: "muted small" }, describeDayCapacity(dayCapacity(s, today, t))),
       items.length ? h("ol", { class: "timeline" }, items.map((x) => x.node)) : h("p", { class: "muted" }, "Nothing left on today's plan.")),
     goals.length ? h("section", { class: "card", style: "--i:4" },
       h("div", { class: "card-head" }, h("h3", null, "This week's goals"), h("button", { class: "link", onclick: openSettings }, "Edit")),
@@ -846,11 +865,48 @@ function BlockRow(b: Block, isNext = false) {
   const sT = parseLocal(b.start).getTime(), eT = parseLocal(b.end).getTime();
   const draining = b.status === "planned" && sT <= t.getTime() && eT > t.getTime();
   const fill = draining ? Math.max(0, Math.min(1, (t.getTime() - sT) / Math.max(1, eT - sT))) : 0;
+  const quick = b.status === "planned" ? h("div", { class: "row wrap", style: "gap:4px" },
+    h("button", { type: "button", class: "btn ghost sm", onclick: (e: Event) => { e.stopPropagation(); engine.timerStart({ blockId: b.id }); } }, "Start Focus"),
+    h("button", { type: "button", class: "btn ghost sm", title: "Move to the next free slot", onclick: (e: Event) => {
+      e.stopPropagation();
+      const slot = nextFreeSlotForBlock(store.state, b.id, now());
+      if ("error" in slot) { toast(slot.error, "warn"); return; }
+      const err = engine.moveBlock(b.id, slot.date, slot.start);
+      if (err) toast(err, "warn"); else editToast(`Moved to ${slot.date} ${hm12(`${slot.date}T${slot.start}`)} (${slot.note}).`);
+    } }, "Next free slot"),
+    b.locked
+      ? h("button", { type: "button", class: "btn ghost sm", onclick: (e: Event) => { e.stopPropagation(); const err = engine.editBlock(b.id, { pinned: false }); if (err) toast(err, "warn"); else editToast("Unpinned."); } }, "Unpin")
+      : h("button", { type: "button", class: "btn ghost sm", onclick: (e: Event) => { e.stopPropagation(); const err = engine.editBlock(b.id, { pinned: true }); if (err) toast(err, "warn"); else editToast("Pinned."); } }, "Pin"),
+    h("button", { type: "button", class: "btn ghost sm", onclick: (e: Event) => {
+      e.stopPropagation();
+      // Complete through the engine (logs planned minutes, trains CfC, never clobbers
+      // another block's running timer). Falls back to a backdated timer if the engine
+      // build without completeBlock is running.
+      const eng = engine as Engine & { completeBlock?: (id: string, actualMinutes?: number) => void };
+      if (typeof eng.completeBlock === "function") {
+        eng.completeBlock(b.id, mins(b));
+      } else {
+        const running = store.state.timer;
+        if (running.state !== "idle" && running.block_id && running.block_id !== b.id) {
+          toast("A focus timer is already running — finish it first, then mark this done.", "warn");
+          return;
+        }
+        engine.timerStart({ blockId: b.id });
+        store.update((st) => {
+          if (st.timer.state === "running" && st.timer.block_id === b.id) {
+            st.timer.started_at = new Date(Date.now() - mins(b) * 60000).toISOString();
+          }
+        });
+        engine.finishSession({ energy: "med", outcome: "done" });
+      }
+      editToast("Done.");
+    } }, "Done")) : null;
   return h("li", { class: `blk ${color(b)} ${b.status} ${isNext ? "is-next" : ""} ${draining ? "draining" : ""}`, style: draining ? `--fill:${fill.toFixed(3)}` : undefined, tabindex: "0", title: b.title, onclick: () => openBlock(b), onkeydown: (e: KeyboardEvent) => { if (e.key === "Enter") openBlock(b); } },
     h("time", null, hm12(b.start)),
     h("div", { class: "blk-body" },
       h("b", null, shortTitle(b)),
-      h("small", null, `${mins(b)} min${b.locked ? " · kept" : ""}`)),
+      h("small", null, `${mins(b)} min${b.locked ? " · kept" : ""}`),
+      quick),
     b.status === "done" ? h("span", { class: "tick" }, svg(ICON.check)) : null);
 }
 
@@ -896,7 +952,7 @@ type SlotKind = "study" | "busy" | "event";
 interface SlotForm { title?: string; kind?: SlotKind; goal?: string; taskId?: string; date: string; start: string; end: string; auto?: boolean; durationMin?: number }
 type SlotSaveValue = { title: string; kind: SlotKind; goal: string; taskId: string; date: string; start: string; end: string; dates: string[]; auto: boolean; durationMin: number; previewSummary: string };
 
-const DUR_PRESETS = [20, 30, 45, 60, 90, 120] as const;
+const DUR_PRESETS = DURATION_PRESETS;
 
 /** The one form for adding and editing a block or event. `save` returns an error, or null when done. */
 function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; allowAuto?: boolean; ignore?: string[]; action: string; save: (v: SlotSaveValue) => string | null; done: () => void }) {
@@ -921,6 +977,8 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
   const startSelLabel = h("label", null, "Start time", startSel);
   const freeRow = h("div", { class: "chips", role: "group", "aria-label": "Free time slots" });
   const freeWrap = h("div", { class: "stack", style: "gap:6px" }, h("span", { class: "muted small" }, "Free times on this day"), freeRow);
+  const bestSlotBtn = h("button", { type: "button", class: "btn ghost sm" }, "✦ Pick best free slot");
+  const bestSlotNote = h("p", { class: "muted small", role: "status", "aria-live": "polite" });
   const durInput = h("input", { type: "number", min: "5", max: "480", step: "5", value: String(durationMin), "aria-label": "Duration in minutes" }) as HTMLInputElement;
   const durChips = h("div", { class: "chips", role: "group", "aria-label": "Duration presets" });
   const durField = h("label", null, "Minutes", durInput);
@@ -1012,7 +1070,7 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
           if (!autoMode) syncEndFromStartAndDur();
           drawDurChips();
           check();
-        } }, `${m}m`)));
+        } }, durationPresetLabel(m))));
   };
   const drawKinds = () => {
     kindRow.replaceChildren(...opts.kinds.map((k) => h("button", { type: "button", class: `chip ${k === kind ? "on" : "off"}`, "aria-pressed": String(k === kind),
@@ -1080,6 +1138,21 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
     go.textContent = !error && hits.length ? "Save anyway" : btnText;
     return !error;
   };
+  bestSlotBtn.addEventListener("click", () => {
+    // In Auto mode Save re-runs findAutoSlot and ignores start/end — switch to Select-time
+    // mode with the picked values so the click actually places the block there.
+    manualModeChosen = true;
+    autoMode = false;
+    const { goal, taskId } = selectedTarget();
+    const pick = pickBestSlot(store.state, date.value || init.date, durationMin, { goal: goal || undefined, taskId: taskId || undefined, kind, now: now(), ignoreBlockIds: opts.ignore });
+    if ("error" in pick) { bestSlotNote.textContent = pick.error; return; }
+    start.value = pick.start;
+    end.value = pick.end;
+    startSel.value = pick.start;
+    const warn = pick.warnings.length ? ` ⚠ ${pick.warnings.join(" ")}` : "";
+    bestSlotNote.textContent = `Best slot ${hm12(`${pick.date}T${pick.start}`)}–${hm12(`${pick.date}T${pick.end}`)} (${pick.note}). ${pick.balanceNote}${warn}`;
+    drawTimeChoices(); drawModes(); check();
+  });
   startSel.addEventListener("change", () => {
     start.value = startSel.value;
     syncEndFromStartAndDur();
@@ -1133,7 +1206,8 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
   });
   drawKinds(); drawTimeChoices(); drawModes(); drawDurChips(); drawAlso(); check();
   const dateAndStartRow = h("div", { class: "field-row" }, h("label", null, "Date", date), startSelLabel);
-  const body = h("div", { class: "stack slot-form" }, kindRow, modeRow, h("label", null, "Name", title), studyRow, dateAndStartRow, freeWrap, exactWrap, durWrap,
+  const body = h("div", { class: "stack slot-form" }, kindRow, modeRow, h("label", null, "Name", title), studyRow, dateAndStartRow, freeWrap,
+    h("div", { class: "stack", style: "gap:6px" }, bestSlotBtn, bestSlotNote), exactWrap, durWrap,
     h("div", { class: "row end" }, exactToggle),
     opts.also ? h("div", { class: "stack", style: "gap:6px" }, h("span", { class: "muted small" }, "Also on"), alsoRow) : null, note);
   return { body, go };
@@ -1314,7 +1388,9 @@ function Board(s: State) {
         h("div", { class: "bcol-head" },
           h("b", null, `${d.toLocaleDateString("en-US", { weekday: "short" })} ${d.getDate()}`),
           h("small", null, total ? fmtMins(total) : "free"),
-          dayFocus ? h("span", { class: "bcol-focus", title: dayFocus }, dayFocus) : null),
+          dayFocus ? h("span", { class: "bcol-focus", title: dayFocus }, dayFocus) : null,
+          h("button", { type: "button", class: "btn ghost sm", title: `Add a block on ${d.toLocaleDateString("en-US", { weekday: "long" })}`, "aria-label": `Add block on ${key}`,
+            onclick: () => openAddBlock({ date: key }) }, "+")),
         cards.length ? h("ul", { class: "bcards" }, cards.map(Card)) : h("p", { class: "muted small bcol-empty" }, "Nothing planned"));
     })),
     loose.length ? h("section", { class: "card pad loose" },
@@ -1345,19 +1421,23 @@ const hmOf = (m: number) => `${String(Math.floor(m / 60)).padStart(2, "0")}:${St
 /** Drag the bottom edge to change when a block ends (15-minute steps). */
 function resizeHandle(el: HTMLElement, b: Block): HTMLElement {
   const grip = h("i", { class: "wblk-grip", title: "Drag to change the length", "aria-hidden": "true" });
-  // the card itself is draggable; a drag that starts on the grip must not move it
-  grip.draggable = true;
+  // the card itself is draggable; a drag that starts on the grip must not move it.
+  // (No draggable=true: HTML5 dragstart on the grip can swallow the pointer sequence in Safari.)
   grip.addEventListener("dragstart", (e) => { e.preventDefault(); e.stopPropagation(); });
   grip.addEventListener("click", (e) => e.stopPropagation());
   grip.addEventListener("pointerdown", (e) => {
     if (e.button !== 0) return;
-    e.preventDefault(); e.stopPropagation();
-    grip.setPointerCapture(e.pointerId);
+    // macOS trackpads: only capture the pointer once the drag is deliberate (>=6px),
+    // so tiny sub-6px jitters stay a normal click-to-open instead of a swallowed resize.
+    const startY = e.clientY;
+    let captured = false;
     const startMin = parseLocal(b.start).getHours() * 60 + parseLocal(b.start).getMinutes();
     const endMin = startMin + mins(b), h0 = el.offsetHeight;
     let next = endMin;
     const move = (ev: PointerEvent) => {
-      next = Math.max(startMin + 15, Math.min(24 * 60 - 1, Math.round((endMin + (ev.clientY - e.clientY) / PX) / 15) * 15));
+      if (!captured && Math.abs(ev.clientY - startY) < 6) return;
+      if (!captured) { captured = true; try { grip.setPointerCapture(e.pointerId); } catch { /* already released */ } }
+      next = Math.max(startMin + 15, Math.min(24 * 60 - 1, Math.round((endMin + (ev.clientY - startY) / PX) / 15) * 15));
       el.style.height = `${Math.max(16, h0 + (next - endMin) * PX)}px`;
       el.classList.add("resizing");
     };
@@ -1367,7 +1447,7 @@ function resizeHandle(el: HTMLElement, b: Block): HTMLElement {
       el.style.height = `${h0}px`;
       justResized = true;
       setTimeout(() => { justResized = false; }, 0);
-      if (!save || next === endMin) return;
+      if (!save || !captured || next === endMin) return;
       const err = engine.editBlock(b.id, { end: hmOf(next) });
       if (err) toast(err, "warn");
       else {
@@ -1391,8 +1471,12 @@ function pickTime(bodyEl: HTMLElement, date: string) {
     const from = at(e.clientY, Math.floor);
     const ghost = h("div", { class: "wblk-ghost", style: `top:${(from - DAY_START) * PX}px;height:${15 * PX}px` });
     let to = from;
-    bodyEl.append(ghost);
+    let ghostShown = false;
+    const startX = e.clientX, startY = e.clientY;
     const move = (ev: PointerEvent) => {
+      // macOS trackpad jitter (<6px) must not spawn a drag ghost or swallow the click.
+      if (!ghostShown && isClickJitter(ev.clientX - startX, ev.clientY - startY)) return;
+      if (!ghostShown) { ghostShown = true; bodyEl.append(ghost); }
       to = at(ev.clientY, Math.ceil);
       const a = Math.min(from, to), z = Math.max(from + 15, to);
       ghost.style.top = `${(a - DAY_START) * PX}px`;
@@ -1404,7 +1488,7 @@ function pickTime(bodyEl: HTMLElement, date: string) {
       document.removeEventListener("pointercancel", end);
       ghost.remove();
       if (ev.type === "pointercancel") return;
-      const dragged = Math.abs(to - from) >= 15 && Math.abs(ev.clientY - e.clientY) > 6;
+      const dragged = ghostShown && Math.abs(to - from) >= 15 && !isClickJitter(ev.clientX - startX, ev.clientY - startY);
       const a = dragged ? Math.min(from, to) : from, z = dragged ? Math.max(from, to) : from + 60;
       openAddBlock({ date, start: hmOf(a), end: hmOf(Math.min(z, 24 * 60 - 1)) });
     };
@@ -1460,6 +1544,7 @@ function Week(s: State) {
         h("span", { class: "muted", style: "flex:1 1 240px" }, balance || "Move a block to change the plan"),
         addBlockButton("btn sm", { date: selectedWeekDay === dayKeys[0] ? undefined : selectedWeekDay }),
         h("button", { type: "button", class: "btn ghost sm", onclick: openProtectedBlocks }, "Protected blocks"))),
+    h("p", { class: "muted small" }, `${describeDayCapacity(dayCapacity(s, selectedWeekDay, t))} · ${scheduleQuality(s, s.blocks, t).summary}`),
     h("section", { class: "week-mobile card", "aria-label": "Daily schedule" },
       h("div", { class: "week-day-picker", role: "tablist", "aria-label": "Choose a day" },
         ...days.map((d, i) => {
@@ -1607,14 +1692,16 @@ function estimationInsights(s: State): HTMLElement | null {
     cur.n++;
     byType.set(key, cur);
   }
-  const rows = [...byType.entries()].filter(([, v]) => v.n >= 1).map(([k, v]) => {
+  // 3+ sessions: one odd session gave nonsense like "0.03×" or "1396% longer"
+  const rows = [...byType.entries()].filter(([, v]) => v.n >= 3).map(([k, v]) => {
     const ratio = v.actual / v.planned;
     const pct = Math.round((ratio - 1) * 100);
-    const label = Math.abs(pct) <= 8 ? "on target" : pct > 0 ? `${pct}% longer` : `${Math.abs(pct)}% faster`;
-    return h("span", { class: `pill ${pct > 15 ? "warm" : ""}` }, `${k}: ${ratio.toFixed(2)}× (${label}, ${v.n})`);
+    const label = Math.abs(pct) <= 8 ? "about as planned" : ratio >= 2 ? `${ratio.toFixed(1)}× as long as planned`
+      : pct > 0 ? `${pct}% longer than planned` : `${Math.abs(pct)}% quicker than planned`;
+    return h("span", { class: `pill ${pct > 15 ? "warm" : ""}` }, `${k}: ${label} (${v.n} sessions)`);
   });
   return rows.length ? h("section", { class: "card", style: "--i:1" },
-    h("div", { class: "card-head" }, h("h3", null, "Your personal estimate accuracy"), h("span", { class: "muted small" }, "Actual vs. planned across logged sessions")),
+    h("div", { class: "card-head" }, h("h3", null, "How long work really takes"), h("span", { class: "muted small" }, "From your timed sessions")),
     h("div", { class: "chips" }, rows)) : null;
 }
 
@@ -2099,6 +2186,17 @@ async function doCanvasSync(btn?: HTMLButtonElement, quiet = false) {
     let flagNote = "";
     try {
       const r = await syncCanvas(proxyFetcher(), t); incoming = r.tasks; submitted = r.submitted; engine.updateGrades(r.grades, t);
+      const courseContexts = (r as { courseContexts?: State["course_contexts"] }).courseContexts;
+      if (courseContexts?.length) {
+        // Merge by course: a per-course 403 must not wipe a good syllabus already saved.
+        store.update((st) => {
+          const prev = new Map((st.course_contexts ?? []).map((c) => [c.course, c]));
+          st.course_contexts = courseContexts.map((c) => {
+            const old = prev.get(c.course);
+            return old && !c.syllabus && old.syllabus ? { ...old, ...c, syllabus: old.syllabus } : c;
+          });
+        });
+      }
       if (r.flags) { const f = engine.updateFlags(r.flags, t); if (f.added) flagNote = ` Found ${f.added} zero/missing item${f.added > 1 ? "s" : ""}${f.planned ? `, planned make-up time for ${f.planned}` : ""}.`; }
     }
     catch (e) { if (!ics) throw e; incoming = await syncICS(proxyFetcher(), ics, t); }
@@ -2130,6 +2228,8 @@ function openAddTask(defaultDue?: string, opts?: { priority?: "high" | "normal" 
   const course = h("input", { placeholder: "e.g. AP Physics C, AIME, USAAIO", list: courseListId }) as HTMLInputElement;
   const due = h("input", { type: "datetime-local", value: defaultDue ?? (opts?.doToday ? `${todayKey}T23:59` : fmtLocal(addDays(cur, 2)).slice(0, 11) + "23:59") }) as HTMLInputElement;
   const customMin = h("input", { type: "number", min: "5", max: "480", step: "5", placeholder: "Auto (estimated)" }) as HTMLInputElement;
+  const durPills = h("div", { class: "chips", role: "group", "aria-label": "Duration presets" },
+    ...DURATION_PRESETS.map((m) => h("button", { type: "button", class: "chip", onclick: () => { customMin.value = String(m); customMin.dispatchEvent(new Event("input", { bubbles: true })); } }, durationPresetLabel(m))));
   const mode = h("select", null, h("option", { value: "" }, "Auto (let the app guess)"), h("option", { value: "homework" }, "Homework (plan at home)"), h("option", { value: "classwork" }, "Classwork (done in school)")) as HTMLSelectElement;
   const doToday = h("input", { type: "checkbox", checked: !!opts?.doToday }) as HTMLInputElement;
   let manualDoToday = !!opts?.doToday;
@@ -2193,6 +2293,7 @@ function openAddTask(defaultDue?: string, opts?: { priority?: "high" | "normal" 
     h("label", null, "Title", title),
     h("label", null, "Course / Goal (optional)", course),
     h("div", { class: "field-row" }, h("label", null, "Due", due), h("label", null, "Duration (min, optional)", customMin)),
+    durPills,
     h("label", null, "Type", mode),
     h("label", { class: "check-line" }, doToday, h("span", null, "Need to do today (must fit into today's schedule)")),
     estHint,
@@ -2383,7 +2484,12 @@ async function sharePlan() {
 }
 
 async function loadIntegrations() {
-  try { integrations = await api("/api/integrations"); if (view === "inbox") render(); } catch { integrations = {}; }
+  try {
+    integrations = await api("/api/integrations");
+    // Existing relay work means setup is already done — never re-open the wizard over a real schedule.
+    if (store.status === "synced" && store.state.tasks.length) localStorage.setItem("setup_done", "1");
+    if (view === "inbox") render();
+  } catch { integrations = {}; }
 }
 
 // ------------------------------------------------------------------ Study Mode (focus)
@@ -3241,19 +3347,39 @@ function openModelSheet() {
   } });
 }
 
-function openLoginSheet() {
+function openLoginSheet(preferPairing = false) {
   const userInp = h("input", { type: "text", placeholder: "Username", autocomplete: "username" });
   const passInp = h("input", { type: "password", placeholder: "Password", autocomplete: "current-password" });
+  const pairInp = h("input", { type: "text", placeholder: "https://…/#pair=… or paste the token", autocomplete: "off", "aria-label": "Pairing link or relay token" }) as HTMLInputElement;
   const errLine = h("p", { class: "muted small", style: "color:var(--danger)", hidden: true });
   const submitBtn = h("button", { type: "submit", class: "btn primary" }, "Sign in");
+  const pairBtn = h("button", { type: "button", class: "btn" }, "Use pairing link");
+  const showErr = (msg: string) => { errLine.textContent = msg; errLine.hidden = false; };
+  let settled = false;
+  // Only settle AFTER a verified pull; on failure restore any previously-working token.
+  const finishSignIn = async (prevToken: string | null) => {
+    const ok = await store.pull();
+    if (!ok || isAuthErrorText(store.lastError) || store.status !== "synced") {
+      if (prevToken) localStorage.setItem("relay_token", prevToken); else localStorage.removeItem("relay_token");
+      showErr("Sign-in didn't verify against the relay. Check your credentials and try again.");
+      return false;
+    }
+    settled = true;
+    tokenHintShown = false; // next auth episode may auto-open the sheet again
+    store.lastError = "";
+    localStorage.setItem("setup_done", "1");
+    close();
+    void loadIntegrations();
+    render();
+    return true;
+  };
   const close = sheet("Sign in to Study Flow", h("form", { class: "stack", onsubmit: async (e: Event) => {
     e.preventDefault();
     errLine.hidden = true;
     const u = userInp.value.trim();
     const p = passInp.value;
     if (!u || !p) {
-      errLine.textContent = "Enter your username and password.";
-      errLine.hidden = false;
+      showErr("Enter your username and password.");
       return;
     }
     submitBtn.disabled = true;
@@ -3266,24 +3392,14 @@ function openLoginSheet() {
       });
       const j = await r.json().catch(() => ({})) as { ok?: boolean; token?: string; error?: string };
       if (!r.ok || !j.token) {
-        errLine.textContent = j.error || "Invalid username or password";
-        errLine.hidden = false;
+        showErr(j.error || "Invalid username or password");
         passInp.value = "";
         passInp.focus();
         return;
       }
+      const prevToken = localStorage.getItem("relay_token");
       localStorage.setItem("relay_token", j.token);
-      store.lastError = "";
-      tokenHintShown = false;
-      close();
-      await store.pull();
-      if (/\b401\b|bad relay token/.test(store.lastError)) {
-        localStorage.removeItem("relay_token");
-        openLoginSheet();
-        return;
-      }
-      void loadIntegrations();
-      render();
+      await finishSignIn(prevToken);
     } finally {
       submitBtn.disabled = false;
       submitBtn.textContent = "Sign in";
@@ -3292,8 +3408,34 @@ function openLoginSheet() {
     h("label", null, "Username", userInp),
     h("label", null, "Password", passInp),
     errLine,
-    h("div", { class: "row end" }, submitBtn)), { locked: true });
-  userInp.focus();
+    h("div", { class: "row end" },
+      h("button", { type: "button", class: "btn ghost", onclick: () => { if (!settled) { tokenHintShown = true; close(); } } }, "Not now"),
+      submitBtn),
+    h("details", { open: preferPairing || undefined },
+      h("summary", null, "Paste pairing link or relay token"),
+      h("div", { class: "stack", style: "margin-top:8px" },
+        h("label", null, "Pairing link / token", pairInp),
+        h("p", { class: "muted small" }, "On a new Mac or second device: paste the full pair link (https://…/#pair=…) from the relay, or the raw token. It signs in and pulls your schedule right away."),
+        h("div", { class: "row end" }, pairBtn)))), { locked: false });
+  pairBtn.addEventListener("click", async () => {
+    errLine.hidden = true;
+    const token = parsePairingToken(pairInp.value);
+    if (!token) { showErr("That doesn't look like a pairing link or token — paste the full link from the relay."); pairInp.focus(); return; }
+    pairBtn.disabled = true;
+    pairBtn.textContent = "Verifying…";
+    const prevToken = localStorage.getItem("relay_token");
+    try {
+      localStorage.setItem("relay_token", token);
+      store.lastError = "";
+      await finishSignIn(prevToken);
+    } finally {
+      pairBtn.disabled = false;
+      pairBtn.textContent = "Use pairing link";
+    }
+  });
+  // Enter in the pairing field must use the pairing token, not submit username/password.
+  pairInp.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); pairBtn.click(); } });
+  (preferPairing ? pairInp : userInp).focus();
 }
 
 const compact = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
@@ -4208,7 +4350,11 @@ document.addEventListener("keydown", (e) => {
 (async () => {
   await store.load();
   engine.cfc = CfCScheduler.fromJSON(store.state.cfc);
-  engine.afterSync(true); // fresh plan on every open (time has moved on)
+  // NEVER replan from an unsynced/empty local copy: on a 401/403 (or before the first
+  // successful pull) afterSync would mutate defaultState() into a pending local edit
+  // and the blank schedule would look like "not mine". Wait for a real synced state.
+  const authBlocked = isAuthErrorText(store.lastError) || (store.status !== "synced" && store.version === 0);
+  if (!authBlocked) engine.afterSync(true); // fresh plan on every open (time has moved on)
   await loadIntegrations();
   if (llm.status.state === "off") {
     const saved = localStorage.getItem("llm_model");
@@ -4224,11 +4370,14 @@ document.addEventListener("keydown", (e) => {
       }
     });
   }
-  if (!/\b401\b|bad relay token/.test(store.lastError) && (location.pathname === "/setup" || (!integrations.canvas_server_token && !store.state.tasks.length && !localStorage.getItem("setup_done")))) {
+  // Setup wizard only for a genuinely new, synced, empty account — never over an
+  // unauthenticated blank copy or an existing relay schedule.
+  if (store.status === "synced" && !isAuthErrorText(store.lastError)
+    && (location.pathname === "/setup" || (!integrations.canvas_server_token && !store.state.tasks.length && store.version <= 1 && !localStorage.getItem("setup_done")))) {
     void openSetupWizard();
   }
   if (!store.state.tasks.length && integrations.canvas_server_token) void doCanvasSync();
-  else void engine.estimateMissing();
+  else if (store.hasSynced && !isAuthErrorText(store.lastError)) void engine.estimateMissing();
   if (new URLSearchParams(location.search).get("open") === "class-notes") {
     history.replaceState(null, "", location.pathname + location.hash);
     openClassNotesModal();
@@ -4239,7 +4388,11 @@ document.addEventListener("keydown", (e) => {
     if (document.hidden && store.status === "synced") return; // an unsaved edit still retries in the background
     if (await store.pull()) engine.afterSync();
   }, 5000);
-  setInterval(() => { engine.afterSync(); render(); }, 60000); // close out passed blocks, refresh countdowns
+  setInterval(() => {
+    // Same blank-schedule guard as boot: never replan an unauthenticated/never-synced copy.
+    if (!store.hasSynced || isAuthErrorText(store.lastError)) return;
+    engine.afterSync(); render();
+  }, 60000); // close out passed blocks, refresh countdowns
   setInterval(() => { if (!document.hidden) void refreshGrades(); }, 120000); // Canvas auto sync every 2 min
   document.addEventListener("visibilitychange", async () => {
     if (document.hidden) return;

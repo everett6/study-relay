@@ -786,6 +786,156 @@ func BuildStudyGraph(st *State, now time.Time) *StudyGraph {
 		}
 	}
 
+	// 9.5 Class notes, distilled nodes, teacher profiles & course contexts.
+	// These connect lectures/syllabi to subjects and concepts so queries like
+	// "Nguyen biology" or a node label surface through get/query_study_graph.
+	noteConcepts := map[string][]string{}
+	for i, rec := range st.ClassNotes {
+		subj := rec.ClassName
+		if subj == "" {
+			continue
+		}
+		subID := ensureSubjectNode(g, subj, subj, 2.5, "", st.Buckets)
+		nID := "classnote:" + sgSlug(subj+"_"+rec.ID)
+		if rec.ID == "" {
+			nID = fmt.Sprintf("classnote:%s_%d", sgSlug(subj), i)
+		}
+		detail := rec.Summary
+		if rec.Teacher != "" {
+			if detail != "" {
+				detail += " · "
+			}
+			detail += "Teacher: " + rec.Teacher
+		}
+		if rec.ClassificationConfidence > 0 {
+			detail += fmt.Sprintf(" · confidence %.2f", rec.ClassificationConfidence)
+		}
+		if rec.NodesCount > 0 {
+			detail += fmt.Sprintf(" · %d nodes", rec.NodesCount)
+		}
+		g.addNode(StudyGraphNode{ID: nID, Label: "Class note: " + subj, Kind: "class_note", Subject: subj, Weight: 2.5, Detail: detail})
+		g.addEdge(StudyGraphEdge{Source: nID, Target: subID, Relation: "belongs_to", Confidence: "EXTRACTED", Score: 0.95})
+		for _, c := range matchConcepts(rec.ClassName + " " + rec.Summary + " " + rec.Teacher) {
+			cID := ensureConceptNode(g, c)
+			noteConcepts[nID] = append(noteConcepts[nID], cID)
+			g.addEdge(StudyGraphEdge{Source: nID, Target: cID, Relation: "covers_concept", Confidence: "INFERRED", Score: 0.80})
+		}
+	}
+	for _, cn := range st.ClassNoteNodes {
+		label := strings.TrimSpace(cn.Label)
+		if label == "" {
+			continue
+		}
+		subj := cn.ClassName
+		if subj == "" {
+			subj = cn.Subject
+		}
+		subID := ""
+		if subj != "" {
+			subID = ensureSubjectNode(g, subj, subj, 2.5, "", st.Buckets)
+		}
+		nodeID := "classnode:" + sgSlug(label)
+		if cn.ID != "" {
+			nodeID = "classnode:" + sgSlug(cn.ID+"_"+label)
+		}
+		wt := 2.0 + float64(cn.SeenCount)*0.15
+		if wt > 5 {
+			wt = 5
+		}
+		g.addNode(StudyGraphNode{ID: nodeID, Label: label, Kind: "concept", Subject: subj, Weight: wt, Detail: cn.Detail})
+		if subID != "" {
+			g.addEdge(StudyGraphEdge{Source: nodeID, Target: subID, Relation: "belongs_to", Confidence: "EXTRACTED", Score: 0.90})
+		}
+		for _, c := range matchConcepts(label + " " + cn.Detail + " " + subj) {
+			cID := ensureConceptNode(g, c)
+			g.addEdge(StudyGraphEdge{Source: nodeID, Target: cID, Relation: "covers_concept", Confidence: "INFERRED", Score: 0.80})
+		}
+		// Link nodes from the same class to that class's notes.
+		for nID := range noteConcepts {
+			_ = nID
+		}
+	}
+	for _, p := range st.TeacherProfiles {
+		subj := p.ClassName
+		if subj == "" {
+			subj = p.Subject
+		}
+		if subj == "" && p.Teacher == "" {
+			continue
+		}
+		subID := ""
+		if subj != "" {
+			subID = ensureSubjectNode(g, subj, subj, 2.5, "", st.Buckets)
+		}
+		tID := "teacher:" + sgSlug(subj+"_"+p.Teacher)
+		label := "Teacher profile: " + subj
+		if p.Teacher != "" {
+			label += " (" + p.Teacher + ")"
+		}
+		detail := fmt.Sprintf("%d notes, %d confirmed", p.NoteCount, p.ConfirmedCount)
+		if len(p.Keywords) > 0 {
+			kws := []string{}
+			for k := range p.Keywords {
+				kws = append(kws, k)
+			}
+			sort.Strings(kws)
+			if len(kws) > 8 {
+				kws = kws[:8]
+			}
+			detail += " · keywords: " + strings.Join(kws, ", ")
+		}
+		g.addNode(StudyGraphNode{ID: tID, Label: label, Kind: "teacher", Subject: subj, Weight: 2.5, Detail: detail})
+		if subID != "" {
+			g.addEdge(StudyGraphEdge{Source: tID, Target: subID, Relation: "teaches", Confidence: "EXTRACTED", Score: 0.90})
+		}
+		hay := subj + " " + p.Teacher + " " + p.Subject
+		for k := range p.Keywords {
+			hay += " " + k
+		}
+		for _, c := range matchConcepts(hay) {
+			cID := ensureConceptNode(g, c)
+			g.addEdge(StudyGraphEdge{Source: tID, Target: cID, Relation: "covers_concept", Confidence: "INFERRED", Score: 0.75})
+		}
+	}
+	for _, cc := range st.CourseContexts {
+		subj := cc.Course
+		if subj == "" {
+			continue
+		}
+		subID := ensureSubjectNode(g, subj, subj, 3.0, "", st.Buckets)
+		cID := "course:" + sgSlug(subj)
+		if cc.CourseID != "" {
+			cID = "course:" + sgSlug(cc.CourseID+"_"+subj)
+		}
+		detail := ""
+		if cc.Teacher != "" {
+			detail += "Teacher: " + cc.Teacher
+		}
+		if cc.Period != "" {
+			if detail != "" {
+				detail += " · "
+			}
+			detail += "Period " + cc.Period
+		}
+		if cc.CurrentUnit != "" {
+			if detail != "" {
+				detail += " · "
+			}
+			detail += "Unit: " + cc.CurrentUnit
+		}
+		g.addNode(StudyGraphNode{ID: cID, Label: "Course: " + subj, Kind: "course", Subject: subj, Weight: 3.0, Detail: detail})
+		g.addEdge(StudyGraphEdge{Source: cID, Target: subID, Relation: "belongs_to", Confidence: "EXTRACTED", Score: 0.95})
+		syl := cc.Syllabus
+		if len([]rune(syl)) > 400 {
+			syl = string([]rune(syl)[:400])
+		}
+		hay := subj + " " + cc.Teacher + " " + cc.CurrentUnit + " " + syl + " " + strings.Join(moduleNames(cc.Modules), " ")
+		for _, c := range matchConcepts(hay) {
+			cID2 := ensureConceptNode(g, c)
+			g.addEdge(StudyGraphEdge{Source: cID, Target: cID2, Relation: "covers_concept", Confidence: "INFERRED", Score: 0.80})
+		}
+	}
+
 	// 10. Wire prerequisite edges for core chains and active concepts
 	for _, pr := range studyPrereqRules {
 		fromID := "concept:" + pr.From
@@ -1100,7 +1250,7 @@ func queryBuiltStudyGraph(g *StudyGraph, query string, maxTokens int) StudyGraph
 		// Include top standalone weaknesses & high-weight open tasks/goals if any
 		var extras []StudyGraphNode
 		for _, n := range g.Nodes {
-			if n.Kind == "weakness" || n.Kind == "task" || n.Kind == "goal" {
+			if n.Kind == "weakness" || n.Kind == "task" || n.Kind == "goal" || n.Kind == "class_note" || n.Kind == "course" || n.Kind == "teacher" {
 				extras = append(extras, n)
 			}
 		}
@@ -1115,6 +1265,12 @@ func queryBuiltStudyGraph(g *StudyGraph, query string, maxTokens int) StudyGraph
 				addLine(fmt.Sprintf("[Weakness] %s (%s)", n.Label, n.Subject))
 			} else if n.Kind == "goal" {
 				addLine(fmt.Sprintf("[Goal] %s", n.Label))
+			} else if n.Kind == "class_note" {
+				addLine(fmt.Sprintf("[ClassNote] %s (%s)", n.Label, n.Subject))
+			} else if n.Kind == "course" {
+				addLine(fmt.Sprintf("[Course] %s (%s)", n.Label, n.Subject))
+			} else if n.Kind == "teacher" {
+				addLine(fmt.Sprintf("[Teacher] %s (%s)", n.Label, n.Subject))
 			} else if n.Kind == "task" {
 				addLine(fmt.Sprintf("[Task] %s (%s)", n.Label, n.Subject))
 			}

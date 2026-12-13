@@ -826,6 +826,75 @@ export function buildStudyGraph(state: State, now: Date): StudyGraph {
     linkConcepts(id, `${label} ${cn.detail ?? ""}`, "", "covers_concept");
   }
 
+  // 9c. Index course contexts (syllabus / current unit / teacher / modules) so the graph
+  // knows what each class is actually covering right now, linked to its subject, the
+  // concepts in the syllabus/unit, and any open tasks in that course.
+  for (const cc of state.course_contexts ?? []) {
+    const courseName = (cc.course ?? "").trim();
+    if (!courseName || isPianoItem({ title: courseName })) continue;
+    const subjId = resolveSubjectId(courseName);
+    const slug = normKey(courseName);
+    const id = `coursectx:${slug}`;
+    const bits: string[] = [];
+    if (cc.teacher) bits.push(`teacher ${cc.teacher}`);
+    if (cc.period) bits.push(cc.period);
+    if (cc.current_unit) bits.push(`now: ${cc.current_unit}`);
+    if (cc.modules?.length) bits.push(`modules: ${cc.modules.slice(-4).join(", ")}`);
+    upsertNode({
+      id,
+      label: `${courseName} syllabus${cc.current_unit ? ` (${cc.current_unit})` : ""}`,
+      kind: "session",
+      subject: courseName,
+      weight: 1.5,
+      detail: bits.join(" · ") || undefined,
+      meta: { source: "course_context", course: courseName, teacher: cc.teacher, period: cc.period,
+        currentUnit: cc.current_unit, modules: cc.modules, courseId: cc.course_id },
+    });
+    if (subjId) addEdge(id, subjId, "belongs_to", "EXTRACTED", 0.92);
+    const syllabusText = `${cc.syllabus ?? ""} ${cc.current_unit ?? ""} ${(cc.modules ?? []).join(" ")}`;
+    linkConcepts(id, syllabusText, `${courseName} ${cc.teacher ?? ""}`);
+    // Link to open tasks in this course: what we are doing in class explains the homework.
+    for (const t of openTasks) {
+      if (normKey(t.course) === slug || subjectFamily(t.course) === subjectFamily(courseName)) {
+        const tNode = taskNodeById.get(t.id);
+        if (tNode) addEdge(id, tNode, "covers_concept", "INFERRED", 0.72);
+      }
+    }
+  }
+
+  // 9d. Index recent class-note summaries ("what we covered in class") linked to their
+  // subject and concepts, so lecture coverage connects to homework and weaknesses.
+  const recentNotes = [...(state.class_notes ?? [])]
+    .filter((n) => n.class_name?.trim())
+    .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""))
+    .slice(0, 12);
+  for (const cn of recentNotes) {
+    const className = cn.class_name.trim();
+    if (isPianoItem({ title: className })) continue;
+    const subjId = resolveSubjectId(className);
+    const slug = normKey(`${className}_${(cn.created_at ?? "").slice(0, 10)}_${cn.file_name ?? cn.id ?? ""}`) || normKey(className);
+    const id = `classnote-summary:${slug}`;
+    const summary = (cn.summary ?? "").replace(/\s+/g, " ").trim();
+    upsertNode({
+      id,
+      label: `${className} class notes (${(cn.created_at ?? "").slice(0, 10)})`,
+      kind: "session",
+      subject: className,
+      weight: 1.45,
+      detail: summary ? summary.slice(0, 220) : (cn.teacher ? `teacher ${cn.teacher}` : undefined),
+      meta: { source: "class_notes", className, teacher: cn.teacher, createdAt: cn.created_at,
+        nodesCount: cn.nodes_count, summary: summary.slice(0, 400) || undefined },
+    });
+    if (subjId) addEdge(id, subjId, "belongs_to", "EXTRACTED", 0.9);
+    linkConcepts(id, `${className} ${summary}`, cn.teacher ?? "");
+    for (const t of openTasks) {
+      if (normKey(t.course) === normKey(className) || subjectFamily(t.course) === subjectFamily(className)) {
+        const tNode = taskNodeById.get(t.id);
+        if (tNode) addEdge(id, tNode, "covers_concept", "INFERRED", 0.7);
+      }
+    }
+  }
+
   // 10. Link subject aliases in same family (e.g., "AP Physics 1" <-> "PHYSICS")
   for (const [, ids] of subjectsByFamily) {
     if (ids.length < 2) continue;

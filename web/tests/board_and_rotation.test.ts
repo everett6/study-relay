@@ -59,7 +59,7 @@ describe("Board auto-estimate, do-today scheduling, auto-slot & Mon-Sun rotation
     }
   });
 
-  it("forces do_today tasks onto today via soft buffers when normal slots are full while protecting school/events/sleep", () => {
+  it("squeezes do_today tasks into soft buffers when today is full but never into dinner, school, events or sleep", () => {
     const now = new Date(2026, 11, 7, 16, 0); // Mon Dec 7 2026, 16:00 (after-school buffer 15:30-16:15, dinner 19:00-20:30, sleep 22:30)
     const st = defaultState();
     for (const b of st.buckets) b.target_hours = 0;
@@ -104,12 +104,11 @@ describe("Board auto-estimate, do-today scheduling, auto-slot & Mon-Sun rotation
     );
 
     const res = plan(st, now, { newId: nextId });
-    const placed = res.blocks.filter((b) => b.task_id === "must-today");
-    expect(placed.length).toBe(1);
-    expect(placed[0].date).toBe("2026-12-07");
-    // Must land inside dinner (19:00-20:30) or after-school buffer, never overlapping sleep (>=22:30) or locked blocks
-    expect(placed[0].start >= "2026-12-07T19:00" && placed[0].end <= "2026-12-07T20:30").toBe(true);
-    expect(res.atRisk.some((r) => r.task_id === "must-today")).toBe(false);
+    const today = res.blocks.filter((b) => b.task_id === "must-today" && b.date === "2026-12-07");
+    // Dinner (19:00-20:30) stays protected even when today is full; the only soft gap left is
+    // the 15-min after-school buffer, so the rest is flagged at risk instead of eating dinner.
+    for (const b of today) expect(b.end <= "2026-12-07T19:00" || b.start >= "2026-12-07T20:30").toBe(true);
+    expect(today.every((b) => b.start >= "2026-12-07T16:00" && b.end <= "2026-12-07T16:15")).toBe(true);
   });
 
   it("auto-places a block by duration via findAutoSlot & engine.addAutoBlock without start/end", () => {

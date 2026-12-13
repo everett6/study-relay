@@ -12,7 +12,7 @@ import { addDays, fmtDate, fmtLocal, parseLocal, startOfDay } from "../core/time
 import { customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem } from "../core/schedule";
 import { subjectFocus, type Focus } from "../core/grades";
 import { isQuestion, isSmallModel, shapeHint, smallPlan } from "./smallModel";
-import { aheadLines, browserFocusLines, BUDGETS, decisionLines, estimateTokens, patternLines, fitContext, fitHistory, goalLines, isPlanningRequest, progressDigest, studyGraphLines, trendLines, vectorScore, type Depth, type Fitted, type Section } from "./context";
+import { aheadLines, browserFocusLines, BUDGETS, classNotesLines, decisionLines, estimateTokens, patternLines, fitContext, fitHistory, goalLines, isPlanningRequest, progressDigest, schoolClassLines, studyGraphLines, trendLines, vectorScore, type Depth, type Fitted, type Section } from "./context";
 import { BREAKDOWN_SCHEMA, checkSteps, templateSteps, type WorkStep } from "./breakdown";
 import { heuristicEstimate, intendedTools, workSignals, matchTasks, ruleParse, TOOL_SPECS, validateCalls, splitClauses, type Estimate, type ToolCall, type ToolName } from "./heuristics";
 
@@ -351,10 +351,26 @@ export function contextSections(state: State, text: string, now: Date, planning:
   const open = (state.flags ?? []).filter((f) => f.status !== "dismissed" && !/\bpiano\b/i.test(`${f.course} ${f.title}`));
   const inbox = (state.inbox ?? []).filter((x) => x.status === "new");
   const drafts = (state.drafts ?? []).filter((d) => d.status === "draft");
+  const schoolClasses = schoolClassLines(state, now, planning ? 10 : 6);
+  const classNotes = classNotesLines(state, now, planning ? 6 : 4);
+  const schoolShort = () => {
+    const s = schoolClassLines(state, now, 4);
+    return s ? `School, classes & syllabus:\n${s}` : "";
+  };
+  const notesShort = () => {
+    const s = classNotesLines(state, now, 3);
+    return s ? `Recent class notes & learned concepts:\n${s}` : "";
+  };
   return [
     { name: "Date, rules and weekly hours", keep: 99, text: `Now: ${now.toLocaleDateString("en-US", { weekday: "short" })} ${fmtDate(now)} ${now.toTimeString().slice(0, 5)}\n` +
       `Dates: ${weekLine(now)}\nRules: ${rulesSummary}${bucketSummary ? `\nBuckets: ${bucketSummary}` : ""}` },
     { name: "What you've learned", keep: 98, text: memoryText(state.ai_notes, now) },
+    { name: "School, classes & syllabus", keep: planning ? 9.5 : 7.5,
+      text: schoolClasses ? `School, classes & syllabus (bell schedule, teachers, periods, current units/modules):\n${schoolClasses}` : "",
+      short: schoolShort },
+    { name: "Recent class notes & learned concepts", keep: planning ? 9.2 : 7.2,
+      text: classNotes ? `Recent class notes & learned concepts (what we covered in each class):\n${classNotes}` : "",
+      short: notesShort },
     { name: "Your goals", keep: 97, text: goals ? `Student's goals and preferences (work toward these):\n${goals}` : "" },
     { name: "Today so far", keep: 8.9, text: todaySoFar(state, now) },
     { name: "Next 7 days", keep: 8, text: plan(), short: () => plan(about) },
@@ -396,7 +412,7 @@ export const COACH = "You are this student's practical study and college coach: 
  *  deterministic rule parser produced are always allowed through (they are not model calls). */
 export function offeredTools(text: string, rules: ToolCall[] = []): Set<ToolName> {
   const allowed = intendedTools(text);
-  const core: ToolName[] = ["plan_work", "add_block", "edit_block", "shift_day", "move_block", "schedule_task", "remove_block", "delete_event", "explain_plan", "ask_user", "remember"];
+  const core: ToolName[] = ["plan_work", "add_block", "edit_block", "shift_day", "move_block", "schedule_task", "remove_block", "delete_event", "explain_plan", "ask_user", "remember", "inspect_knowledge", "ask_canvas", "look_up"];
   for (const k of core) allowed.add(k);
   for (const c of rules) allowed.add(c.tool);
   return allowed;
@@ -479,6 +495,7 @@ export function plannerSystem(state: State, text = ""): string {
     "- For an event with a start but no end, use a 2-hour duration; do not ask how long it lasts.\n" +
     "- Practices, banquets, concerts, meetings -> add_event. \"Finish X before TIME\" -> preclear_task. Focus sessions -> timer.\n" +
     "- Questions about current grades, assignments or announcements -> ask_canvas. Past grades, finished work, study hours, exams, events, inbox -> look_up source mine. Contest dates and rules (AIME, AMC, USAMO, USAAIO) or a general fact -> look_up source web. Never answer those from memory: look them up, and keep the reply to a few words (the lookup gives the answer).\n" +
+    "- COMBINED KNOWLEDGE: school, classes, syllabus, homework, class notes and the Study Graph are all one picture. For any planning/scheduling or multi-source synthesis request (\"plan my bio homework this week\", \"what should I study for chem given what we covered\", \"use my syllabus and class notes to plan\"), FIRST call inspect_knowledge (topic all/syllabus/homework/class_notes/school as fits, course/query when named) — and ask_canvas/look_up for live Canvas or saved records — then use the real facts fed back to build the plan (plan_work/schedule_task) or the complete answer. Never plan homework blind when syllabus, directions or class notes could change the order, length or content.\n" +
     "- A grade goal (\"I want an A in chem\", \"get precalc to 95\") -> set_grade_target with the percent (A=93, A-=90, B+=87).\n" +
     "- Never invent email addresses; use a role like 'counselor'.\n" +
     "SCHEDULE EDITING EXAMPLES:\n" +
@@ -1225,11 +1242,12 @@ export class LLMClient {
     }
   }
 
-  /** One follow-up for the same message: the model sees what its calls really did and may fix them. */
-  async repair(text: string, state: State, now: Date, tried: { calls: ToolCall[]; reply: string }, note: string): Promise<{ calls: ToolCall[]; reply: string } | null> {
+  /** One follow-up for the same message: the model sees what its calls really did and may fix them.
+   *  `allowRepeat` keeps the turn alive so a second knowledge round can ask again (engine agentic loop). */
+  async repair(text: string, state: State, now: Date, tried: { calls: ToolCall[]; reply: string }, note: string, opts: { allowRepeat?: boolean } = {}): Promise<{ calls: ToolCall[]; reply: string } | null> {
     const turn = this.lastTurn;
     if (!turn || !this.ready) return null;
-    this.lastTurn = null; // at most one
+    if (!opts.allowRepeat) this.lastTurn = null; // at most one, unless the caller is looping knowledge reads
     try {
       const res = await this.jsonCall(turn.system, text, turn.maxOut, turn.fixed, PLANNER_SCHEMA, [...turn.history,
         { role: "user", content: text }, { role: "assistant", content: JSON.stringify(tried).slice(0, 1500) },
@@ -1280,6 +1298,12 @@ export class LLMClient {
     const think = this.thinking;
     this.thinking = false;
     try {
+      // K3: keep a follow-up turn alive so engine's knowledge loop can feed real
+      // inspect_knowledge/ask_canvas/look_up observations back to this model too.
+      // The small planner itself stays constrained; repair() re-asks with PLANNER_SCHEMA.
+      const fixed = plannerSystem(state, text);
+      const planning = isPlanningRequest(text);
+      this.lastTurn = { system: fixed, fixed, history: this.chatHistory.slice(-6), purpose: planning ? "plan" : "quick", maxOut: planning ? 1200 : 800 };
       const plan = await smallPlan(async (system, user, schema, max) =>
         (await this.jsonCall(system, user, max, system, schema, [])).value, text, state, now);
       this.lastRejected = plan.rejected;

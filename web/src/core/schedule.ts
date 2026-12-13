@@ -639,7 +639,7 @@ export function plan(state: State, now: Date,
     };
     while (chunks.length) { const c = chunks.shift()!; if (!put(c, window, deadline, !urgent)) unplaced += c; }
     // For "must do today" tasks that still have minutes unplaced, squeeze into today's soft buffers
-    // (dinner / after-school decompress / event prep / quiet rules) without touching school, events, or sleep.
+    // (after-school decompress / event prep / quiet rules) without touching school, events, dinner or sleep.
     if (mustToday && unplaced > 0 && !(isAimeHw && aimeDaysUsed.has(todayStr))) {
       const todayBusy = kept.concat(out)
         .filter((b) => b.date === todayStr && b.status !== "missed")
@@ -647,7 +647,9 @@ export function plan(state: State, now: Date,
           const s = parseLocal(b.start), e = parseLocal(b.end);
           return [s, new Date(e.getTime() + r.break_min * 60000)] as [Date, Date];
         });
-      const softToday = freeIntervals(r, today, state.events, todayBusy, now, { includeSoftBuffers: true });
+      // dinner stays protected: only the after-school decompress, event prep and quiet rules give way
+      const dinner = fixedSpans(r, today, state.events).filter((f) => f.kind === "dinner").map((f) => [f.s, f.e] as [Date, Date]);
+      const softToday = freeIntervals(r, today, state.events, todayBusy.concat(dinner), now, { includeSoftBuffers: true });
       const softPool = new Pool(new Map([[todayStr, softToday]]), r.break_min, r.min_block_min);
       const remChunks = splitChunks(unplaced, r.block_min, r.min_block_min);
       unplaced = 0;
@@ -878,4 +880,68 @@ export function validateBlock(r: Rules, events: CalEvent[], start: string, end: 
   if (s < ws || e > we) return "outside study hours (school or sleep cutoff)";
   for (const f of fixedSpans(r, s, events)) if (!isHiddenHold(f) && s < f.e && e > f.s) return `overlaps protected block: ${f.title}`;
   return null;
+}
+
+export interface ScheduleQuality {
+  /** back-to-back high-load runs with no break (cognitive-load pacing) */
+  overloads: { date: string; title: string; minutes: number }[];
+  /** high-load blocks outside quiet/peak hours */
+  offPeakHighLoad: { date: string; title: string; start: string }[];
+  /** per-day study minutes across the horizon (balance view) */
+  dayLoads: { date: string; minutes: number }[];
+  /** institutional one-line summary of the plan's pacing */
+  summary: string;
+}
+
+/**
+ * Institutional schedule-quality audit over a planned set of blocks: flags
+ * back-to-back overload without breaks and high-load work outside quiet hours,
+ * and summarizes day balance. Deadlines/rotation constraints are the caller's
+ * to judge — this only describes pacing, it never moves work.
+ */
+export function scheduleQuality(state: State, blocks: Block[], now: Date): ScheduleQuality {
+  const planned = blocks.filter((b) => !b.deleted_at && b.status === "planned" && parseLocal(b.end) > now)
+    .sort((a, b) => a.start.localeCompare(b.start));
+  const overloads: ScheduleQuality["overloads"] = [];
+  const offPeakHighLoad: ScheduleQuality["offPeakHighLoad"] = [];
+  const byDay = new Map<string, number>();
+  for (const b of planned) byDay.set(b.date, (byDay.get(b.date) ?? 0) + minutesBetween(parseLocal(b.start), parseLocal(b.end)));
+  // quiet ranges per day, for the peak-hours check
+  const quietFor = (day: Date): [Date, Date][] => {
+    const list = state.rules.quiet_by_day?.[String(isoDow(day))] ?? (isSchoolDay(state.rules, day) ? state.rules.quiet_weekday : state.rules.quiet_weekend);
+    return list.map((x) => { const [a, c] = x.split("-"); return [atMin(day, hm(a)), atMin(day, hm(c))] as [Date, Date]; });
+  };
+  let runMin = 0, runTitle = "";
+  for (let i = 0; i < planned.length; i++) {
+    const b = planned[i];
+    const s = parseLocal(b.start), e = parseLocal(b.end);
+    const prev = planned[i - 1];
+    const gap = prev && prev.date === b.date ? minutesBetween(parseLocal(prev.end), s) : Infinity;
+    if (gap < state.rules.break_min) {
+      runMin += minutesBetween(s, e);
+      if (!runTitle) runTitle = prev?.title ?? b.title;
+    } else {
+      if (runMin >= 90) overloads.push({ date: prev?.date ?? b.date, title: runTitle, minutes: runMin });
+      runMin = minutesBetween(s, e); runTitle = b.title;
+    }
+    if (b.load >= 4) {
+      const mid = new Date((s.getTime() + e.getTime()) / 2);
+      const quiet = quietFor(startOfDay(s)).some(([qs, qe]) => qs <= mid && mid < qe);
+      // Peak hours = quiet windows, or daytime before the evening wind-down. High-load work
+      // outside quiet hours AND in the late-evening/early-morning trough is off-peak.
+      const trough = mid.getHours() >= 21 || mid.getHours() < 7;
+      if (!quiet && trough) offPeakHighLoad.push({ date: b.date, title: b.title, start: b.start });
+    }
+  }
+  if (runMin >= 90 && planned.length) overloads.push({ date: planned[planned.length - 1].date, title: runTitle, minutes: runMin });
+  const dayLoads = [...byDay.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([date, minutes]) => ({ date, minutes }));
+  const loads = dayLoads.map((d) => d.minutes);
+  const spread = loads.length ? Math.max(...loads) - Math.min(...loads) : 0;
+  const parts: string[] = [];
+  if (overloads.length) parts.push(`${overloads.length} back-to-back overload run${overloads.length > 1 ? "s" : ""} without a break`);
+  if (offPeakHighLoad.length) parts.push(`${offPeakHighLoad.length} high-load block${offPeakHighLoad.length > 1 ? "s" : ""} outside quiet hours in the late/early trough (≥9 PM or <7 AM)`);
+  if (!parts.length) parts.push("clean pacing: breaks between blocks, hard work in quiet hours");
+  if (spread > 120) parts.push("uneven days — consider spreading work when deadlines allow");
+  else if (loads.length > 1) parts.push("days are balanced");
+  return { overloads, offPeakHighLoad, dayLoads, summary: parts.join(" · ") };
 }

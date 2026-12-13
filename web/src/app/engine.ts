@@ -37,7 +37,7 @@ function slashCommand(text: string, now: Date): { calls: ToolCall[]; reply: stri
   if (cmd === "undo") return { calls: [{ tool: "undo_last", args: {} }], reply: "", thinking: "", via: "rules" };
   return { help: SLASH_HELP };
 }
-import { recordDecision } from "../ai/context";
+import { recordDecision, classNotesLines, studyGraphLines } from "../ai/context";
 import { lookMine } from "./myData";
 import { addNote, autoLesson, expandSlang, isCorrection, removeNote, ungroundedClaims } from "../ai/memory";
 import { ADJUST, checkIn, emptyMomentum, reconcile, recordSession } from "../ai/momentum";
@@ -63,6 +63,7 @@ export const TRACE_ACTIONS: Record<ToolCall["tool"], string> = {
   set_load: "Adjust task effort",
   mark_done: "Mark task complete",
   ask_canvas: "Check Canvas",
+  inspect_knowledge: "Inspect school knowledge",
   look_up: "Look it up",
   timer: "Control focus timer",
   draft_email: "Draft an email",
@@ -1424,6 +1425,72 @@ export class Engine {
     this.store.update((st) => { checkIn(st, this.clock(), mood); this.replanInto(st); });
   }
 
+  /**
+   * Today quick-Done for one planned block: logs the block's PLANNED minutes (never a
+   * 1-minute stub), marks the block done, credits bucket/task logged minutes, trains
+   * CfC like finishSession, records momentum, and replans. If a DIFFERENT block's
+   * timer is running/paused it is left completely untouched (never clobbered); if
+   * THIS block's timer is the active one, it is finished cleanly first.
+   */
+  completeBlock(blockId: string, actualMinutes?: number): void {
+    const now = this.clock();
+    const target = this.state.blocks.find((b) => b.id === blockId);
+    if (!target || target.deleted_at || target.status === "done") return;
+    const planned = Math.max(1, Math.round((parseLocal(target.end).getTime() - parseLocal(target.start).getTime()) / 60000));
+    const actual = Math.max(1, Math.round(actualMinutes ?? planned));
+    const activeTimer = this.state.timer;
+    const timerForThis = activeTimer.state !== "idle" && activeTimer.block_id === blockId;
+    if (timerForThis) {
+      // finish the real running session for this block (uses true elapsed), then
+      // top up to the planned minutes only if the shortcut semantics ask for it
+      this.finishSession({ energy: "med", outcome: "done" });
+      const logged = this.state.sessions[this.state.sessions.length - 1];
+      if (logged && actual > logged.actual_min) {
+        const extra = actual - logged.actual_min;
+        this.store.update((st) => {
+          const s = st.sessions.find((x) => x.id === logged.id);
+          if (s) s.actual_min += extra;
+          const bucket = st.buckets.find((b) => b.key === logged.bucket);
+          if (bucket) bucket.logged_minutes += extra;
+          const task = logged.task_id ? st.tasks.find((t) => t.id === logged.task_id) : undefined;
+          if (task) task.logged_minutes += extra;
+          this.replanInto(st, now);
+        });
+      }
+      return;
+    }
+    this.store.update((st) => {
+      const block = st.blocks.find((b) => b.id === blockId);
+      if (!block || block.deleted_at || block.status === "done") return;
+      block.status = "done";
+      const wk = isoWeek(now);
+      for (const b of st.buckets) if (b.week !== wk) Object.assign(b, { week: wk, logged_minutes: 0 });
+      const bucket = st.buckets.find((b) => b.key === block.bucket);
+      if (bucket) bucket.logged_minutes += actual;
+      const task = block.task_id ? st.tasks.find((t) => t.id === block.task_id) : undefined;
+      if (task) {
+        const est = task.human_minutes ?? task.estimated_minutes;
+        task.logged_minutes += actual;
+        task.status = "done";
+        if (est > 0) this.cfc.observe(now, features(now, task.task_type, est, this.cfc.paceFor(task.course), "med", false),
+          task.logged_minutes / est, task.course);
+      } else if (planned > 0) {
+        this.cfc.observe(now, features(now, "Goal", planned, this.cfc.paceFor("__buckets__"), "med", false),
+          Math.max(0.5, Math.min(2, planned / actual)), "__buckets__");
+      }
+      if (task?.review_gap) this.queueReview(st, task, false);
+      st.sessions.push({
+        id: uid(), bucket: block.bucket, ...(task ? { task_id: task.id } : {}),
+        planned_min: planned, actual_min: actual, energy: "med", outcome: "done", ended_at: fmtLocal(now),
+      });
+      recordSession(st, now, { blockId: block.id, planned, actual, energy: "med" });
+      st.cfc = this.cfc.toJSON();
+      // NOTE: st.timer is deliberately untouched — another block's session keeps running.
+      this.replanInto(st, now);
+    });
+    this.onTimer(this.state.timer);
+  }
+
   // ------------------------------------------------------------------ tasks & inbox
   addTasks(tasks: Task[]): void {
     const now = this.clock();
@@ -1650,6 +1717,54 @@ export class Engine {
     // a question means "don't change anything yet"
     const ask = res.calls.find((c) => c.tool === "ask_user");
     let calls = ask ? [] : res.calls;
+    // Agentic knowledge loop: when the model first reaches for read-only knowledge
+    // (inspect_knowledge / ask_canvas / look_up) AND the request also needs planning,
+    // scheduling/action or multi-source synthesis, run those reads for real, feed the
+    // observations back, and let the model build the plan/answer from the actual
+    // syllabus + homework + class notes. Plain 1-call lookups never enter this loop.
+    const knowledgeOut: Reply[] = [];
+    if (!slash && !confirmed && !ask && via === "llm" && needsKnowledgeFollowUp(text)) {
+      // K2: a planning/synthesis request must not plan blind — if the model emitted
+      // only action calls, force one combined inspect first and feed it back.
+      const hasRead = calls.some((c) => READONLY_KNOWLEDGE_TOOLS.has(c.tool));
+      const hasAction = calls.some((c) => !READONLY_KNOWLEDGE_TOOLS.has(c.tool));
+      if (!hasRead && hasAction) {
+        calls = [{ tool: "inspect_knowledge", args: { topic: "all" } }, ...calls];
+      }
+      for (let round = 0; round < 2; round++) {
+        const reads = calls.filter((c) => READONLY_KNOWLEDGE_TOOLS.has(c.tool));
+        if (!reads.length) break;
+        const observations: string[] = [];
+        for (const c of reads) {
+          try {
+            const r = await this.apply(structuredClone(c), text, now);
+            knowledgeOut.push(r);
+            // K1: feed the RAW records back (not the LLM-summarized reply text) so
+            // homework directions/syllabus details survive into the planning round.
+            const raw = (r.data as { records?: string[]; summary?: string } | undefined);
+            const facts = raw?.records?.length ? raw.records.join("\n") : r.text;
+            observations.push(`${c.tool}(${Object.values(c.args).filter(Boolean).join(", ")}): ${facts}`.slice(0, 4000));
+          } catch (e) {
+            observations.push(`${c.tool}: failed (${(e as Error).message ?? e})`);
+          }
+        }
+        const again = await this.llm.repair(sent, this.state, now, { calls, reply },
+          `Tool observations from your read-only knowledge calls (real saved/live data — use these facts, do not invent others):\n${observations.join("\n").slice(0, 9000)}\n\nNow reply with the complete JSON {"calls":[...],"reply":"..."} for my original message: use plan_work/schedule_task/other action tools if planning or scheduling is needed, or give the complete synthesized answer in reply if no change is needed. Do not repeat the read-only calls unless you truly need one more fact.`, { allowRepeat: true });
+        if (!again) break;
+        const nextReads = again.calls.filter((c) => READONLY_KNOWLEDGE_TOOLS.has(c.tool));
+        const seen = new Set(reads.map((c) => JSON.stringify(c)));
+        const freshReads = nextReads.filter((c) => !seen.has(JSON.stringify(c)));
+        calls = again.calls;
+        reply = again.reply;
+        notes.push(`Knowledge follow-up round ${round + 1}: fed ${observations.length} real tool observation(s) back to the AI.`);
+        if (!freshReads.length) break;
+        // loop once more only for genuinely new reads the model asked for
+        calls = freshReads;
+      }
+      // Whatever actions the final follow-up produced are what runs below; the reads
+      // themselves already ran above and their facts are shown to the student.
+      calls = calls.filter((c) => !READONLY_KNOWLEDGE_TOOLS.has(c.tool));
+    }
     // try the calls on a copy first; if something fails, the model gets one chance to fix it
     let tried: Awaited<ReturnType<Engine["tryOut"]>> | null = null;
     if (!slash && !confirmed && canTry(calls)) {
@@ -1706,6 +1821,12 @@ export class Engine {
     }
     if (!calls.length) {
       this.lastTrace.push("No action tool was selected; no changes were made.");
+      // synthesis-only follow-up: the knowledge reads already ran; show their facts + the model's answer
+      if (knowledgeOut.length) {
+        const facts = knowledgeOut.map((o) => o.text).join("\n");
+        this.noteOutcome(`${reply ? `${reply}\n` : ""}[What actually happened: knowledge lookup — ${facts.slice(0, 1200)}]`);
+        return [...knowledgeOut, ...(reply ? [{ tone: "info" as const, text: reply }] : [])];
+      }
       if (down) {
         out.push({ tone: "warn", text: `${down}; nothing was changed. Check Settings → Connections and retry when AI is available.` });
         return out;
@@ -1755,7 +1876,7 @@ export class Engine {
       results.push(result);
     }
     // lookups change nothing, so they get no undo step (it would hide the real last change)
-    if (!todo.every((c) => c.tool === "look_up" || c.tool === "ask_canvas")) {
+    if (!todo.every((c) => c.tool === "look_up" || c.tool === "ask_canvas" || c.tool === "inspect_knowledge")) {
       this.pushUndo(before, todo.map((c) => TRACE_ACTIONS[c.tool]).join(", "),
         { device: this.llm.lastOnDevice ? [...new Set(todo.map((c) => c.tool))] : undefined });
       this.lastTrace.push("Undo is available for this change.");
@@ -1769,22 +1890,22 @@ export class Engine {
     }
     // only claims that a call that WORKED backs up may stand
     // (a warning that still put blocks on the calendar, e.g. "went to the next free time", counts as done)
-    const worked = todo.filter((_, i) => !failed(results[i])).map((c) => c.tool);
+    const worked = [...(knowledgeOut.length ? ["inspect_knowledge", "look_up", "ask_canvas"] : []), ...todo.filter((_, i) => !failed(results[i])).map((c) => c.tool)];
     const unbacked = reply && via === "llm" ? ungroundedClaims(reply, worked) : [];
     const invented = reply && via === "llm" && !unbacked.length ? inventedTimes(reply, results, text, this.state, now) : [];
     if (invented.length) this.lastTrace.push(`The AI's reply named ${invented.join(" and ")}, which nothing is set to; its reply was hidden.`);
-    const looked = todo.some((c) => c.tool === "look_up");
+    const looked = todo.some((c) => c.tool === "look_up" || c.tool === "inspect_knowledge");
     const showReply = reply && via === "llm" && !looked && !unbacked.length && !invented.length && (out.some((o) => o.tone !== "warn") || !CLAIMS_CHANGE.test(reply));
     if (unbacked.length) {
       this.lastTrace.push(`The AI's reply said it ${unbacked.join(" and ")}, but nothing did that; its reply was hidden.`);
       out.push({ tone: "warn", text: `Not done: the AI said it ${unbacked.join(" and ")}, but it didn't. Say that part again and I'll do it.` });
     }
     // the chat history shows the model what REALLY happened, so a false "done" can't teach it
-    const facts = out.map((o) => `${failed(o) ? "(not done) " : ""}${o.text}`).join(" ");
+    const facts = [...knowledgeOut, ...out].map((o) => `${failed(o) ? "(not done) " : ""}${o.text}`).join(" ");
     this.noteOutcome(`${showReply ? `${reply}\n` : ""}[What actually happened: ${facts}]`);
     if (showReply) out.unshift({ tone: "info", text: reply });
     else this.lastReply = ""; // the page shows lastReply, so a hidden reply must not stay there
-    return out;
+    return knowledgeOut.length ? [...knowledgeOut, ...out] : out;
   }
 
   /** Put what really happened into the chat history the model sees next time. */
@@ -2559,9 +2680,22 @@ export class Engine {
           return { tone: "warn", text: `Canvas lookup failed: ${String((e as Error).message ?? e)}` };
         }
       }
+      case "inspect_knowledge": {
+        const data = inspectKnowledge(st, a.topic == null ? null : String(a.topic),
+          a.course == null ? null : String(a.course), a.query == null ? null : String(a.query), now);
+        const smart = data.records.length ? await this.llm.summarize(original, data, 4000) : "";
+        return { tone: data.records.length ? "info" : "warn", text: smart || data.summary, data };
+      }
       case "look_up": {
         const query = String(a.query ?? "").trim();
         if (a.source === "mine") {
+          // syllabus / class notes / classes / school live in the combined knowledge snapshot
+          const mineTopic = a.topic == null ? "" : String(a.topic);
+          if (["syllabus", "class_notes", "classes", "school", "teachers"].includes(mineTopic)) {
+            const data = inspectKnowledge(st, mineTopic === "teachers" ? "classes" : mineTopic, null, query || original, now);
+            const smart = data.records.length ? await this.llm.summarize(original, data, 4000) : "";
+            return { tone: data.records.length ? "info" : "warn", text: smart || data.summary, data };
+          }
           const data = lookMine(st, a.topic == null ? null : String(a.topic), query || original, now);
           const smart = data.records.length ? await this.llm.summarize(original, data, 4000) : "";
           return { tone: data.records.length ? "info" : "warn", text: smart || data.summary, data };
@@ -2791,8 +2925,141 @@ export function summarizeCanvas(what: string, data: Record<string, unknown>): st
   if (what === "grades" || what === "courses")
     return list.map((c) => `${c.course}: ${c.current_score ?? "—"}%${c.current_grade ? ` (${c.current_grade})` : ""}`).join(" · ");
   if (what === "assignments")
-    return list.slice(0, 6).map((x) => `${x.missing ? "⚠️ " : ""}${x.title}${x.course ? ` [${x.course}]` : ""}${x.due_at ? ` (due ${new Date(String(x.due_at)).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" })})` : ""}`).join(" · ");
-  if (what === "announcements") return list.slice(0, 3).map((x) => `${x.course ? `${x.course}: ` : ""}${x.title}: ${String(x.text ?? "").slice(0, 120)}`).join("\n");
-  if (what === "syllabus") return String(list[0].syllabus ?? "").slice(0, 400);
+    return list.slice(0, 6).map((x) => {
+      const desc = String(x.description ?? x.directions ?? "").replace(/\s+/g, " ").trim();
+      const comments = Array.isArray(x.comments) ? (x.comments as unknown[]).map(String).join("; ") : "";
+      const ws = x.worksheet ? ` worksheet: ${String(x.worksheet)}` : x.drive_url ? ` worksheet: ${String(x.drive_url)}` : "";
+      return `${x.missing ? "⚠️ " : ""}${x.title}${x.course ? ` [${x.course}]` : ""}${x.due_at ? ` (due ${new Date(String(x.due_at)).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" })})` : ""}` +
+        `${desc ? ` — directions: ${desc.slice(0, 300)}` : ""}${comments ? ` — comments: ${comments.slice(0, 200)}` : ""}${ws}`;
+    }).join("\n");
+  if (what === "announcements") return list.slice(0, 3).map((x) => `${x.course ? `${x.course}: ` : ""}${x.title}: ${String(x.text ?? "").slice(0, 200)}`).join("\n");
+  if (what === "syllabus") {
+    const first = list[0];
+    const body = String(first.syllabus ?? first.syllabus_body ?? "");
+    const head = first.course ? `${String(first.course)} syllabus:\n` : "";
+    return (head + body).slice(0, 1800);
+  }
+  if (what === "modules")
+    return list.slice(0, 8).map((x) => {
+      const items = Array.isArray(x.items) ? (x.items as unknown[]).map(String).join(", ") : "";
+      return `${x.course ? `${x.course}: ` : ""}${x.module ?? x.title ?? ""}${items ? ` (${items.slice(0, 200)})` : ""}`;
+    }).join("\n");
   return list.slice(0, 6).map((x) => `${x.course ? `${x.course}: ` : ""}${x.module ?? x.title ?? ""}`).join(" · ");
+}
+
+export type KnowledgeTopic = "all" | "school" | "classes" | "syllabus" | "homework" | "class_notes" | "graph";
+
+const KNOWLEDGE_TOPICS: KnowledgeTopic[] = ["all", "school", "classes", "syllabus", "homework", "class_notes", "graph"];
+
+/** Read-only tools whose real results should be fed back to the model for a follow-up turn. */
+export const READONLY_KNOWLEDGE_TOOLS = new Set<ToolCall["tool"]>(["inspect_knowledge", "ask_canvas", "look_up"]);
+
+/** Does this request also need planning/scheduling/action or multi-source synthesis beyond a plain lookup? */
+export function needsKnowledgeFollowUp(text: string): boolean {
+  const t = text.toLowerCase();
+  // Bare lookup questions ("what is on the biology syllabus?", "what did we cover in
+  // class?", "when is the AIME?") are answered by the read itself — no follow-up round.
+  const bareLookup = /^\s*(when|what|who|how many|how much|which|where)\b[^?]*\?\s*$/.test(t)
+    && !/\b(plan|schedule|study|prepare|finish|prioritize|prioritise|using|based on|then|and (?:plan|schedule|study))\b/.test(t);
+  if (bareLookup) return false;
+  return /\b(plan|planning|schedule|reschedule|prioritize|prioritise|what should i|how should i|study for|prepare|prep|catch up|get ready|work on|finish|do (?:my|the|all)|organize|organise|roadmap|strategy|advice|synthesi[sz]e|combine|using (?:my|the)|based on|given (?:my|the)|syllabus|class notes?|what we (?:are|were) (?:doing|covering)|current unit)\b/.test(t);
+}
+
+const courseMatches = (name: string, course?: string | null): boolean => {
+  if (!course) return true;
+  const n = name.toLowerCase(), c = course.toLowerCase().trim();
+  return !!c && (n.includes(c) || c.includes(n) || n.split(/\s+/).some((w) => w.length >= 3 && c.includes(w)));
+};
+
+/**
+ * Combined, read-only knowledge snapshot: school schedule/rules, courses with teachers,
+ * periods, syllabi and modules, open homework with directions/comments/worksheets,
+ * recent class notes + learned concepts, and Study Graph bridges/bottlenecks.
+ */
+export function inspectKnowledge(state: State, topicArg: string | null | undefined, course: string | null | undefined, query: string | null | undefined, now: Date): { topic: KnowledgeTopic; records: string[]; summary: string } {
+  const topic: KnowledgeTopic = (KNOWLEDGE_TOPICS.includes(topicArg as KnowledgeTopic) ? topicArg : topicArg === "teachers" ? "classes" : "all") as KnowledgeTopic;
+  const q = (query ?? "").trim().slice(0, 200);
+  const dn = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const r = state.rules;
+  // Per-section buckets with quotas, so a long homework list can never starve the
+  // class-notes / graph sections out of the summary (verifier K1).
+  const sections: Record<string, string[]> = { school: [], classes: [], homework: [], class_notes: [], graph: [] };
+  const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
+
+  if (topic === "all" || topic === "school") {
+    const ends = Object.entries(r.school_end_by_day ?? {}).map(([d, t]) => `${dn[+d]} ${t}`).join(", ");
+    const offDays = (r.no_school_dates ?? []).filter((d) => d >= fmtDate(now)).slice(0, 6).join(", ");
+    sections.school.push(`School: ${r.school_days.map((d) => dn[d]).join("/")} ${r.school_start}-${r.school_end}${ends ? ` (out ${ends})` : ""}` +
+      `${r.commute_min ? `, commute ${r.commute_min}m` : ""}; ${r.block_min}m blocks, ${r.break_min}m breaks, dinner ${r.dinner_start} (${r.dinner_min}m), sleep ${r.sleep_cutoff}` +
+      `${r.rest_days?.length ? `; rest days ${r.rest_days.map((d) => dn[d]).join("/")}` : ""}${offDays ? `; no school ${offDays}` : ""}` +
+      `${r.day_focus ? `; day focus ${Object.entries(r.day_focus).map(([k, v]) => `${dn[+k]}: ${v}`).join(", ")}` : ""}`);
+  }
+
+  if (topic === "all" || topic === "classes" || topic === "syllabus") {
+    const ctxs = (state.course_contexts ?? []).filter((c) => courseMatches(c.course, course));
+    if (ctxs.length) {
+      for (const c of ctxs.slice(0, 6)) {
+        const who = [c.teacher, c.period].filter(Boolean).join(", ");
+        const bits: string[] = [];
+        if (c.current_unit) bits.push(`now: ${c.current_unit}`);
+        if (c.modules?.length) bits.push(`modules: ${c.modules.slice(-8).join(", ")}`);
+        if (c.announcements?.length) bits.push(`announcement: ${clip(c.announcements[0], 160)}`);
+        if (topic !== "classes" && c.syllabus) bits.push(`syllabus: ${clip(c.syllabus, topic === "syllabus" ? 1800 : 400)}`);
+        sections.classes.push(`${c.course}${who ? ` (${who})` : ""}${bits.length ? ` — ${bits.join("; ")}` : ""}`);
+      }
+    } else {
+      const names = [...new Set([...(state.grades ?? []).map((g) => g.course), ...state.tasks.filter((t) => t.status === "open").map((t) => t.course)].filter(Boolean))]
+        .filter((n) => courseMatches(n, course));
+      for (const n of names.slice(0, 6)) sections.classes.push(`Class: ${n}`);
+      if (!names.length) sections.classes.push("No classes or course contexts saved yet.");
+    }
+    // Teacher profiles name the teacher behind each class even before Canvas syncs a syllabus.
+    if (topic === "classes" || topic === "all") {
+      for (const p of (state.teacher_profiles ?? []).filter((p) => courseMatches(p.class_name, course)).slice(0, 3)) {
+        const top = Object.entries(p.keywords ?? {}).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k]) => k);
+        sections.classes.push(`Teacher profile: ${p.class_name}${p.teacher ? ` — ${p.teacher}` : ""}${top.length ? `; learned terms: ${top.join(", ")}` : ""} (${p.note_count} class note${p.note_count === 1 ? "" : "s"})`);
+      }
+    }
+  }
+
+  if (topic === "all" || topic === "homework") {
+    const open = state.tasks.filter((t) => t.status === "open" && !t.deleted_at && !isPianoItem(t) && courseMatches(t.course, course))
+      .sort((a, b) => (a.due_at ?? "9").localeCompare(b.due_at ?? "9"));
+    const scoped = q ? open.filter((t) => `${t.course} ${t.title} ${t.description ?? ""}`.toLowerCase().includes(q.toLowerCase())) : open;
+    for (const t of (scoped.length ? scoped : open).slice(0, 8)) {
+      const bits: string[] = [];
+      if (t.description) bits.push(`directions: ${clip(t.description, 300)}`);
+      if (t.comments?.length) bits.push(`comments: ${clip(t.comments.join("; "), 200)}`);
+      const ws = (state.worksheets ?? []).find((w) => w.id === t.worksheet_id);
+      if (ws) bits.push(`worksheet: ${ws.title}`);
+      else if (t.drive_url) bits.push(`worksheet: ${t.drive_url}`);
+      sections.homework.push(`Open ${t.course}: ${t.title}${t.due_at ? `, due ${t.due_at.replace("T", " ")}` : ""}${t.points ? `, ${t.points} pts` : ""}, ~${t.estimated_minutes} min${bits.length ? ` — ${bits.join("; ")}` : ""}`);
+    }
+    if (!open.length) sections.homework.push("No open homework saved.");
+  }
+
+  if (topic === "all" || topic === "class_notes") {
+    const notesText = classNotesLines(state, now, 6);
+    if (notesText) {
+      const keepConcepts = (state.class_note_nodes ?? []).some((n) => courseMatches(n.class_name, course) || courseMatches(n.label, course));
+      sections.class_notes.push(...notesText.split("\n").filter((l) =>
+        !course || courseMatches(l, course) || (l.startsWith("Learned concepts:") && keepConcepts)));
+    }
+    else sections.class_notes.push("No recent class notes saved yet.");
+  }
+
+  if (topic === "all" || topic === "graph") {
+    const sg = studyGraphLines(state, q || course || "", now, 300);
+    if (sg) sections.graph.push(sg);
+    else if (topic === "graph") sections.graph.push("No Study Graph bottlenecks yet.");
+  }
+
+  const records = [...sections.school, ...sections.classes, ...sections.homework, ...sections.class_notes, ...sections.graph];
+  // Course contexts are merged per-course in main.ts (good syllabus is preserved when a
+  // per-course fetch 403s); here current_unit is the last module BY POSITION when the
+  // payload carries positions, else the last listed module.
+  const summary = records.length
+    ? `Combined knowledge (${topic}${course ? `, ${course}` : ""}):\n${records.map((x) => `• ${x}`).join("\n")}`.slice(0, 9000)
+    : `I have no saved ${topic} knowledge that matches.`;
+  return { topic, records, summary };
 }

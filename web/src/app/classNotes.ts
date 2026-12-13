@@ -2,12 +2,12 @@
 // Transcribing: Whisper through the relay (Groq, OpenRouter as backup) when it has a key,
 // otherwise the browser's own free speech service (in Chrome that is Google's).
 import { api } from "../core/store";
-import type { ClassNoteNode } from "../core/types";
+import type { CalEvent, ClassNoteNode, CourseContext, TeacherClassProfile, VoiceSignature } from "../core/types";
 import { CONCEPT_RULES, matchConceptIds } from "../core/studyGraph";
 import { h, sheet, toast } from "./dom";
 import { speechSupported } from "./voice";
 
-export type { ClassNoteNode };
+export type { CalEvent, ClassNoteNode, CourseContext, TeacherClassProfile, VoiceSignature };
 
 type Res = ArrayLike<ArrayLike<{ transcript: string }> & { isFinal: boolean }>;
 type Rec = {
@@ -347,6 +347,8 @@ export interface ClassNotesStatus {
   saveAudio: boolean;
   history: ClassNoteHistoryItem[];
   nodes: ClassNoteNode[];
+  teacherProfiles: TeacherClassProfile[];
+  courseContexts: CourseContext[];
 }
 
 function historyItem(raw: unknown): ClassNoteHistoryItem {
@@ -382,6 +384,9 @@ export function normalizeClassNotesStatus(raw: unknown): ClassNotesStatus {
     saveAudio: Boolean(r.save_audio ?? r.saveAudio ?? r.audio_backup ?? r.audioBackup ?? false),
     history: [...historyRaw].reverse().map(historyItem),
     nodes: normalizeClassNoteNodes(r.nodes ?? r.class_note_nodes ?? []),
+    teacherProfiles: normalizeTeacherClassProfiles(r.teacher_profiles ?? r.teacherProfiles ?? []),
+    courseContexts: (Array.isArray(r.course_contexts) ? r.course_contexts
+      : Array.isArray(r.courseContexts) ? r.courseContexts : []) as CourseContext[],
   };
 }
 
@@ -503,7 +508,985 @@ export async function distillTranscriptWithModel(
   return text;
 }
 
-// ------------------------------------------------------------------ live audio level
+// ------------------------------------------------------------------ acoustic voice features (pure, unit-tested)
+
+/** Spectral centroid (Hz) of a magnitude spectrum; 0 for silence/junk. */
+export function spectralCentroidHz(magnitudes: ArrayLike<number>, sampleRate: number, fftSize?: number): number {
+  const n = magnitudes.length;
+  if (!n || !(sampleRate > 0)) return 0;
+  const size = fftSize && fftSize > 0 ? fftSize : n * 2;
+  let weighted = 0;
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const m = Number(magnitudes[i]);
+    if (!Number.isFinite(m) || m <= 0) continue;
+    weighted += (i * sampleRate / size) * m;
+    total += m;
+  }
+  return total > 0 ? weighted / total : 0;
+}
+
+/** Zero-crossing rate (0..1) of a time-domain frame; 0 for empty frames. */
+export function zeroCrossingRate(samples: ArrayLike<number>): number {
+  if (samples.length < 2) return 0;
+  let crossings = 0;
+  let prev = Number(samples[0]) || 0;
+  for (let i = 1; i < samples.length; i++) {
+    const v = Number(samples[i]) || 0;
+    if ((prev < 0 && v >= 0) || (prev >= 0 && v < 0)) crossings++;
+    prev = v;
+  }
+  return crossings / (samples.length - 1);
+}
+
+/** Fraction of spectral energy at/above `cutoffHz` (0..1); 0 for silence/junk. */
+export function highBandEnergyRatio(magnitudes: ArrayLike<number>, sampleRate: number, cutoffHz = 3000, fftSize?: number): number {
+  const n = magnitudes.length;
+  if (!n || !(sampleRate > 0)) return 0;
+  const size = fftSize && fftSize > 0 ? fftSize : n * 2;
+  let hi = 0;
+  let total = 0;
+  for (let i = 0; i < n; i++) {
+    const m = Number(magnitudes[i]);
+    if (!Number.isFinite(m) || m <= 0) continue;
+    const e = m * m;
+    total += e;
+    if (i * sampleRate / size >= cutoffHz) hi += e;
+  }
+  return total > 0 ? Math.min(1, hi / total) : 0;
+}
+
+// Minimal real FFT (iterative Cooley–Tukey, power-of-two sizes only).
+function fftMagnitudes(signal: Float32Array): Float64Array {
+  const n = signal.length;
+  const re = new Float64Array(n);
+  const im = new Float64Array(n);
+  for (let i = 0; i < n; i++) re[i] = signal[i];
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { const t = re[i]; re[i] = re[j]; re[j] = t; }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = -2 * Math.PI / len;
+    const wr = Math.cos(ang);
+    const wi = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let cwr = 1;
+      let cwi = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const ur = re[i + k];
+        const ui = im[i + k];
+        const vr = re[i + k + len / 2] * cwr - im[i + k + len / 2] * cwi;
+        const vi = re[i + k + len / 2] * cwi + im[i + k + len / 2] * cwr;
+        re[i + k] = ur + vr; im[i + k] = ui + vi;
+        re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
+        const nwr = cwr * wr - cwi * wi;
+        cwi = cwr * wi + cwi * wr;
+        cwr = nwr;
+      }
+    }
+  }
+  const mags = new Float64Array(n / 2);
+  for (let i = 0; i < n / 2; i++) mags[i] = Math.hypot(re[i], im[i]);
+  return mags;
+}
+
+/**
+ * Voice signature from raw PCM frames: only voiced frames (RMS above the noise
+ * floor — the 20th-percentile frame RMS, with a small absolute floor) vote, so
+ * silence and room noise don't drag the teacher's centroid around. `energy` is
+ * the mean high-band ratio; `samples` counts voiced frames. Null when nothing
+ * is voiced (silence, junk, or every frame below the floor).
+ */
+export function voiceSignatureFromSamples(
+  samples: ArrayLike<number>,
+  sampleRate: number,
+  frameSize = 1024,
+): VoiceSignature | null {
+  const n = samples.length;
+  // FFT below requires a power-of-two frame; round down (min 64).
+  const rawSize = Math.max(64, Math.floor(frameSize));
+  let size = 64;
+  while (size * 2 <= rawSize) size *= 2;
+  if (!n || !(sampleRate > 0)) return null;
+  const frameCount = Math.floor(n / size);
+  if (!frameCount) return null;
+  const rmsOf = (start: number) => {
+    let s = 0;
+    for (let i = start; i < start + size; i++) { const v = Number(samples[i]) || 0; s += v * v; }
+    return Math.sqrt(s / size);
+  };
+  const rmsList: number[] = [];
+  for (let f = 0; f < frameCount; f++) rmsList.push(rmsOf(f * size));
+  const sorted = [...rmsList].sort((a, b) => a - b);
+  const maxRms = sorted[sorted.length - 1] ?? 0;
+  // Noise floor from the quietest frames, but never above 60% of the loudest
+  // frame — a uniformly loud recording (every frame voiced) must still pass.
+  const noiseFloor = Math.max(0.005, Math.min(sorted[Math.floor(0.2 * (sorted.length - 1))] * 1.5, maxRms * 0.6));
+  let centroidSum = 0;
+  let zcrSum = 0;
+  let energySum = 0;
+  let voiced = 0;
+  const frame = new Float32Array(size);
+  for (let f = 0; f < frameCount; f++) {
+    if (rmsList[f] <= noiseFloor) continue;
+    const start = f * size;
+    for (let i = 0; i < size; i++) {
+      const v = Number(samples[start + i]) || 0;
+      frame[i] = v * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / (size - 1))); // Hann window
+    }
+    const mags = fftMagnitudes(frame);
+    centroidSum += spectralCentroidHz(mags, sampleRate, size);
+    energySum += highBandEnergyRatio(mags, sampleRate, 3000, size);
+    let signs = 0;
+    let prev = Number(samples[start]) || 0;
+    for (let i = 1; i < size; i++) {
+      const v = Number(samples[start + i]) || 0;
+      if ((prev < 0 && v >= 0) || (prev >= 0 && v < 0)) signs++;
+      prev = v;
+    }
+    zcrSum += signs / (size - 1);
+    voiced++;
+  }
+  if (!voiced) return null;
+  return {
+    centroid_hz: centroidSum / voiced,
+    zcr: zcrSum / voiced,
+    energy: energySum / voiced,
+    samples: voiced,
+  };
+}
+
+/**
+ * Best-effort voice signature for a recorded chunk via OfflineAudioContext.
+ * Returns null where decoding/audio is unavailable (tests, older browsers,
+ * undecodable formats) — classification simply runs without the voice signal.
+ */
+export async function analyzeAudioBlobVoice(blob: Blob): Promise<VoiceSignature | null> {
+  try {
+    const g = globalThis as unknown as { OfflineAudioContext?: typeof OfflineAudioContext; AudioContext?: typeof AudioContext };
+    const Ctor = g.OfflineAudioContext ?? g.AudioContext;
+    if (!Ctor || !blob || typeof blob.arrayBuffer !== "function") return null;
+    const buf = await blob.arrayBuffer();
+    if (!buf.byteLength) return null;
+    const ctx = new Ctor(1, 16000, 16000);
+    const audio = await ctx.decodeAudioData(buf.slice(0));
+    const channel = audio.getChannelData(0);
+    if (!channel?.length) return null;
+    return voiceSignatureFromSamples(channel, audio.sampleRate);
+  } catch {
+    return null;
+  }
+}
+
+/** Merge two voice signatures sample-weighted (a's samples dominate as it grows). */
+export function mergeVoiceSignatures(a: VoiceSignature | undefined | null, b: VoiceSignature | null | undefined): VoiceSignature | undefined {
+  const clean = (v: VoiceSignature | null | undefined): VoiceSignature | null => {
+    if (!v || !Number.isFinite(v.centroid_hz) || !Number.isFinite(v.zcr)) return null;
+    return {
+      centroid_hz: Math.max(0, v.centroid_hz),
+      zcr: Math.min(1, Math.max(0, v.zcr)),
+      energy: Number.isFinite(v.energy) ? Math.min(1, Math.max(0, v.energy)) : 0,
+      samples: Math.max(0, Math.floor(Number(v.samples) || 0)),
+    };
+  };
+  const x = clean(a);
+  const y = clean(b);
+  if (!x) return y ?? undefined;
+  if (!y) return x;
+  const total = x.samples + y.samples;
+  if (!total) return { centroid_hz: (x.centroid_hz + y.centroid_hz) / 2, zcr: (x.zcr + y.zcr) / 2, energy: (x.energy + y.energy) / 2, samples: 0 };
+  const w = (p: number, q: number) => (p * x.samples + q * y.samples) / total;
+  return { centroid_hz: w(x.centroid_hz, y.centroid_hz), zcr: w(x.zcr, y.zcr), energy: w(x.energy, y.energy), samples: total };
+}
+
+// ------------------------------------------------------------------ teacher/class learning + classifier
+
+export const MAX_TEACHER_PROFILES = 40;
+export const MAX_PROFILE_KEYWORDS = 60;
+export const AUTO_SEND_KEY = "class_notes_auto_send";
+export const PROFILES_KEY = "teacher_profiles";
+export const PENDING_SEND_KEY = "class_notes_pending_send";
+
+const CLASSIFY_STOPWORDS = new Set([
+  ...NODE_STOPWORDS,
+  "the", "and", "for", "with", "this", "that", "have", "will", "your", "you", "are", "was", "were",
+  "what", "when", "where", "which", "about", "there", "their", "them", "then", "than", "into",
+  "from", "like", "just", "also", "some", "more", "other", "over", "under", "after", "before",
+  "today", "class", "lecture", "going", "gonna", "right", "okay", "yeah", "thing", "things",
+  "mr", "mrs", "ms", "dr", "teacher", "professor", "said", "says", "tell", "told", "ask", "asked",
+  "know", "think", "want", "need", "make", "made", "take", "took", "get", "got", "one", "two",
+  "first", "second", "now", "then", "here", "there", "lets", "let", "us", "page", "chapter",
+]);
+
+/** Lowercased content tokens (length >= 3, stopwords stripped) for keyword learning/scoring. */
+export function tokenizeForKeywords(text: string): string[] {
+  const out: string[] = [];
+  for (const m of (text ?? "").toLowerCase().matchAll(/[a-z][a-z0-9'-]{2,}/g)) {
+    const tok = m[0].replace(/^'+|'+$/g, "");
+    if (tok.length >= 3 && !CLASSIFY_STOPWORDS.has(tok)) out.push(tok);
+  }
+  return out;
+}
+
+function finiteNonNeg(v: unknown): number {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function cleanVoice(v: unknown): VoiceSignature | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const r = v as Record<string, unknown>;
+  const centroid = Number(r.centroid_hz);
+  const zcr = Number(r.zcr);
+  if (!Number.isFinite(centroid) || centroid <= 0 || !Number.isFinite(zcr)) return undefined;
+  return {
+    centroid_hz: centroid,
+    zcr: Math.min(1, Math.max(0, zcr)),
+    energy: Number.isFinite(Number(r.energy)) ? Math.min(1, Math.max(0, Number(r.energy))) : 0,
+    samples: Math.max(0, Math.floor(finiteNonNeg(r.samples))),
+  };
+}
+
+/** Defensive parse/clamp of untrusted profiles (server, localStorage). Caps keywords at 60, histograms at 24/7. */
+export function normalizeTeacherClassProfiles(raw: unknown): TeacherClassProfile[] {
+  const list = Array.isArray(raw) ? raw
+    : raw && typeof raw === "object" && Array.isArray((raw as { profiles?: unknown }).profiles)
+      ? (raw as { profiles: unknown[] }).profiles : [];
+  const out: TeacherClassProfile[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    const r = (item ?? {}) as Record<string, unknown>;
+    const className = clampStr(r.class_name ?? r.className ?? r.class, 60);
+    if (!className) continue;
+    const key = `${className.toLowerCase()}|${clampStr(r.teacher, 60).toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const kwRaw = (r.keywords && typeof r.keywords === "object") ? r.keywords as Record<string, unknown> : {};
+    const keywords: Record<string, number> = {};
+    for (const [k, v] of Object.entries(kwRaw)) {
+      const tok = k.trim().toLowerCase().slice(0, 40);
+      const score = finiteNonNeg(v);
+      if (tok && score > 0) keywords[tok] = score;
+    }
+    const trimmedKw = Object.fromEntries(
+      Object.entries(keywords).sort((a, b) => b[1] - a[1]).slice(0, MAX_PROFILE_KEYWORDS),
+    );
+    const hoursRaw = Array.isArray(r.hours) ? r.hours : [];
+    const hours = Array.from({ length: 24 }, (_, i) => finiteNonNeg(hoursRaw[i]));
+    const weekdaysRaw = Array.isArray(r.weekdays) ? r.weekdays : [];
+    const weekdays = Array.from({ length: 7 }, (_, i) => finiteNonNeg(weekdaysRaw[i]));
+    const profile: TeacherClassProfile = {
+      class_name: className,
+      teacher: clampStr(r.teacher, 60) || undefined,
+      subject: clampStr(r.subject, 60) || undefined,
+      keywords: trimmedKw,
+      hours,
+      weekdays,
+      voice: cleanVoice(r.voice),
+      note_count: Math.max(0, Math.floor(finiteNonNeg(r.note_count ?? r.noteCount))),
+      confirmed_count: Math.max(0, Math.floor(finiteNonNeg(r.confirmed_count ?? r.confirmedCount))),
+      updated_at: clampStr(r.updated_at ?? r.updatedAt, 40) || "",
+    };
+    out.push(profile);
+    if (out.length >= MAX_TEACHER_PROFILES) break;
+  }
+  return out;
+}
+
+function profileMatchKey(className: string, teacher = ""): string {
+  return `${className.trim().toLowerCase()}|${teacher.trim().toLowerCase()}`;
+}
+
+/** Index by class name (lowercased) for schedule matching; first profile wins per class. */
+function profilesByClass(profiles: TeacherClassProfile[]): Map<string, TeacherClassProfile> {
+  const map = new Map<string, TeacherClassProfile>();
+  for (const p of profiles) {
+    const k = (p.class_name || "").trim().toLowerCase();
+    if (k && !map.has(k)) map.set(k, p);
+  }
+  return map;
+}
+
+function keywordCounts(text: string, nodes?: ClassNoteNode[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  const bump = (tok: string, w: number) => counts.set(tok, (counts.get(tok) ?? 0) + w);
+  for (const tok of tokenizeForKeywords(text)) bump(tok, 1);
+  for (const n of nodes ?? []) {
+    for (const tok of tokenizeForKeywords(`${n.label} ${n.detail ?? ""}`)) bump(tok, 2);
+  }
+  return counts;
+}
+
+function courseKeywordSet(ctx: CourseContext): Set<string> {
+  const parts = [
+    ctx.course, ctx.teacher ?? "", ctx.current_unit ?? "",
+    ...(ctx.modules ?? []), ...(ctx.announcements ?? []),
+    (ctx.syllabus ?? "").slice(0, 2000),
+  ];
+  return new Set(tokenizeForKeywords(parts.join(" ")));
+}
+
+function voiceDistance(a: VoiceSignature, b: VoiceSignature): number {
+  const dc = Math.abs(Math.log2(Math.max(1, a.centroid_hz) / Math.max(1, b.centroid_hz)));
+  const dz = Math.abs(a.zcr - b.zcr) * 4;
+  return Math.hypot(dc, dz);
+}
+
+export interface ClassCandidate {
+  className: string;
+  teacher: string;
+  score: number;
+}
+
+export interface ClassificationResult {
+  className: string;
+  teacher: string;
+  confidence: number;
+  reasons: string[];
+  candidates: ClassCandidate[];
+}
+
+export interface ClassifyOpts {
+  text: string;
+  voice?: VoiceSignature | null;
+  when?: Date;
+  profiles: TeacherClassProfile[];
+  nodes?: ClassNoteNode[];
+  courseContexts?: CourseContext[];
+  classes?: string[];
+  events?: CalEvent[];
+}
+
+/**
+ * Classify a transcript chunk to a teacher/class. Signals: learned keyword
+ * scores + teacher-name mentions + course-context overlap, hour/weekday
+ * histograms + calendar-event matching, and normalized voice distance.
+ * Weights renormalize over available signals; confidence is capped by the
+ * amount of evidence seen so far (a profile with one note can't claim 0.99),
+ * so confidence grows steadily instead of overfitting a single chunk.
+ */
+export function classifyTeacherClass(opts: ClassifyOpts): ClassificationResult {
+  const text = opts.text ?? "";
+  const when = opts.when ?? new Date();
+  const hour = when.getHours();
+  const weekday = (when.getDay() + 6) % 7; // Mon=0 .. Sun=6
+  const profiles = normalizeTeacherClassProfiles(opts.profiles ?? []);
+  const byClass = profilesByClass(profiles);
+  const counts = keywordCounts(text, opts.nodes);
+  const lowerText = text.toLowerCase();
+  const contexts = opts.courseContexts ?? [];
+  const ctxByCourse = new Map<string, CourseContext>();
+  for (const c of contexts) {
+    const k = (c.course || "").trim().toLowerCase();
+    if (k && !ctxByCourse.has(k)) ctxByCourse.set(k, c);
+  }
+  const ctxKeywords = new Map<string, Set<string>>();
+  for (const c of contexts) {
+    const k = (c.course || "").trim().toLowerCase();
+    if (k) ctxKeywords.set(k, courseKeywordSet(c));
+  }
+
+  // Candidate universe: learned profiles first, then calendar/context/class names.
+  const universe = new Map<string, { className: string; teacher: string }>();
+  const addCandidate = (className: string, teacher = "") => {
+    const cn = (className || "").trim();
+    if (!cn) return;
+    const k = profileMatchKey(cn, teacher);
+    if (!universe.has(k)) universe.set(k, { className: cn, teacher: teacher.trim() });
+  };
+  for (const p of profiles) addCandidate(p.class_name, p.teacher ?? "");
+  for (const c of opts.classes ?? []) addCandidate(c);
+  for (const c of contexts) addCandidate(c.course, c.teacher ?? "");
+  const whenMs = when.getTime();
+  for (const ev of opts.events ?? []) {
+    const start = Date.parse(ev.start);
+    const end = Date.parse(ev.end);
+    if (Number.isFinite(start) && Number.isFinite(end) && whenMs >= start && whenMs <= end) addCandidate(ev.title);
+  }
+
+  const scored: ClassCandidate[] = [];
+  const reasonsByKey = new Map<string, string[]>();
+
+  for (const cand of universe.values()) {
+    const key = profileMatchKey(cand.className, cand.teacher);
+    const profile = byClass.get(cand.className.trim().toLowerCase());
+    const ctx = ctxByCourse.get(cand.className.trim().toLowerCase());
+    const teacher = cand.teacher || profile?.teacher || ctx?.teacher || "";
+    const reasons: string[] = [];
+    let weighted = 0;
+    let weightTotal = 0;
+
+    // (b) lexical: learned keywords + node labels + teacher mention + course context.
+    let lex = 0;
+    let lexMax = 0;
+    if (profile) {
+      for (const [tok, score] of Object.entries(profile.keywords ?? {})) {
+        lexMax += score;
+        const hits = counts.get(tok) ?? 0;
+        if (hits) lex += score * Math.min(1, hits / 3);
+      }
+    }
+    if (lexMax > 0) lex /= lexMax;
+    let nodeScore = 0;
+    const classNodes = (opts.nodes ?? []).filter((n) => (n.class_name || "").toLowerCase() === cand.className.trim().toLowerCase());
+    if (classNodes.length) {
+      const hits = classNodes.filter((n) => lowerText.includes(n.label.toLowerCase())).length;
+      nodeScore = hits / classNodes.length;
+    }
+    let teacherScore = 0;
+    const teacherName = (teacher || profile?.teacher || ctx?.teacher || "").trim();
+    if (teacherName) {
+      const parts = teacherName.toLowerCase().split(/[^a-z]+/).filter((p) => p.length >= 3);
+      if (parts.length && parts.every((p) => lowerText.includes(p))) teacherScore = 1;
+      else if (parts.some((p) => lowerText.includes(p))) teacherScore = 0.5;
+    }
+    let ctxScore = 0;
+    const kwSet = ctxKeywords.get(cand.className.trim().toLowerCase());
+    if (kwSet && kwSet.size) {
+      let hits = 0;
+      for (const tok of counts.keys()) if (kwSet.has(tok)) hits++;
+      ctxScore = Math.min(1, hits / 8);
+    }
+    const lexParts: Array<[number, number]> = [];
+    if (profile && lexMax > 0) lexParts.push([0.55, lex]);
+    if (classNodes.length) lexParts.push([0.2, nodeScore]);
+    if (teacherName) lexParts.push([0.15, teacherScore]);
+    if (kwSet) lexParts.push([0.1, ctxScore]);
+    if (lexParts.length) {
+      const wSum = lexParts.reduce((s, [w]) => s + w, 0);
+      const lexScore = lexParts.reduce((s, [w, v]) => s + w * v, 0) / wSum;
+      weighted += 0.45 * lexScore;
+      weightTotal += 0.45;
+      if (lexScore >= 0.3) reasons.push(`vocabulary matches ${cand.className}`);
+      if (teacherScore >= 0.5) reasons.push(`mentions ${teacherName}`);
+      if (ctxScore >= 0.3) reasons.push(`matches ${cand.className} syllabus/unit`);
+    }
+
+    // (a) schedule: learned hour/weekday histograms + calendar events.
+    let sched = 0;
+    let schedAvail = false;
+    if (profile) {
+      const hTotal = (profile.hours ?? []).reduce((s, v) => s + v, 0);
+      const wTotal = (profile.weekdays ?? []).reduce((s, v) => s + v, 0);
+      if (hTotal > 0 || wTotal > 0) {
+        schedAvail = true;
+        const hShare = hTotal > 0 ? ((profile.hours ?? [])[hour] ?? 0) / hTotal : 0;
+        const wShare = wTotal > 0 ? ((profile.weekdays ?? [])[weekday] ?? 0) / wTotal : 0;
+        const parts: number[] = [];
+        if (hTotal > 0) parts.push(hShare * 4); // peak hour share ~0.25+ -> ~1
+        if (wTotal > 0) parts.push(wShare * 3);
+        sched = parts.length ? Math.min(1, parts.reduce((s, v) => s + v, 0) / parts.length) : 0;
+      }
+    }
+    let eventScore = 0;
+    for (const ev of opts.events ?? []) {
+      if (ev.title.trim().toLowerCase() !== cand.className.trim().toLowerCase()) continue;
+      const start = Date.parse(ev.start);
+      const end = Date.parse(ev.end);
+      if (Number.isFinite(start) && Number.isFinite(end) && whenMs >= start && whenMs <= end) eventScore = 1;
+    }
+    if (eventScore) schedAvail = true;
+    if (schedAvail) {
+      const schedScore = Math.max(sched, eventScore);
+      weighted += 0.25 * schedScore;
+      weightTotal += 0.25;
+      if (eventScore) reasons.push(`calendar has ${cand.className} now`);
+      else if (sched >= 0.5) reasons.push(`usually meets around this time`);
+    }
+
+    // (c) voice: normalized distance to the learned signature.
+    const obsVoice = cleanVoice(opts.voice ?? undefined);
+    if (obsVoice && profile?.voice) {
+      const d = voiceDistance(obsVoice, profile.voice);
+      const voiceScore = Math.max(0, 1 - d / 1.5);
+      weighted += 0.3 * voiceScore;
+      weightTotal += 0.3;
+      if (voiceScore >= 0.6) reasons.push(`voice sounds like ${teacher || cand.className}`);
+    }
+
+    const score = weightTotal > 0 ? weighted / weightTotal : 0;
+    scored.push({ className: cand.className, teacher, score });
+    reasonsByKey.set(key, reasons);
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.className.localeCompare(b.className));
+  const top = scored[0];
+  if (!top) return { className: "", teacher: "", confidence: 0, reasons: [], candidates: [] };
+  const evidence = profiles.reduce((s, p) => s + Math.max(1, p.note_count || 0), 0) + (opts.nodes?.length ?? 0);  const evidenceCap = Math.min(0.95, 0.35 + 0.6 * (1 - Math.exp(-evidence / 6)));
+  const confidence = Math.round(Math.min(1, Math.max(0, top.score)) * evidenceCap * 1000) / 1000;
+  return {
+    className: top.className,
+    teacher: top.teacher,
+    confidence,
+    reasons: reasonsByKey.get(profileMatchKey(top.className, top.teacher)) ?? [],
+    candidates: scored.slice(0, 5),
+  };
+}
+
+export interface ProfileUpdate {
+  className: string;
+  teacher?: string;
+  subject?: string;
+  text: string;
+  nodes?: ClassNoteNode[];
+  voice?: VoiceSignature | null;
+  when?: Date;
+  confirmed?: boolean;
+}
+
+/**
+ * Slowly adapt one profile: decayed keyword weights (top 60 kept), hour/weekday
+ * counts, and a conservative rolling voice mean (`1 / min(20, prevSamples+1)`),
+ * so profiles evolve gradually over weeks instead of chasing one chunk.
+ */
+export function updateTeacherClassProfile(
+  profiles: TeacherClassProfile[],
+  update: ProfileUpdate,
+): TeacherClassProfile[] {
+  const className = (update.className || "").trim().slice(0, 60);
+  if (!className) return normalizeTeacherClassProfiles(profiles ?? []);
+  const when = update.when ?? new Date();
+  const hour = when.getHours();
+  const weekday = (when.getDay() + 6) % 7;
+  const list = normalizeTeacherClassProfiles(profiles ?? []);
+  const teacher = (update.teacher ?? "").trim().slice(0, 60);
+  const idx = list.findIndex((p) =>
+    p.class_name.toLowerCase() === className.toLowerCase()
+    && (!teacher || !(p.teacher || "").trim() || (p.teacher || "").toLowerCase() === teacher.toLowerCase()));
+  const prev: TeacherClassProfile = idx >= 0 ? list[idx] : {
+    class_name: className,
+    teacher: teacher || undefined,
+    subject: (update.subject ?? "").trim().slice(0, 60) || undefined,
+    keywords: {},
+    hours: Array(24).fill(0),
+    weekdays: Array(7).fill(0),
+    note_count: 0,
+    confirmed_count: 0,
+    updated_at: "",
+  };
+
+  // Keywords: decay old weights slightly, add this chunk's terms, keep top 60.
+  const keywords: Record<string, number> = {};
+  for (const [k, v] of Object.entries(prev.keywords)) keywords[k] = v * 0.97;
+  const counts = keywordCounts(update.text ?? "", update.nodes);
+  for (const [tok, c] of counts) keywords[tok] = (keywords[tok] ?? 0) + Math.min(3, c) * 0.5;
+  if (teacher) {
+    for (const tok of tokenizeForKeywords(teacher)) keywords[tok] = (keywords[tok] ?? 0) + 1;
+  }
+  const topKeywords = Object.fromEntries(
+    Object.entries(keywords).filter(([, v]) => v >= 0.05).sort((a, b) => b[1] - a[1]).slice(0, MAX_PROFILE_KEYWORDS),
+  );
+
+  const hours = [...prev.hours];
+  hours[hour] = (hours[hour] ?? 0) + 1;
+  const weekdays = [...prev.weekdays];
+  weekdays[weekday] = (weekdays[weekday] ?? 0) + 1;
+
+  // Voice: conservative rolling mean (step shrinks as samples accumulate, capped at 1/20).
+  let voice = prev.voice;
+  const obs = cleanVoice(update.voice ?? undefined);
+  if (obs) {
+    if (!voice) {
+      voice = obs;
+    } else {
+      const step = 1 / Math.min(20, (voice.samples || 0) + 1);
+      voice = {
+        centroid_hz: voice.centroid_hz + step * (obs.centroid_hz - voice.centroid_hz),
+        zcr: voice.zcr + step * (obs.zcr - voice.zcr),
+        energy: voice.energy + step * (obs.energy - voice.energy),
+        samples: (voice.samples || 0) + Math.max(1, obs.samples || 1),
+      };
+    }
+  }
+
+  const next: TeacherClassProfile = {
+    class_name: prev.class_name || className,
+    teacher: teacher || prev.teacher,
+    subject: (update.subject ?? "").trim().slice(0, 60) || prev.subject,
+    keywords: topKeywords,
+    hours,
+    weekdays,
+    voice,
+    note_count: (prev.note_count || 0) + 1,
+    confirmed_count: (prev.confirmed_count || 0) + (update.confirmed ? 1 : 0),
+    updated_at: when.toISOString(),
+  };
+  const out = idx >= 0 ? [...list.slice(0, idx), next, ...list.slice(idx + 1)] : [next, ...list];
+  return out.slice(0, MAX_TEACHER_PROFILES);
+}
+
+/** Persisted profiles (localStorage), falling back to [] when storage is unavailable/corrupt. */
+export function loadTeacherProfiles(storage?: Pick<Storage, "getItem"> | null): TeacherClassProfile[] {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const raw = store?.getItem(PROFILES_KEY);
+    return raw ? normalizeTeacherClassProfiles(JSON.parse(raw)) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveTeacherProfiles(
+  profiles: TeacherClassProfile[],
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    store?.setItem(PROFILES_KEY, JSON.stringify(normalizeTeacherClassProfiles(profiles ?? [])));
+  } catch { /* quota / private mode: profiles are best-effort */ }
+}
+
+/** Auto-send toggle (ON by default, persisted). */
+export function loadAutoSendEnabled(storage?: Pick<Storage, "getItem"> | null): boolean {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    const raw = store?.getItem(AUTO_SEND_KEY);
+    return raw === null || raw === undefined ? true : raw !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function saveAutoSendEnabled(
+  enabled: boolean,
+  storage?: Pick<Storage, "setItem"> | null,
+): void {
+  try {
+    const store = storage ?? (typeof localStorage !== "undefined" ? localStorage : null);
+    store?.setItem(AUTO_SEND_KEY, enabled ? "1" : "0");
+  } catch { /* best-effort */ }
+}
+
+// ------------------------------------------------------------------ end-of-class cloud pipeline
+
+export interface PendingClassNotePayload {
+  class: string;
+  teacher?: string;
+  classification_confidence?: number;
+  auto_sent: true;
+  summary?: string;
+  nodes?: ClassNoteNode[];
+  teacher_profile?: TeacherClassProfile;
+  text: string;
+  seconds?: number;
+  folder_id?: string;
+  queued_at: string;
+  /** Retry attempts already made against this payload (capped so poison payloads are discarded). */
+  attempts?: number;
+  /** Client-generated idempotency key so a retry after a lost response doesn't double-post. */
+  client_id?: string;
+}
+
+export const MAX_PENDING_SEND_ATTEMPTS = 5;
+const MAX_PENDING_PAYLOADS = 5;
+
+export interface EndOfClassInput {
+  text: string;
+  className?: string;
+  teacher?: string;
+  confirmedClass?: boolean;
+  voice?: VoiceSignature | null;
+  when?: Date;
+  profiles?: TeacherClassProfile[];
+  nodes?: ClassNoteNode[];
+  courseContexts?: CourseContext[];
+  classes?: string[];
+  events?: CalEvent[];
+  seconds?: number;
+  folderId?: string;
+  model?: string;
+  /** Idempotency key (generated when omitted); a retry with the same key reuses the queued payload. */
+  clientId?: string;
+  apiFn?: ApiFn;
+  onDistillTranscript?: (transcript: string, opts: { model: string; className: string }) => Promise<string | { markdown: string; concepts?: string[] }>;
+  onProfilesChanged?: (profiles: TeacherClassProfile[]) => void;
+  onNodesChanged?: (nodes: ClassNoteNode[]) => void;
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null;
+}
+
+export interface EndOfClassResult {
+  ok: boolean;
+  payload: PendingClassNotePayload;
+  classification: ClassificationResult;
+  profiles: TeacherClassProfile[];
+  nodes: ClassNoteNode[];
+  summary: string;
+  distilled: boolean;
+  queued: boolean;
+  error?: string;
+}
+
+/** Offline Markdown summary (used when the free cloud model is unreachable). */
+export function buildOfflineSummary(text: string, nodes: ClassNoteNode[], className = ""): string {
+  const clean = (text ?? "").trim();
+  const head = className.trim() ? `# ${className.trim()} — class notes` : "# Class notes";
+  const firstSentences = clean
+    ? clean.split(/(?<=[.!?])\s+/).slice(0, 3).join(" ").trim()
+    : "";
+  const lines = [head, "", "## Summary", "", firstSentences || "(No transcript captured.)", ""];
+  let top = sortNodes(normalizeClassNoteNodes(nodes)).slice(0, 12);
+  if (!top.length && clean) {
+    // No nodes yet: surface the most frequent content tokens as concepts.
+    const freq = new Map<string, number>();
+    for (const tok of tokenizeForKeywords(clean)) freq.set(tok, (freq.get(tok) ?? 0) + 1);
+    top = [...freq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 12)
+      .map(([label]) => ({ id: nodeIdFor(label, className), class_name: className, label, source: "transcript" as const }));
+  }
+  if (top.length) {
+    lines.push("## Key Concepts", "");
+    for (const n of top) lines.push(`- **${n.label}**${n.detail ? ` — ${n.detail}` : ""}`);
+    lines.push("");
+  }
+  lines.push("## Action Items / Homework", "", "(Offline summary — check the transcript for assignments.)", "");
+  return lines.join("\n");
+}
+
+type PendingStorage = Pick<Storage, "getItem" | "setItem" | "removeItem">;
+
+function pendingStore(storage?: PendingStorage | Pick<Storage, "getItem"> | Pick<Storage, "setItem" | "removeItem"> | null) {
+  return (storage ?? (typeof localStorage !== "undefined" ? localStorage : null)) as PendingStorage | null;
+}
+
+function parsePendingPayload(r: Record<string, unknown>): PendingClassNotePayload | null {
+  if (typeof r.text !== "string" || !r.text.trim()) return null;
+  return {
+    class: clampStr(r.class, 60),
+    teacher: clampStr(r.teacher, 60) || undefined,
+    classification_confidence: Number.isFinite(Number(r.classification_confidence)) ? Number(r.classification_confidence) : undefined,
+    auto_sent: true,
+    summary: typeof r.summary === "string" ? r.summary : undefined,
+    nodes: normalizeClassNoteNodes(r.nodes ?? []),
+    teacher_profile: normalizeTeacherClassProfiles(r.teacher_profile ? [r.teacher_profile] : [])[0],
+    text: r.text,
+    seconds: finiteNonNeg(r.seconds) || undefined,
+    folder_id: clampStr(r.folder_id, 128) || undefined,
+    queued_at: clampStr(r.queued_at, 40) || new Date().toISOString(),
+    attempts: Math.max(0, Math.floor(finiteNonNeg(r.attempts))),
+    client_id: clampStr(r.client_id, 80) || undefined,
+  };
+}
+
+/** All queued unsent payloads (oldest first); tolerates the legacy single-object shape. */
+export function loadPendingClassNotes(
+  storage?: Pick<Storage, "getItem"> | null,
+): PendingClassNotePayload[] {
+  try {
+    const raw = pendingStore(storage)?.getItem(PENDING_SEND_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+    const out: PendingClassNotePayload[] = [];
+    for (const item of list) {
+      const p = item && typeof item === "object" ? parsePendingPayload(item as Record<string, unknown>) : null;
+      if (p) out.push(p);
+    }
+    return out.slice(0, MAX_PENDING_PAYLOADS);
+  } catch {
+    return [];
+  }
+}
+
+/** Oldest queued payload, or null (back-compat single-payload accessor). */
+export function loadPendingClassNote(
+  storage?: Pick<Storage, "getItem"> | null,
+): PendingClassNotePayload | null {
+  return loadPendingClassNotes(storage)[0] ?? null;
+}
+
+function writePendingClassNotes(
+  list: PendingClassNotePayload[],
+  storage?: Pick<Storage, "setItem" | "removeItem"> | null,
+): void {
+  const store = pendingStore(storage);
+  if (!store) return;
+  try {
+    if (!list.length) store.removeItem(PENDING_SEND_KEY);
+    else store.setItem(PENDING_SEND_KEY, JSON.stringify(list.slice(0, MAX_PENDING_PAYLOADS)));
+  } catch { /* best-effort: the transcript draft still survives */ }
+}
+
+/** Queue an unsent end-of-class payload (appended; replaces same client_id; oldest dropped past the cap). */
+export function queuePendingClassNote(
+  payload: PendingClassNotePayload,
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+): void {
+  const list = loadPendingClassNotes(storage).filter((p) =>
+    !(payload.client_id && p.client_id === payload.client_id));
+  list.push(payload);
+  writePendingClassNotes(list.slice(-MAX_PENDING_PAYLOADS), storage);
+}
+
+export function clearPendingClassNote(storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null): void {
+  writePendingClassNotes([], storage);
+}
+
+/** Drop one queued payload (by client_id, or the oldest when omitted). */
+export function discardPendingClassNote(
+  clientId?: string,
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+): void {
+  const list = loadPendingClassNotes(storage);
+  const idx = clientId ? list.findIndex((p) => p.client_id === clientId) : 0;
+  if (idx < 0) return;
+  list.splice(idx, 1);
+  writePendingClassNotes(list, storage);
+}
+
+/**
+ * POST every queued payload; each success (or same client_id already sent)
+ * clears its slot. Payloads that exhaust MAX_PENDING_SEND_ATTEMPTS are
+ * discarded so a poison payload can't retry forever. Returns how many sent.
+ */
+export async function retryPendingClassNotes(
+  apiFn: ApiFn = api,
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+): Promise<number> {
+  let sent = 0;
+  for (const payload of loadPendingClassNotes(storage)) {
+    try {
+      await apiFn("/api/class-notes", payload);
+      discardPendingClassNote(payload.client_id, storage);
+      sent++;
+    } catch {
+      const attempts = (payload.attempts ?? 0) + 1;
+      if (attempts >= MAX_PENDING_SEND_ATTEMPTS) {
+        discardPendingClassNote(payload.client_id, storage);
+      } else {
+        const list = loadPendingClassNotes(storage).map((p) =>
+          (payload.client_id && p.client_id === payload.client_id) || (!payload.client_id && p === payload)
+            ? { ...p, attempts }
+            : p);
+        writePendingClassNotes(list, storage);
+      }
+    }
+  }
+  return sent;
+}
+
+/** POST the oldest queued payload; clears it on success. */
+export async function retryPendingClassNote(
+  apiFn: ApiFn = api,
+  storage?: Pick<Storage, "getItem" | "setItem" | "removeItem"> | null,
+): Promise<boolean> {
+  const payload = loadPendingClassNote(storage);
+  if (!payload) return false;
+  try {
+    await apiFn("/api/class-notes", payload);
+  } catch {
+    const attempts = (payload.attempts ?? 0) + 1;
+    if (attempts >= MAX_PENDING_SEND_ATTEMPTS) discardPendingClassNote(payload.client_id, storage);
+    else {
+      const list = loadPendingClassNotes(storage).map((p, i) => (i === 0 ? { ...p, attempts } : p));
+      writePendingClassNotes(list, storage);
+    }
+    throw new Error(`Couldn't send the queued class notes (attempt ${attempts} of ${MAX_PENDING_SEND_ATTEMPTS}).`);
+  }
+  discardPendingClassNote(payload.client_id, storage);
+  return true;
+}
+
+/**
+ * End-of-class pipeline: classify (when the class is blank), distill with the
+ * free cloud model (offline node summary on failure), learn into profiles +
+ * nodes, then POST /api/class-notes with auto_sent. On cloud failure the
+ * payload is queued in localStorage for one-click retry — never lost.
+ */
+export async function finishClassAndSendToCloud(input: EndOfClassInput): Promise<EndOfClassResult> {
+  const apiFn = input.apiFn ?? api;
+  const storage = input.storage ?? null;
+  const when = input.when ?? new Date();
+  const text = (input.text ?? "").trim();
+  const profiles = normalizeTeacherClassProfiles(input.profiles ?? []);
+  const nodes = normalizeClassNoteNodes(input.nodes ?? []);
+
+  let className = (input.className ?? "").trim();
+  let teacher = (input.teacher ?? "").trim();
+  let classification: ClassificationResult;
+  if (className) {
+    const match = profiles.find((p) => p.class_name.toLowerCase() === className.toLowerCase());
+    classification = {
+      className,
+      teacher: teacher || match?.teacher || "",
+      confidence: match ? Math.min(0.95, 0.4 + 0.1 * Math.min(5, match.note_count || 0)) : 0.5,
+      reasons: match ? ["class already set"] : [],
+      candidates: [{ className, teacher: teacher || match?.teacher || "", score: 1 }],
+    };
+    if (!teacher && match?.teacher) teacher = match.teacher;
+  } else {
+    classification = classifyTeacherClass({
+      text, voice: input.voice ?? null, when, profiles, nodes,
+      courseContexts: input.courseContexts ?? [], classes: input.classes ?? [], events: input.events ?? [],
+    });
+    className = classification.className;
+    teacher = classification.teacher;
+  }
+
+  let summary = "";
+  let distilled = false;
+  let distillNodes: ClassNoteNode[] = [];
+  if (text) {
+    try {
+      const result = input.onDistillTranscript
+        ? await input.onDistillTranscript(text, { model: input.model ?? "", className })
+        : await distillTranscriptWithModel(text, input.model ?? "", className, apiFn);
+      summary = (typeof result === "string" ? result : result.markdown).trim();
+      distilled = summary.length > 0;
+      distillNodes = typeof result === "string"
+        ? nodesFromMarkdown(summary, className)
+        : (nodesFromDistill(result, className).length ? nodesFromDistill(result, className) : nodesFromMarkdown(summary, className));
+    } catch {
+      summary = "";
+      distilled = false;
+    }
+  }
+  if (!summary) summary = buildOfflineSummary(text, nodes, className);
+
+  const mergedNodes = mergeClassNoteNodes(nodes, distillNodes.length ? distillNodes : extractNodesFromText(text, nodes, className, when.toISOString()));
+  if (!distilled) summary = buildOfflineSummary(text, mergedNodes, className);
+  const learned = className
+    ? updateTeacherClassProfile(profiles, {
+        className, teacher: teacher || undefined, text, nodes: mergedNodes,
+        voice: input.voice ?? null, when, confirmed: input.confirmedClass === true,
+      })
+    : profiles;
+  const teacherProfile = className
+    ? learned.find((p) => p.class_name.toLowerCase() === className.toLowerCase())
+    : undefined;
+
+  const payload: PendingClassNotePayload = {
+    class: className,
+    ...(teacher ? { teacher } : {}),
+    classification_confidence: classification.confidence,
+    auto_sent: true,
+    ...(summary ? { summary } : {}),
+    ...(mergedNodes.length ? { nodes: mergedNodes } : {}),
+    ...(teacherProfile ? { teacher_profile: teacherProfile } : {}),
+    text,
+    ...(input.seconds && input.seconds > 0 ? { seconds: Math.round(input.seconds) } : {}),
+    ...(input.folderId ? { folder_id: input.folderId } : {}),
+    queued_at: when.toISOString(),
+    client_id: input.clientId || `cn-${when.getTime()}-${Math.random().toString(36).slice(2, 10)}`,
+  };
+
+  try { input.onNodesChanged?.(mergedNodes); } catch { /* best-effort */ }
+  try { input.onProfilesChanged?.(learned); } catch { /* best-effort */ }
+  saveTeacherProfiles(learned, storage);
+
+  try {
+    await apiFn("/api/class-notes", payload);
+    discardPendingClassNote(payload.client_id, storage);
+    return { ok: true, payload, classification, profiles: learned, nodes: mergedNodes, summary, distilled, queued: false };
+  } catch (e) {
+    queuePendingClassNote(payload, storage);
+    return {
+      ok: false, payload, classification, profiles: learned, nodes: mergedNodes, summary, distilled,
+      queued: true, error: (e as Error).message,
+    };
+  }
+}
 
 /** Live mic level via AudioContext + AnalyserNode; silently inert where unsupported (tests, old browsers). */
 export class AudioLevelMeter {
@@ -514,6 +1497,7 @@ export class AudioLevelMeter {
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
   private generation = 0;
+  private voiceFrames: VoiceSignature[] = [];
 
   async attach(stream: MediaStream): Promise<boolean> {
     if (typeof window === "undefined") return false;
@@ -552,6 +1536,34 @@ export class AudioLevelMeter {
     return audioLevelFromBytes(data);
   }
 
+  /**
+   * One live voice sample from the analyser (spectral centroid + ZCR over a
+   * voiced frame). Returns null when detached, silent, or unsupported.
+   * Samples accumulate internally; call `voiceSignature()` for the average.
+   */
+  sampleVoice(): VoiceSignature | null {
+    if (!this.analyser || !this.ctx) return null;
+    try {
+      const time = new Float32Array(this.analyser.fftSize);
+      this.analyser.getFloatTimeDomainData(time);
+      const sig = voiceSignatureFromSamples(time, this.ctx.sampleRate, this.analyser.fftSize);
+      if (sig) {
+        this.voiceFrames.push(sig);
+        if (this.voiceFrames.length > 60) this.voiceFrames.shift();
+      }
+      return sig;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Average of the live voice samples gathered so far this session. */
+  voiceSignature(): VoiceSignature | null {
+    let acc: VoiceSignature | undefined;
+    for (const f of this.voiceFrames) acc = mergeVoiceSignatures(acc, f);
+    return acc ?? null;
+  }
+
   start(onLevel: (level: number) => void): void {
     this.stopLoop();
     if (!this.analyser) return;
@@ -559,6 +1571,7 @@ export class AudioLevelMeter {
     const tick = () => {
       if (!this.running) return;
       onLevel(this.level());
+      this.sampleVoice();
       if (typeof requestAnimationFrame !== "undefined") this.raf = requestAnimationFrame(tick);
     };
     if (typeof requestAnimationFrame !== "undefined") this.raf = requestAnimationFrame(tick);
@@ -575,6 +1588,7 @@ export class AudioLevelMeter {
 
   stop(): void {
     this.generation++;
+    this.voiceFrames = [];
     this.stopLoop();
     try { this.source?.disconnect(); } catch { /* already gone */ }
     this.source = null;
@@ -615,6 +1629,7 @@ export class Dictation {
     };
     rec.onerror = (e) => {
       if (e.error === "no-speech" || e.error === "aborted") return; // onend restarts
+      if (!this.on) return; // already stopped cleanly; ignore trailing events
       this.on = false; this.starting = false;
       this.onStop(e.error === "not-allowed" ? "Microphone permission was denied." : `Voice error: ${e.error}`);
     };
@@ -639,6 +1654,7 @@ export class ChunkRecorder {
   private rec: MediaRecorder | null = null;
   private on = false;
   private starting = false;
+  private generation = 0;
   private timer = 0;
   constructor(
     private onChunk: (b: Blob) => void,
@@ -654,11 +1670,23 @@ export class ChunkRecorder {
   async start(): Promise<void> {
     if (this.on || this.starting) return;
     this.starting = true;
-    try { this.stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
-    catch { this.starting = false; this.onStop("Microphone permission was denied."); return; }
+    const gen = ++this.generation;
+    let stream: MediaStream;
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: true }); }
+    catch {
+      if (gen === this.generation) { this.starting = false; this.onStop("Microphone permission was denied."); }
+      return;
+    }
+    // stop() (or a newer start) during the permission prompt cancels this start:
+    // release the mic immediately instead of orphaning a live recorder.
+    if (gen !== this.generation) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
     this.starting = false;
+    this.stream = stream;
     this.on = true;
-    this.onStream?.(this.stream);
+    this.onStream?.(stream);
     this.next();
   }
 
@@ -679,9 +1707,26 @@ export class ChunkRecorder {
     this.timer = window.setTimeout(() => r.state === "recording" && r.stop(), this.chunkMs);
   }
 
-  stop(): void { this.on = false; this.starting = false; clearTimeout(this.timer); if (this.rec?.state === "recording") this.rec.stop(); }
+  stop(): void {
+    this.generation++; // cancels any in-flight start() still awaiting getUserMedia
+    this.on = false;
+    this.starting = false;
+    clearTimeout(this.timer);
+    if (this.rec?.state === "recording") this.rec.stop();
+  }
   get listening(): boolean { return this.on; }
   get isStarting(): boolean { return this.starting; }
+}
+
+/** POST with an abort timeout so a stalled relay can't wedge the chunk drain forever. */
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 90_000): Promise<Response> {
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  try {
+    return await fetch(url, ctrl ? { ...init, signal: ctrl.signal } : init);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function transcribeAudioBlob(b: Blob, prompt: string): Promise<string> {
@@ -692,7 +1737,7 @@ export async function transcribeAudioBlob(b: Blob, prompt: string): Promise<stri
   fd.append("file", b, name);
   fd.append("prompt", prompt);
   const t = typeof localStorage !== "undefined" ? localStorage.getItem("relay_token") : null;
-  const r = await fetch("/api/class-notes/transcribe", { method: "POST", body: fd, headers: t ? { "X-Relay-Token": t } : {} });
+  const r = await fetchWithTimeout("/api/class-notes/transcribe", { method: "POST", body: fd, headers: t ? { "X-Relay-Token": t } : {} });
   const j = await r.json().catch(() => ({})) as { text?: string; error?: string };
   if (!r.ok) throw new Error(j.error ?? `transcriber ${r.status}`);
   return j.text ?? "";
@@ -715,7 +1760,7 @@ export async function uploadClassAudioBlob(
   fd.append("class", className || "Class");
   if (folderId) fd.append("folder_id", folderId);
   const t = typeof localStorage !== "undefined" ? localStorage.getItem("relay_token") : null;
-  const r = await fetch("/api/class-notes/audio", { method: "POST", body: fd, headers: t ? { "X-Relay-Token": t } : {} });
+  const r = await fetchWithTimeout("/api/class-notes/audio", { method: "POST", body: fd, headers: t ? { "X-Relay-Token": t } : {} });
   const j = await r.json().catch(() => ({})) as { name?: string; url?: string; error?: string };
   if (!r.ok) throw new Error(j.error ?? `audio upload ${r.status}`);
   return { name: j.name ?? name, url: j.url ?? "" };
@@ -733,6 +1778,14 @@ export interface ClassNotesDeps {
   initialNodes?: ClassNoteNode[];
   /** Persist merged session nodes back into shared State (wired in main.ts via store.update). */
   onNodesChanged?: (nodes: ClassNoteNode[]) => void;
+  /** Learned teacher/class profiles (wired in main.ts from State.teacher_profiles); merged with localStorage/server profiles. */
+  initialProfiles?: TeacherClassProfile[];
+  /** Persist learned profiles back into shared State (wired in main.ts via store.update). */
+  onProfilesChanged?: (profiles: TeacherClassProfile[]) => void;
+  /** Syllabus/teacher/unit snapshots per course (wired in main.ts from State.course_contexts) for classification. */
+  initialCourseContexts?: CourseContext[];
+  /** Calendar events used for schedule matching in classification (wired in main.ts). */
+  initialEvents?: CalEvent[];
 }
 
 export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): Promise<void> {
@@ -754,7 +1807,15 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   }) as HTMLTextAreaElement;
   text.value = typeof localStorage !== "undefined" ? localStorage.getItem(DRAFT) ?? "" : "";
   const live = h("p", { class: "muted small class-notes-live", "aria-live": "polite" });
-  const keep = () => { if (typeof localStorage !== "undefined") localStorage.setItem(DRAFT, text.value); };
+  const keep = () => {
+    if (typeof localStorage !== "undefined") localStorage.setItem(DRAFT, text.value);
+    // Editing after a successful finish starts a fresh send (new client_id).
+    if (finishDoneForText && finishDoneForText !== text.value) {
+      finishDoneForText = "";
+      finishClientId = "";
+      finishBtn.disabled = false;
+    }
+  };
   text.addEventListener("input", keep);
 
   // Concept nodes: seeded from graph priming + server-persisted nodes + local draft, then
@@ -796,6 +1857,64 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   cls.addEventListener("change", renderNodes);
   renderNodes();
 
+  // Learned teacher/class profiles + syllabus contexts (seeded from deps, server status, localStorage).
+  let sessionProfiles: TeacherClassProfile[] = normalizeTeacherClassProfiles([
+    ...loadTeacherProfiles(),
+    ...(deps?.initialProfiles ?? []),
+    ...(status?.teacherProfiles ?? []),
+  ]);
+  const courseContexts: CourseContext[] = deps?.initialCourseContexts ?? status?.courseContexts ?? [];
+  const calEvents: CalEvent[] = deps?.initialEvents ?? [];
+  let autoSendOn = loadAutoSendEnabled();
+  let finishing = false;
+  let sending = false;
+  let finishClientId = "";
+  let finishDoneForText = "";
+  let sheetClosed = false;
+  let autoSuppressed = false;
+  let capturedVoice: VoiceSignature | null = null;
+  let finishClass: () => Promise<void> = async () => undefined;
+  let prediction: ClassificationResult | null = null;
+  let predictionConfirmed = false;
+
+  const teacherInput = h("input", {
+    class: "class-notes-teacher-input",
+    placeholder: "Teacher (optional)",
+    "aria-label": "Teacher name",
+  }) as HTMLInputElement;
+  const predictChip = h("div", { class: "class-notes-predict muted small", hidden: true }) as HTMLDivElement;
+  const predictConfirmBtn = h("button", { type: "button", class: "btn sm class-notes-predict-confirm-btn" }, "Confirm") as HTMLButtonElement;
+  const predictSwitchBtn = h("button", { type: "button", class: "btn sm class-notes-predict-switch-btn" }, "Switch") as HTMLButtonElement;
+  const renderPrediction = () => {
+    if (!prediction?.className) { predictChip.hidden = true; predictChip.replaceChildren(); return; }
+    const label = prediction.teacher ? `${prediction.className} — ${prediction.teacher}` : prediction.className;
+    predictChip.hidden = false;
+    predictChip.replaceChildren(
+      h("span", { class: "class-notes-predict-text" },
+        `Looks like ${label} (${Math.round(prediction.confidence * 100)}%)${prediction.reasons.length ? ` — ${prediction.reasons.join("; ")}` : ""}`),
+      " ", predictConfirmBtn, " ", predictSwitchBtn);
+  };
+  predictConfirmBtn.onclick = () => {
+    if (!prediction?.className) return;
+    predictionConfirmed = true;
+    sessionProfiles = updateTeacherClassProfile(sessionProfiles, {
+      className: prediction.className, teacher: prediction.teacher || undefined,
+      text: text.value, nodes: sessionNodes, voice: capturedVoice, confirmed: true,
+    });
+    saveTeacherProfiles(sessionProfiles);
+    try { deps?.onProfilesChanged?.(sessionProfiles); } catch { /* best-effort */ }
+    toast(`Confirmed ${prediction.className} — profile updated.`, "ok");
+  };
+  predictSwitchBtn.onclick = () => {
+    if (!prediction || prediction.candidates.length < 2) { cls.focus(); return; }
+    const idx = prediction.candidates.findIndex((c) => c.className.toLowerCase() === cls.value.trim().toLowerCase());
+    const next = prediction.candidates[(idx + 1) % prediction.candidates.length];
+    cls.value = next.className;
+    if (next.teacher && !teacherInput.value.trim()) teacherInput.value = next.teacher;
+    predictionConfirmed = false;
+    renderNodes();
+  };
+
   // Recording controls: Start/Pause, chunk length, elapsed timer, live level bar.
   const startBtn = h("button", { type: "button", class: "btn primary class-notes-start-btn" }, "Start") as HTMLButtonElement;
   const chunkSelect = h("select", { class: "class-notes-chunk-select", "aria-label": "Transcription chunk length" },
@@ -836,25 +1955,35 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     keep(); text.scrollTop = text.scrollHeight;
   };
   const stopped = (err?: string) => {
+    if (sheetClosed) return;
+    if (err) stoppedError = err;
     startBtn.textContent = "Start";
     startBtn.disabled = false;
     startBtn.classList.add("primary");
     stopTimer();
+    const voice = levelMeter.voiceSignature();
+    if (voice) capturedVoice = voice;
     levelMeter.stop();
     meterFill.style.width = "0%";
     chunkSelect.disabled = false;
     if (!pending.length) live.textContent = "";
-    if (err) toast(err, "warn");
+    if (stoppedError) toast(stoppedError, "warn");
+    // End-of-class auto-send: when recording stops with captured text and the
+    // toggle is ON, run the finish pipeline once (guarded against re-entry).
+    // A latched error (Dictation onerror followed by onend) suppresses it.
+    if (!stoppedError && autoSendOn && !autoSuppressed && !sheetClosed && text.value.trim()) {
+      void finishClass();
+    }
   };
   // Pieces wait here until the relay answers; retry a chunk up to 3 times, then drop it (poison chunk) so Save never deadlocks.
   const pending: Array<{ blob: Blob; attempts: number }> = [];
   const recordedChunks: Blob[] = [];
-  let busy = false;
+  let stoppedError = "";
+  let drainPromise: Promise<void> | null = null;
   const MAX_CHUNK_ATTEMPTS = 3;
-  const drain = async () => {
-    if (busy) return;
-    busy = true;
-    try {
+  const drain = (): Promise<void> => {
+    if (drainPromise) return drainPromise;
+    drainPromise = (async () => {
       while (pending.length) {
         live.textContent = `Transcribing ${pending.length} piece${pending.length > 1 ? "s" : ""}…`;
         const head = pending[0];
@@ -878,10 +2007,9 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
           break;
         }
       }
-    } finally {
-      busy = false;
-      if (!pending.length) live.textContent = dict.listening ? `Listening… text arrives every ${chunkLabel(normalizeChunkMs(chunkSelect.value))}.` : "";
-    }
+    })();
+    void drainPromise.finally(() => { drainPromise = null; });
+    return drainPromise;
   };
   const recorder = relay
     ? new ChunkRecorder((b) => { pending.push({ blob: b, attempts: 0 }); void drain(); }, stopped, DEFAULT_CHUNK_MS, (stream) => {
@@ -895,9 +2023,12 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   chunkSelect.onchange = () => { recorder?.setChunkMs(normalizeChunkMs(chunkSelect.value)); };
 
   startBtn.onclick = async () => {
-    if (dict.listening) { dict.stop(); return; }
+    if (dict.listening) { autoSuppressed = true; dict.stop(); return; }
+    autoSuppressed = false;
+    stoppedError = "";
     if (dict.isStarting || startBtn.disabled) return;
-    if (!startedAt) elapsedBaseMs = 0;
+    // NOTE: elapsedBaseMs is NOT reset here — Pause folds elapsed into it and
+    // Resume must continue from there (only a successful send resets the clock).
     startBtn.disabled = true;
     try { await dict.start(); } finally { startBtn.disabled = false; }
     if (dict.listening) {
@@ -966,6 +2097,10 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       if (s.nodes.length) {
         sessionNodes = mergeClassNoteNodes(sessionNodes, s.nodes);
         persistNodes();
+      }
+      if (s.teacherProfiles.length) {
+        sessionProfiles = normalizeTeacherClassProfiles([...sessionProfiles, ...s.teacherProfiles]);
+        saveTeacherProfiles(sessionProfiles);
       }
     } catch { /* older relay without history: keep what is on screen */ }
   };
@@ -1042,10 +2177,14 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   };
 
   saveBtn.onclick = async () => {
+    if (sending || finishing) { toast("A send is already in progress — wait for it to finish.", "warn"); return; }
+    sending = true;
+    autoSuppressed = true;
     dict.stop();
+    try {
     if (pending.length) {
       await drain();
-      // drain() drops chunks after 3 attempts; if still pending (busy/other), force-drop remaining so Save never deadlocks.
+      // drain() drops chunks after 3 attempts; force-drop any remainder so Save never deadlocks.
       if (pending.length) {
         const dropped = pending.length;
         pending.length = 0;
@@ -1059,8 +2198,11 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       if (typeof localStorage !== "undefined") localStorage.setItem(LAST_CLASS, cls.value.trim());
       const folderId = extractDriveFolderId(folderInput.value);
       const totalSeconds = Math.round((elapsedBaseMs + (startedAt ? Date.now() - startedAt : 0)) / 1000);
+      const teacherVal = teacherInput.value.trim();
       const r = await apiFn<{ name: string; url: string }>("/api/class-notes", {
         class: cls.value, text: text.value,
+        ...(teacherVal ? { teacher: teacherVal } : {}),
+        ...(prediction && !predictionConfirmed ? { classification_confidence: prediction.confidence } : {}),
         ...(distilled.value.trim() ? { summary: distilled.value.trim() } : {}),
         ...(sessionNodes.length ? { nodes: sessionNodes } : {}),
         ...(totalSeconds > 0 ? { seconds: totalSeconds } : {}),
@@ -1078,6 +2220,9 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
         });
       }
       recordedChunks.length = 0;
+      elapsedBaseMs = 0;
+      finishDoneForText = "";
+      finishClientId = "";
       if (typeof localStorage !== "undefined") localStorage.removeItem(DRAFT);
       text.value = "";
       toast(`Saved to Drive: ${r.name}${audioMsg}`, "ok");
@@ -1085,11 +2230,154 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       void refreshHistory();
     } catch (e) {
       toast(`Not saved (your notes are kept here): ${(e as Error).message}`, "warn");
-    } finally { saveBtn.disabled = false; saveBtn.textContent = "Save to Drive"; }
+    } finally { sending = false; saveBtn.disabled = false; saveBtn.textContent = "Save to Drive"; }
+    } catch (e) {
+      sending = false;
+      toast(`Not saved (your notes are kept here): ${(e as Error).message}`, "warn");
+    }
   };
+
+  // Auto cloud summary after each class + Finish button + queued retry.
+  const autoSendBox = h("input", {
+    type: "checkbox", class: "class-notes-auto-send", checked: autoSendOn,
+  }) as HTMLInputElement;
+  autoSendBox.onchange = () => {
+    autoSendOn = autoSendBox.checked;
+    saveAutoSendEnabled(autoSendOn);
+    toast(autoSendOn ? "After each class ends, notes will auto-summarize and send to the cloud." : "Auto-send after class is off.", "ok");
+  };
+  const finishBtn = h("button", { type: "button", class: "btn primary class-notes-finish-btn" }, "Finish class & send to cloud") as HTMLButtonElement;
+  const retryBtn = h("button", { type: "button", class: "btn sm class-notes-retry-btn", hidden: !loadPendingClassNote() }, "Retry unsent class notes") as HTMLButtonElement;
+  const discardBtn = h("button", { type: "button", class: "btn sm class-notes-discard-btn", hidden: !loadPendingClassNote() }, "Discard unsent") as HTMLButtonElement;
+  const refreshRetryBtn = () => {
+    const has = loadPendingClassNotes().length > 0;
+    retryBtn.hidden = !has;
+    discardBtn.hidden = !has;
+  };
+  retryBtn.onclick = async () => {
+    retryBtn.disabled = true;
+    try {
+      const sent = await retryPendingClassNotes(apiFn);
+      refreshRetryBtn();
+      const left = loadPendingClassNotes().length;
+      toast(sent ? `Sent ${sent} queued class note${sent > 1 ? "s" : ""}.` : "Nothing sent — still queued for later.", sent ? "ok" : "warn");
+      if (left) live.textContent = `${left} class note${left > 1 ? "s" : ""} still queued (auto-discarded after ${MAX_PENDING_SEND_ATTEMPTS} tries).`;
+    } catch (e) {
+      toast(`Still couldn't send: ${(e as Error).message}`, "warn");
+    } finally { retryBtn.disabled = false; }
+  };
+  discardBtn.onclick = () => {
+    clearPendingClassNote();
+    refreshRetryBtn();
+    toast("Discarded queued unsent class notes.", "warn");
+  };
+
+  finishClass = async () => {
+    if (finishing || sending || sheetClosed) return;
+    finishing = true;
+    sending = true;
+    finishBtn.disabled = true;
+    autoSuppressed = true;
+    try {
+      dict.stop();
+      // Await the in-flight drain to completion (drain() returns the running
+      // promise) so the tail chunk's text lands BEFORE the payload snapshot;
+      // only then force-drop anything still stuck after 3 attempts.
+      await drain();
+      if (pending.length) {
+        const dropped = pending.length;
+        pending.length = 0;
+        const msg = `Dropped ${dropped} recording piece(s) that couldn't be transcribed. Sending what transcribed successfully.`;
+        live.textContent = msg; toast(msg, "warn");
+      }
+      if (!text.value.trim()) { toast("Nothing to send yet — record or upload audio first.", "warn"); return; }
+      // Idempotency: same transcript text -> same client_id, so a re-click or a
+      // retry after a lost response reuses the queued payload instead of
+      // double-posting (the server dedupes on client_id when present).
+      if (finishDoneForText !== text.value) {
+        finishDoneForText = text.value;
+        finishClientId = `cn-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      }
+      // Classify when the class is blank (or refresh the prediction chip).
+      if (!cls.value.trim() || !prediction) {
+        prediction = classifyTeacherClass({
+          text: text.value, voice: capturedVoice, profiles: sessionProfiles,
+          nodes: sessionNodes, courseContexts, classes, events: calEvents,
+        });
+        predictionConfirmed = false;
+        if (prediction.className && !cls.value.trim()) {
+          cls.value = prediction.className;
+          if (prediction.teacher && !teacherInput.value.trim()) teacherInput.value = prediction.teacher;
+        }
+        renderPrediction();
+      }
+      const totalSeconds = Math.round((elapsedBaseMs + (startedAt ? Date.now() - startedAt : 0)) / 1000);
+      const result = await finishClassAndSendToCloud({
+        text: text.value,
+        className: cls.value.trim(),
+        teacher: teacherInput.value.trim() || undefined,
+        confirmedClass: predictionConfirmed,
+        voice: capturedVoice,
+        profiles: sessionProfiles,
+        nodes: sessionNodes,
+        courseContexts, classes, events: calEvents,
+        seconds: totalSeconds > 0 ? totalSeconds : undefined,
+        folderId: extractDriveFolderId(folderInput.value) || undefined,
+        model: modelSelect.value,
+        clientId: finishClientId || undefined,
+        apiFn,
+        onDistillTranscript: deps?.onDistillTranscript,
+        onProfilesChanged: (p) => { sessionProfiles = p; try { deps?.onProfilesChanged?.(p); } catch { /* best-effort */ } },
+        onNodesChanged: (n) => { sessionNodes = n; persistNodes(); },
+      });
+      sessionProfiles = result.profiles;
+      sessionNodes = result.nodes;
+      persistNodes();
+      distilled.value = result.summary;
+      addHwBtn.disabled = parseDistilledHomework(result.summary, cls.value.trim()).length === 0;
+      refreshRetryBtn();
+      if (result.ok) {
+        // Audio backup (same as Save) — the auto-send path must not skip it.
+        let audioMsg = "";
+        if (saveAudioBox.checked && recordedChunks.length) {
+          const audioBlob = recordedChunks.length === 1
+            ? recordedChunks[0]
+            : new Blob(recordedChunks, { type: recordedChunks[0].type || "audio/webm" });
+          await uploadClassAudioBlob(audioBlob, cls.value, extractDriveFolderId(folderInput.value)).then((au) => {
+            audioMsg = au.name ? ` + audio (${au.name})` : " + audio";
+          }).catch((err) => {
+            toast(`Notes sent, but audio upload failed: ${(err as Error).message}`, "warn");
+          });
+        }
+        recordedChunks.length = 0;
+        elapsedBaseMs = 0;
+        // Keep the transcript visible (it stays the draft until the user edits),
+        // but latch this exact text as sent so a re-click can't double-post.
+        finishBtn.disabled = true;
+        if (typeof localStorage !== "undefined") {
+          localStorage.removeItem(DRAFT);
+          localStorage.setItem(LAST_CLASS, cls.value.trim());
+        }
+        toast(`Class finished${result.distilled ? " and summarized" : " (offline summary)"} — sent to the cloud${audioMsg}.`, "ok");
+        void refreshHistory();
+      } else {
+        toast(`Couldn't reach the cloud (${result.error ?? "unknown error"}) — notes queued for one-click retry.`, "warn");
+      }
+    } catch (e) {
+      toast(`Couldn't finish the class: ${(e as Error).message}`, "warn");
+    } finally {
+      finishing = false;
+      sending = false;
+      if (!finishDoneForText || finishDoneForText !== text.value) finishBtn.disabled = false;
+      autoSuppressed = false;
+    }
+  };
+  finishBtn.onclick = () => { void finishClass(); };
 
   sheet("Class notes", h("div", { class: "stack" },
     h("label", null, "Class", cls), list,
+    h("label", null, "Teacher", teacherInput),
+    predictChip,
     h("div", { class: "row wrap class-notes-controls" },
       startBtn,
       h("label", { class: "class-notes-chunk-label" }, "Chunk ", chunkSelect),
@@ -1099,6 +2387,9 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       h("h3", null, "Concept nodes"),
       nodesMeta, nodesList),
     h("div", { class: "row wrap end class-notes-actions" }, uploadLabel, distillBtn, addHwBtn, saveBtn),
+    h("div", { class: "row wrap end class-notes-finish-actions" },
+      h("label", { class: "class-notes-auto-send-label" }, autoSendBox, " Auto-summarize & send to cloud after each class"),
+      finishBtn, retryBtn, discardBtn),
     h("label", { class: "class-notes-model-label" }, "Distillation model ", modelSelect),
     distilled,
     h("div", { class: "stack tight class-notes-drive" },
@@ -1109,5 +2400,5 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
         h("p", { class: "muted small" }, "Recent saved recordings"),
         historyList)),
     h("p", { class: "muted small" }, `${relay ? `Transcribed by ${mode === "groq" ? "Groq" : "OpenRouter"} Whisper (a few cents per hour of class).` : "Transcribed by your browser (free)."} Keep this screen open while it listens. Check your school's rules before recording a class.`)),
-  { wide: true, focusSelector: "button.primary", onClose: () => { dict.stop(); levelMeter.stop(); if (timerId) clearInterval(timerId); persistNodes(); } });
+  { wide: true, focusSelector: "button.primary", onClose: () => { sheetClosed = true; autoSuppressed = true; dict.stop(); levelMeter.stop(); if (timerId) clearInterval(timerId); persistNodes(); saveTeacherProfiles(sessionProfiles); } });
 }

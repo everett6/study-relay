@@ -197,6 +197,17 @@ export const ACTIONS: Record<string, Action> = {
     fields: () => ({ to: str, subject: str }),
     build: (a) => call("draft_email", { to: a.to, subject: a.subject, reason: "you asked for this email", body: `Hi,\n\nI wanted to reach out about ${String(a.subject).toLowerCase()}.\n\nThank you,\n` }) },
   undo: { pick: "reverse the last change (\"go back\")", needs: /\b(undo|revert|go back|put (it|that) back|never ?mind)\b/, fields: () => ({}), build: () => call("undo_last", {}) },
+  inspect_knowledge: { pick: "look up combined knowledge before planning: school schedule, classes/teachers/syllabus, open homework, class notes, or the study graph (\"what's on the bio syllabus\", \"plan my homework using class notes\", \"who teaches chem\")",
+    needs: /\b(syllabus|class notes?|lecture|homework|hw|teacher|period|bell schedule|school|classes|what (are|is) we (doing|covering)|current unit|study graph|knowledge graph|plan|prepare|study for)\b/,
+    fields: () => ({ topic: one(["all", "school", "classes", "syllabus", "homework", "class_notes", "graph"]), course: str, query: str }),
+    hint: "topic = which knowledge (all when unsure). course = the class name if the message names one, else empty string. query = a few words from the message, else empty string.",
+    build: (a, c) => {
+      const topic = ["all", "school", "classes", "syllabus", "homework", "class_notes", "graph"].includes(String(a.topic)) ? String(a.topic) : "all";
+      const course = typeof a.course === "string" && a.course.trim() && !/^(none|null|unknown)$/i.test(a.course.trim()) ? a.course.trim() : null;
+      const query = typeof a.query === "string" && a.query.trim() && !/^(none|null|unknown)$/i.test(a.query.trim()) ? a.query.trim().slice(0, 200) : null;
+      void c;
+      return call("inspect_knowledge", { topic, course, query });
+    } },
   question: { pick: "only a question or chat; nothing to change", fields: () => ({}), build: () => null },
 };
 

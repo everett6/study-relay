@@ -468,17 +468,359 @@ func classNotesNodesMarkdown(nodes []ClassNoteNode) string {
 	return b.String()
 }
 
+// clampRunes collapses whitespace and truncates to max runes.
+func clampRunes(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > max {
+		s = string(r[:max])
+	}
+	return strings.TrimSpace(s)
+}
+
+func finiteClamp(v, lo, hi float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// sanitizeTeacherProfile defensively clamps an untrusted profile: names <=60
+// runes, <=80 keywords (keys <=40 runes, finite weights clamped 0..10),
+// hours/weekdays finite and clamped, voice finite. Returns nil when there is
+// no usable identity (no class_name and no teacher).
+func sanitizeTeacherProfile(in *TeacherClassProfile) *TeacherClassProfile {
+	if in == nil {
+		return nil
+	}
+	out := &TeacherClassProfile{
+		ClassName:      clampRunes(in.ClassName, 60),
+		Teacher:        clampRunes(in.Teacher, 60),
+		Subject:        clampRunes(in.Subject, 60),
+		Keywords:       map[string]float64{},
+		Hours:          make([]float64, 24),
+		Weekdays:       make([]float64, 7),
+		NoteCount:      in.NoteCount,
+		ConfirmedCount: in.ConfirmedCount,
+		UpdatedAt:      clampRunes(in.UpdatedAt, 40),
+	}
+	if out.ClassName == "" && out.Teacher == "" {
+		return nil
+	}
+	if out.NoteCount < 0 {
+		out.NoteCount = 0
+	}
+	if out.NoteCount > 100000 {
+		out.NoteCount = 100000
+	}
+	if out.ConfirmedCount < 0 {
+		out.ConfirmedCount = 0
+	}
+	if out.ConfirmedCount > 100000 {
+		out.ConfirmedCount = 100000
+	}
+	if len(in.Keywords) > 0 {
+		for k, v := range in.Keywords {
+			key := strings.ToLower(clampRunes(k, 40))
+			if key == "" {
+				continue
+			}
+			w := finiteClamp(v, 0, 10)
+			if w == 0 {
+				continue // web drops zero/negative weights
+			}
+			out.Keywords[key] = w
+		}
+		if len(out.Keywords) > 80 {
+			type kv struct {
+				k string
+				v float64
+			}
+			list := make([]kv, 0, len(out.Keywords))
+			for k, v := range out.Keywords {
+				list = append(list, kv{k, v})
+			}
+			sort.Slice(list, func(i, j int) bool {
+				if list[i].v != list[j].v {
+					return list[i].v > list[j].v
+				}
+				return list[i].k < list[j].k
+			})
+			out.Keywords = map[string]float64{}
+			for i := 0; i < 80 && i < len(list); i++ {
+				out.Keywords[list[i].k] = list[i].v
+			}
+		}
+	}
+	// Histograms are positional: pad/truncate to dense 24h / 7d bins,
+	// replacing non-finite bins with 0 in place (never shifting indices).
+	for i := 0; i < 24 && i < len(in.Hours); i++ {
+		out.Hours[i] = finiteClamp(in.Hours[i], 0, 23)
+	}
+	for i := 0; i < 7 && i < len(in.Weekdays); i++ {
+		out.Weekdays[i] = finiteClamp(in.Weekdays[i], 0, 7)
+	}
+	if in.Voice != nil {
+		out.Voice = &VoiceSignature{
+			CentroidHz: finiteClamp(in.Voice.CentroidHz, 0, 20000),
+			ZCR:        finiteClamp(in.Voice.ZCR, 0, 1),
+			Energy:     finiteClamp(in.Voice.Energy, 0, 1),
+			Samples:    in.Voice.Samples,
+		}
+		if out.Voice.Samples < 0 {
+			out.Voice.Samples = 0
+		}
+		if out.Voice.Samples > 100000 {
+			out.Voice.Samples = 100000
+		}
+	}
+	return out
+}
+
+func teacherProfileKey(p TeacherClassProfile) string {
+	if p.ClassName != "" {
+		return "c:" + strings.ToLower(p.ClassName)
+	}
+	return "t:" + strings.ToLower(p.Teacher)
+}
+
+// mergeTeacherProfile incrementally merges a sanitised incoming profile into
+// existing: keywords summed (capped 10, <=80 kept), hours/weekdays averaged,
+// voice averaged by samples, counts summed. Cap 40 profiles.
+func mergeTeacherProfile(existing []TeacherClassProfile, incoming *TeacherClassProfile, now time.Time) []TeacherClassProfile {
+	inc := sanitizeTeacherProfile(incoming)
+	if inc == nil {
+		return existing
+	}
+	key := teacherProfileKey(*inc)
+	out := make([]TeacherClassProfile, 0, len(existing)+1)
+	found := false
+	for _, cur := range existing {
+		if teacherProfileKey(cur) != key {
+			out = append(out, cur)
+			continue
+		}
+		found = true
+		m := cur
+		if inc.ClassName != "" {
+			m.ClassName = inc.ClassName
+		}
+		if inc.Teacher != "" {
+			m.Teacher = inc.Teacher
+		}
+		if inc.Subject != "" {
+			m.Subject = inc.Subject
+		}
+		if len(inc.Keywords) > 0 {
+			if m.Keywords == nil {
+				m.Keywords = map[string]float64{}
+			}
+			for k, v := range inc.Keywords {
+				m.Keywords[k] = finiteClamp(m.Keywords[k]+v, 0, 10)
+			}
+			if len(m.Keywords) > 80 {
+				m.Keywords = sanitizeTeacherProfile(&TeacherClassProfile{ClassName: "x", Keywords: m.Keywords}).Keywords
+			}
+		}
+		avg := func(old, newv []float64, bins int) []float64 {
+			res := make([]float64, bins)
+			for i := 0; i < bins; i++ {
+				var a, b float64
+				if i < len(old) {
+					a = old[i]
+				}
+				if i < len(newv) {
+					b = newv[i]
+				}
+				res[i] = (a + b) / 2
+			}
+			return res
+		}
+		m.Hours = avg(m.Hours, inc.Hours, 24)
+		m.Weekdays = avg(m.Weekdays, inc.Weekdays, 7)
+		if inc.Voice != nil {
+			if m.Voice == nil {
+				cp := *inc.Voice
+				m.Voice = &cp
+			} else {
+				ow, nw := float64(m.Voice.Samples), float64(inc.Voice.Samples)
+				if ow+nw > 0 {
+					m.Voice.CentroidHz = (m.Voice.CentroidHz*ow + inc.Voice.CentroidHz*nw) / (ow + nw)
+					m.Voice.ZCR = (m.Voice.ZCR*ow + inc.Voice.ZCR*nw) / (ow + nw)
+					m.Voice.Energy = (m.Voice.Energy*ow + inc.Voice.Energy*nw) / (ow + nw)
+					m.Voice.Samples = m.Voice.Samples + inc.Voice.Samples
+				}
+			}
+		}
+		if inc.NoteCount > 0 {
+			m.NoteCount += inc.NoteCount
+		}
+		if inc.ConfirmedCount > 0 {
+			m.ConfirmedCount += inc.ConfirmedCount
+		}
+		m.UpdatedAt = now.Format(localLayout)
+		out = append(out, m)
+	}
+	if !found {
+		if inc.UpdatedAt == "" {
+			inc.UpdatedAt = now.Format(localLayout)
+		}
+		out = append(out, *inc)
+	}
+	if len(out) > 40 {
+		out = out[len(out)-40:]
+	}
+	return out
+}
+
+// sanitizeTeacherProfiles sanitizes a list (cap 40, identity-less dropped).
+func sanitizeTeacherProfiles(in []TeacherClassProfile) []TeacherClassProfile {
+	if len(in) > 40 {
+		in = in[:40]
+	}
+	out := make([]TeacherClassProfile, 0, len(in))
+	for i := range in {
+		if p := sanitizeTeacherProfile(&in[i]); p != nil {
+			out = append(out, *p)
+		}
+	}
+	return out
+}
+
+func sanitizeCourseContexts(in []CourseContext) []CourseContext {
+	if len(in) > 40 {
+		in = in[:40]
+	}
+	out := make([]CourseContext, 0, len(in))
+	for _, c := range in {
+		c.Course = clampRunes(c.Course, 80)
+		c.CourseID = clampRunes(c.CourseID, 80)
+		c.Teacher = clampRunes(c.Teacher, 60)
+		c.Period = clampRunes(c.Period, 40)
+		c.Syllabus = clampRunes(c.Syllabus, 3000)
+		c.CurrentUnit = clampRunes(c.CurrentUnit, 120)
+		c.UpdatedAt = clampRunes(c.UpdatedAt, 40)
+		// Preserve entries verbatim (strings or objects, as web store.ts does);
+		// cap 50 items, strings <=200 runes, object keys <=40 / values <=200.
+		trimList := func(list []json.RawMessage) []json.RawMessage {
+			if len(list) > 50 {
+				list = list[:50]
+			}
+			res := make([]json.RawMessage, 0, len(list))
+			for _, raw := range list {
+				if v := sanitizeListEntry(raw); v != nil {
+					res = append(res, v)
+				}
+			}
+			if len(res) == 0 {
+				return nil
+			}
+			return res
+		}
+		c.Modules = trimList(c.Modules)
+		c.Announcements = trimList(c.Announcements)
+		if c.Course == "" && c.CourseID == "" {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// sanitizeListEntry clamps one module/announcement entry: strings <=200
+// runes; objects keep <=12 scalar fields (keys <=40 runes, string values
+// <=200 runes, finite numbers, bools). Returns nil for junk.
+func sanitizeListEntry(raw json.RawMessage) json.RawMessage {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		v := clampRunes(s, 200)
+		if v == "" {
+			return nil
+		}
+		b, _ := json.Marshal(v)
+		return b
+	}
+	var o map[string]any
+	if err := json.Unmarshal(raw, &o); err != nil {
+		return nil
+	}
+	keys := make([]string, 0, len(o))
+	for k := range o {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	clean := map[string]any{}
+	for _, k := range keys {
+		if len(clean) >= 12 {
+			break
+		}
+		key := clampRunes(k, 40)
+		if key == "" {
+			continue
+		}
+		switch v := o[k].(type) {
+		case string:
+			clean[key] = clampRunes(v, 200)
+		case bool:
+			clean[key] = v
+		case float64:
+			if !math.IsNaN(v) && !math.IsInf(v, 0) {
+				clean[key] = v
+			}
+		}
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(clean)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func classNotesMetaMarkdown(teacher string, confidence float64, autoSent bool) string {
+	if teacher == "" && confidence == 0 && !autoSent {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Classification\n\n")
+	if teacher != "" {
+		b.WriteString("- Teacher: " + teacher + "\n")
+	}
+	if confidence != 0 {
+		b.WriteString(fmt.Sprintf("- Classification confidence: %.2f\n", confidence))
+	}
+	if autoSent {
+		b.WriteString("- Auto-sent: yes\n")
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
 // classNotesHTTP uploads one voice-transcribed class note as a Markdown file to Drive.
 func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Class     string          `json:"class"`
-		Text      string          `json:"text"`
-		Summary   string          `json:"summary"`
-		Seconds   float64         `json:"seconds"`
-		FolderID  string          `json:"folder_id"`
-		Folder    string          `json:"folder"`
-		AudioName string          `json:"audio_name"`
-		Nodes     []ClassNoteNode `json:"nodes"`
+		Class                    string               `json:"class"`
+		ClassName                string               `json:"class_name"`
+		Text                     string               `json:"text"`
+		Summary                  string               `json:"summary"`
+		Seconds                  float64              `json:"seconds"`
+		FolderID                 string               `json:"folder_id"`
+		Folder                   string               `json:"folder"`
+		AudioName                string               `json:"audio_name"`
+		Nodes                    []ClassNoteNode      `json:"nodes"`
+		Teacher                  string               `json:"teacher"`
+		ClassificationConfidence float64              `json:"classification_confidence"`
+		AutoSent                 bool                 `json:"auto_sent"`
+		TeacherProfile           *TeacherClassProfile `json:"teacher_profile"`
+		ClientID                 string               `json:"client_id"`
+		ClientNoteID             string               `json:"client_note_id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 512<<10)).Decode(&in); err != nil {
 		httpError(w, http.StatusBadRequest, "invalid json")
@@ -504,6 +846,27 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Idempotency: a retry with the same client_id/client_note_id returns the
+	// existing record instead of re-uploading to Drive or double-counting the
+	// teacher profile (web offline queue reuses the stable cn-… id).
+	clientID := clampRunes(in.ClientID, 80)
+	if clientID == "" {
+		clientID = clampRunes(in.ClientNoteID, 80)
+	}
+	if clientID != "" {
+		for i := range st.ClassNotes {
+			if st.ClassNotes[i].ClientID == clientID {
+				existing := st.ClassNotes[i]
+				s.store.LogAudit("owner", "class_note_deduped", clientID)
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok": true, "name": existing.FileName, "url": existing.URL,
+					"folder_id": s.classNotesFolder(st, reqFolder), "history": existing,
+					"nodes": []ClassNoteNode{}, "deduped": true,
+				})
+				return
+			}
+		}
+	}
 	folder := s.classNotesFolder(st, reqFolder)
 	if !s.driveStatus().Write {
 		httpError(w, http.StatusServiceUnavailable, "Google Drive is not writable on the relay; connect Drive (rclone or OAuth) to save class notes")
@@ -511,16 +874,37 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	class := noteName(in.Class)
 	if class == "" {
+		class = noteName(in.ClassName)
+	}
+	if class == "" {
 		class = "Class"
+	}
+	teacher := clampRunes(in.Teacher, 60)
+	confidence := finiteClamp(in.ClassificationConfidence, 0, 1)
+	profile := sanitizeTeacherProfile(in.TeacherProfile)
+	if profile != nil {
+		if teacher == "" {
+			teacher = profile.Teacher
+		}
+		if profile.ClassName == "" {
+			profile.ClassName = class
+		}
+		if profile.Teacher == "" {
+			profile.Teacher = teacher
+		}
+		if profile.NoteCount == 0 {
+			profile.NoteCount = 1
+		}
 	}
 	nodes := sanitizeClassNoteNodes(in.Nodes, class)
 	now := s.now()
 	name := fmt.Sprintf("%s %s.md", now.Format("2006-01-02 1504"), class)
 	nodesMd := classNotesNodesMarkdown(nodes)
-	body := fmt.Sprintf("# %s, %s\n\n%s%s\n", class, now.Format("Mon Jan 2 2006, 3:04 PM"), nodesMd, in.Text)
+	metaMd := classNotesMetaMarkdown(teacher, confidence, in.AutoSent)
+	body := fmt.Sprintf("# %s, %s\n\n%s%s%s\n", class, now.Format("Mon Jan 2 2006, 3:04 PM"), metaMd, nodesMd, in.Text)
 	if sum := strings.TrimSpace(in.Summary); sum != "" {
-		body = fmt.Sprintf("# %s, %s\n\n## Summary & Extracted Homework\n\n%s\n\n%s## Full Transcript\n\n%s\n",
-			class, now.Format("Mon Jan 2 2006, 3:04 PM"), sum, nodesMd, in.Text)
+		body = fmt.Sprintf("# %s, %s\n\n## Summary & Extracted Homework\n\n%s\n\n%s%s## Full Transcript\n\n%s\n",
+			class, now.Format("Mon Jan 2 2006, 3:04 PM"), sum, metaMd, nodesMd, in.Text)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 150*time.Second)
 	defer cancel()
@@ -532,15 +916,22 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec := ClassNoteRecord{
-		ID:        s.newID(),
-		ClassName: class,
-		FileName:  name,
-		URL:       f.WebViewLink,
-		Summary:   strings.TrimSpace(in.Summary),
-		CreatedAt: now.Format(localLayout),
-		Chars:     len([]rune(in.Text)),
-		Seconds:   in.Seconds,
+		ID:                       s.newID(),
+		ClassName:                class,
+		FileName:                 name,
+		URL:                      f.WebViewLink,
+		Summary:                  strings.TrimSpace(in.Summary),
+		CreatedAt:                now.Format(localLayout),
+		Chars:                    len([]rune(in.Text)),
+		Seconds:                  finiteClamp(in.Seconds, 0, 86400),
+		Teacher:                  teacher,
+		NodesCount:               len(nodes),
+		ClassificationConfidence: confidence,
+		AutoSent:                 in.AutoSent,
+		DistilledAt:              now.Format(localLayout),
+		ClientID:                 clientID,
 	}
+	var savedProfile *TeacherClassProfile
 	if _, _, uerr := s.store.Update(func(st *State) error {
 		st.ClassNotes = append(st.ClassNotes, rec)
 		if len(st.ClassNotes) > 50 {
@@ -549,12 +940,72 @@ func (s *Server) classNotesHTTP(w http.ResponseWriter, r *http.Request) {
 		if len(nodes) > 0 {
 			st.ClassNoteNodes = mergeClassNoteNodes(st.ClassNoteNodes, nodes)
 		}
+		if profile != nil {
+			st.TeacherProfiles = mergeTeacherProfile(st.TeacherProfiles, profile, now)
+			for i := range st.TeacherProfiles {
+				if teacherProfileKey(st.TeacherProfiles[i]) == teacherProfileKey(*profile) {
+					cp := st.TeacherProfiles[i]
+					savedProfile = &cp
+				}
+			}
+		}
 		return nil
 	}); uerr != nil {
 		s.store.LogAudit("owner", "class_note_history_failed", uerr.Error())
 	}
 	s.store.LogAudit("owner", "class_note", name)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": name, "url": f.WebViewLink, "folder_id": folder, "history": rec, "nodes": nodes})
+	resp := map[string]any{"ok": true, "name": name, "url": f.WebViewLink, "folder_id": folder, "history": rec, "nodes": nodes}
+	if savedProfile != nil {
+		resp["teacher_profile"] = savedProfile
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// classNotesProfileHTTP saves/updates one confirmed TeacherClassProfile (owner only).
+func (s *Server) classNotesProfileHTTP(w http.ResponseWriter, r *http.Request) {
+	var rawProfile *TeacherClassProfile
+	dec := json.NewDecoder(io.LimitReader(r.Body, 64<<10))
+	var probe map[string]json.RawMessage
+	if err := dec.Decode(&probe); err != nil {
+		httpError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if raw, ok := probe["profile"]; ok {
+		if err := json.Unmarshal(raw, &rawProfile); err != nil || rawProfile == nil {
+			httpError(w, http.StatusBadRequest, "profile required")
+			return
+		}
+	} else {
+		// Bare profile object.
+		b, _ := json.Marshal(probe)
+		if err := json.Unmarshal(b, &rawProfile); err != nil || rawProfile == nil {
+			httpError(w, http.StatusBadRequest, "profile required")
+			return
+		}
+	}
+	clean := sanitizeTeacherProfile(rawProfile)
+	if clean == nil {
+		httpError(w, http.StatusBadRequest, "teacher profile needs a class_name or teacher")
+		return
+	}
+	now := s.now()
+	var saved *TeacherClassProfile
+	_, _, err := s.store.Update(func(st *State) error {
+		st.TeacherProfiles = mergeTeacherProfile(st.TeacherProfiles, clean, now)
+		for i := range st.TeacherProfiles {
+			if teacherProfileKey(st.TeacherProfiles[i]) == teacherProfileKey(*clean) {
+				cp := st.TeacherProfiles[i]
+				saved = &cp
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		httpError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.store.LogAudit("owner", "teacher_profile", clean.ClassName)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "profile": saved, "teacher_profile": saved})
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,10 +1619,10 @@ func (s *Server) extensionTaskHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) extensionTimerHTTP(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Action string `json:"action"`
-		TaskID string `json:"task_id"`
-		Bucket string `json:"bucket"`
-		BlockID string `json:"block_id"`
+		Action  string   `json:"action"`
+		TaskID  string   `json:"task_id"`
+		Bucket  string   `json:"bucket"`
+		BlockID string   `json:"block_id"`
 		Minutes *float64 `json:"minutes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&in); err != nil {
@@ -1248,12 +1699,17 @@ func (s *Server) classNotesStatusHTTP(w http.ResponseWriter, r *http.Request) {
 	_, st, err := s.store.Get()
 	folder := ""
 	var nodes []ClassNoteNode
+	var profiles []TeacherClassProfile
 	if err == nil && st != nil {
 		folder = s.classNotesFolder(st, "")
 		nodes = st.ClassNoteNodes
+		profiles = st.TeacherProfiles
 	}
 	if nodes == nil {
 		nodes = []ClassNoteNode{}
+	}
+	if profiles == nil {
+		profiles = []TeacherClassProfile{}
 	}
 	if r != nil {
 		if classQ := strings.TrimSpace(r.URL.Query().Get("class")); classQ != "" {
@@ -1267,7 +1723,7 @@ func (s *Server) classNotesStatusHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"transcriber": mode, "drive": folder != "" || s.driveStatus().Write,
-		"folder_id": folder, "write": s.driveStatus().Write, "nodes": nodes})
+		"folder_id": folder, "write": s.driveStatus().Write, "nodes": nodes, "teacher_profiles": profiles})
 }
 
 // classNotesFolder resolves where class-note files go, in order: an explicit request folder,
@@ -1360,6 +1816,10 @@ func (s *Server) classNotesHistoryHTTP(w http.ResponseWriter, r *http.Request) {
 	if nodes == nil {
 		nodes = []ClassNoteNode{}
 	}
+	profiles := st.TeacherProfiles
+	if profiles == nil {
+		profiles = []TeacherClassProfile{}
+	}
 	if classQ := strings.TrimSpace(r.URL.Query().Get("class")); classQ != "" {
 		filtered := []ClassNoteNode{}
 		for _, n := range nodes {
@@ -1371,13 +1831,14 @@ func (s *Server) classNotesHistoryHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ds := s.driveStatus()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"history":      history,
-		"nodes":        nodes,
-		"folder_id":    s.classNotesFolder(st, strings.TrimSpace(r.URL.Query().Get("folder_id"))),
-		"save_audio":   st.Rules.ClassNotesSaveAudio,
-		"transcriber":  mode,
-		"drive":        ds.Write,
-		"drive_status": map[string]any{"read": ds.Read, "write": ds.Write, "mode": ds.Mode},
+		"history":          history,
+		"nodes":            nodes,
+		"teacher_profiles": profiles,
+		"folder_id":        s.classNotesFolder(st, strings.TrimSpace(r.URL.Query().Get("folder_id"))),
+		"save_audio":       st.Rules.ClassNotesSaveAudio,
+		"transcriber":      mode,
+		"drive":            ds.Write,
+		"drive_status":     map[string]any{"read": ds.Read, "write": ds.Write, "mode": ds.Mode},
 	})
 }
 

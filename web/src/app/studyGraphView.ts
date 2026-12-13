@@ -850,7 +850,9 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     );
     svgRoot.appendChild(defs);
 
-    const edgeLayer = svgEl("g", { class: "sg-svg-edges" });
+    // Edges are decorative: never let a stroke swallow a click meant for a node
+    // or for background pan (Safari hit-tests painted strokes by default).
+    const edgeLayer = svgEl("g", { class: "sg-svg-edges", "pointer-events": "none" });
     const nodeLayer = svgEl("g", { class: "sg-svg-nodes" });
     const edgeDom = new Map<StudyEdge, SVGLineElement>();
 
@@ -923,6 +925,10 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
 
       // Drag node to pin coordinates cleanly, or click to inspect / trace path
       g.addEventListener("pointerdown", (ev: PointerEvent) => {
+        // macOS Safari: ignore non-primary/right-button presses; preventDefault
+        // stops the compat drag/select sequence so click-to-inspect still fires.
+        if (ev.isPrimary === false || (ev.button !== undefined && ev.button !== 0)) return;
+        ev.preventDefault();
         ev.stopPropagation();
         const startClientX = ev.clientX;
         const startClientY = ev.clientY;
@@ -954,9 +960,14 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
             }
           }
         };
-        const onUp = () => {
+        function cleanup() {
           window.removeEventListener("pointermove", onMove);
           window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onCancel);
+        }
+        function onCancel() { cleanup(); }
+        const onUp = () => {
+          cleanup();
           if (!moved) {
             if (pathFromId && pathFromId !== n.id && !pathToId) {
               pathToId = n.id;
@@ -969,6 +980,7 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
         };
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onCancel);
       });
 
       g.addEventListener("pointerenter", () => {
@@ -1012,6 +1024,8 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     // Background drag-to-pan and wheel-to-zoom
     svgRoot.addEventListener("pointerdown", (ev: PointerEvent) => {
       if (ev.target !== svgRoot) return;
+      if (ev.isPrimary === false || (ev.button !== undefined && ev.button !== 0)) return;
+      ev.preventDefault();
       const sx = ev.clientX;
       const sy = ev.clientY;
       const spx = panX;
@@ -1024,12 +1038,16 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
         panY = spy + (mv.clientY - sy) * scaleY;
         applyViewBox(svgRoot);
       };
-      const onUp = () => {
+      function cleanup() {
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
-      };
+        window.removeEventListener("pointercancel", onCancel);
+      }
+      function onCancel() { cleanup(); }
+      const onUp = () => cleanup();
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
     });
     svgRoot.addEventListener("wheel", (ev: WheelEvent) => {
       ev.preventDefault();

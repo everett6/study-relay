@@ -1,7 +1,7 @@
 // Canvas sync in the browser. Every request goes through the relay's /api/canvas/proxy
 // (no CORS, and the relay can supply its own token from .env so the browser holds none).
 
-import type { Category, Task, WorkMode } from "./types";
+import type { Category, CourseContext, Task, WorkMode } from "./types";
 import { fmtLocal } from "./time";
 import { TASK_TYPE } from "../ai/heuristics";
 
@@ -38,6 +38,55 @@ export function cleanCourse(name: string): string {
   return n || name;
 }
 
+const titleCaseWord = (w: string): string => {
+  if (!w) return w;
+  if (KEEP.has(w.toUpperCase()) || /\d/.test(w)) return w;
+  if (w === w.toUpperCase() && /[A-Z]/.test(w)) return w.charAt(0) + w.slice(1).toLowerCase();
+  return w;
+};
+
+/**
+ * Split a Canvas course name into course / teacher / period.
+ * Handles ESUHSD-style names ("P-BIOLOGY - Q2000XX - NGUYEN - Period 04" ->
+ * {course:"Biology", teacher:"Nguyen", period:"Period 04"}) and also
+ * parenthesised/bracketed teachers or trailing "Period N" on plain names.
+ * When no teacher/period segment is present both are left undefined.
+ */
+export function parseCourseTeacherPeriod(name: string): { course: string; teacher?: string; period?: string } {
+  const raw = (name || "").trim();
+  const course = cleanCourse(raw);
+  if (!raw) return { course };
+  let teacher: string | undefined;
+  let period: string | undefined;
+  const periodMatch = raw.match(/\b(period\s*\d+)\b/i);
+  if (periodMatch) {
+    const num = periodMatch[1].match(/\d+/)?.[0] ?? "";
+    period = `Period ${num}`;
+  }
+  // Parenthesised / bracketed teacher: "Biology (Nguyen)" / "Biology [Nguyen]"
+  const bracket = raw.match(/[\[(]([A-Za-z][A-Za-z .'-]{1,30})[\])]/);
+  if (bracket && !/period/i.test(bracket[1])) teacher = bracket[1].trim();
+  if (!teacher) {
+    // Segmented form: drop the course segment, the code segment, and a trailing Period segment;
+    // the remaining all-caps word(s) are the teacher ("NGUYEN" -> "Nguyen").
+    const parts = raw.split(" - ").map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 3) {
+      const rest = parts.slice(1).filter((p) => !/^period\b/i.test(p));
+      // rest[0] is usually the section code (Q2000XX / S8100XP); a teacher follows it.
+      const cand = rest.find((p) => !/^[A-Z]{1,3}\d/i.test(p) && !/^\d+$/.test(p) && /[A-Za-z]{2,}/.test(p));
+      if (cand) teacher = cand.split(/\s+/).map(titleCaseWord).join(" ");
+    }
+  }
+  if (!teacher) {
+    // Trailing teacher on a plain name: "Biology - Nguyen" (only when the tail looks like a name, not a code/period)
+    const parts = raw.split(" - ").map((p) => p.trim()).filter(Boolean);
+    if (parts.length === 2 && !/^period\b/i.test(parts[1]) && !/^[A-Z]{1,3}\d/i.test(parts[1]) && /^[A-Z][A-Za-z.'-]+$/.test(parts[1])) {
+      teacher = titleCaseWord(parts[1]);
+    }
+  }
+  return { course, ...(teacher ? { teacher } : {}), ...(period ? { period } : {}) };
+}
+
 export function stripHtml(html: string): string {
   return (html || "").replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ").replace(/<br\s*\/?>|<\/p>|<\/li>/gi, "\n")
     .replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
@@ -46,6 +95,7 @@ export function stripHtml(html: string): string {
 
 interface RawCourse {
   id: number | string; name: string;
+  syllabus_body?: string | null;
   enrollments?: { type?: string; computed_current_score?: number | null; computed_current_grade?: string | null }[];
 }
 export interface GradeIn { course: string; score: number | null; grade: string | null }
@@ -190,7 +240,7 @@ async function getAll<T>(f: Fetcher, path: string, maxPages = 5): Promise<T[]> {
 }
 
 /** Pull active courses and their upcoming assignments. */
-export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]; courses: string[]; grades: GradeIn[]; flags: FlagIn[] | null; submitted: string[]; fetchedCourses: string[] }> {
+export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]; courses: string[]; grades: GradeIn[]; flags: FlagIn[] | null; submitted: string[]; fetchedCourses: string[]; courseContexts: CourseContext[] }> {
   const courses = await getAll<RawCourse>(f, "/api/v1/courses?enrollment_state=active&include[]=total_scores&per_page=50");
   const tasks: Task[] = [];
   const submitted: string[] = []; // task ids already turned in
@@ -217,7 +267,50 @@ export async function syncCanvas(f: Fetcher, now: Date): Promise<{ tasks: Task[]
     flags.push(...parseFlags(c, past, now));
     noteSubmitted(past);
   }
-  return { tasks, courses: courses.map((c) => cleanCourse(c.name)), grades: parseGrades(courses), flags, submitted, fetchedCourses };
+  // Best-effort syllabus/modules snapshot: a 403/404 here must never fail the assignment sync.
+  const courseContexts = await syncCourseContexts(f, courses, now).catch(() => [] as CourseContext[]);
+  return { tasks, courses: courses.map((c) => cleanCourse(c.name)), grades: parseGrades(courses), flags, submitted, fetchedCourses, courseContexts };
+}
+
+interface RawModule { name?: string; position?: number; items?: { title?: string }[] }
+
+/**
+ * Syllabus + current/recent modules per course, clipped concisely (syllabus <= 1800 chars,
+ * up to 8 modules). Best-effort per course: endpoints that 403/404 simply leave that
+ * field empty instead of failing the whole sync.
+ */
+export async function syncCourseContexts(f: Fetcher, courses: RawCourse[], now: Date): Promise<CourseContext[]> {
+  const updated_at = now.toISOString();
+  const out: CourseContext[] = [];
+  for (const c of courses) {
+    const { course, teacher, period } = parseCourseTeacherPeriod(c.name);
+    if (!course) continue;
+    const ctx: CourseContext = { course, course_id: String(c.id), updated_at,
+      ...(teacher ? { teacher } : {}), ...(period ? { period } : {}) };
+    // Syllabus: reuse the courses payload when it already carries syllabus_body, else fetch it.
+    try {
+      let body = c.syllabus_body;
+      if (body == null) {
+        const r = await f({ path: `/api/v1/courses/${c.id}?include[]=syllabus_body` });
+        if (r.status < 400 && r.json && typeof r.json === "object") body = (r.json as RawCourse).syllabus_body;
+      }
+      const syllabus = body ? stripHtml(body).replace(/\s+/g, " ").trim().slice(0, 1800) : "";
+      if (syllabus) ctx.syllabus = syllabus;
+    } catch { /* best-effort */ }
+    // Modules: current/recent names only.
+    try {
+      const mods = await getAll<RawModule>(f, `/api/v1/courses/${c.id}/modules?per_page=50`, 2).catch(() => [] as RawModule[]);
+      const ordered = mods.every((m) => typeof m.position === "number")
+        ? [...mods].sort((a, b) => (a.position ?? 0) - (b.position ?? 0)) : mods;
+      const names = ordered.map((m) => (m.name ?? "").trim()).filter(Boolean);
+      if (names.length) {
+        ctx.modules = names.slice(-8);
+        ctx.current_unit = names[names.length - 1];
+      }
+    } catch { /* best-effort */ }
+    out.push(ctx);
+  }
+  return out;
 }
 
 export async function syncICS(f: Fetcher, icsUrl: string, now: Date): Promise<Task[]> {

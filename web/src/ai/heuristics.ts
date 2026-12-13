@@ -103,7 +103,7 @@ export type ToolName = "add_event" | "preclear_task" | "cancel_study" | "set_buc
   | "set_estimate" | "set_load" | "mark_done" | "ask_canvas" | "timer" | "draft_email" | "check_in" | "keep_block"
   | "schedule_task" | "order_blocks" | "set_grade_target" | "set_schedule" | "set_goal_days" | "days_off" | "block_time" | "set_due" | "set_workload" | "focus_day" | "undo_last" | "add_task" | "remove_block"
   | "add_exam" | "set_weekly_focus" | "clear_day" | "set_priority" | "explain_plan" | "save_goal" | "remove_goal" | "plan_work"
-  | "delete_task" | "delete_event" | "edit_task" | "triage_inbox" | "break_down_goal" | "set_habit" | "ask_user" | "remember" | "configure_ai" | "prioritize" | "decision_matrix" | "look_up";
+  | "delete_task" | "delete_event" | "edit_task" | "triage_inbox" | "break_down_goal" | "set_habit" | "ask_user" | "remember" | "configure_ai" | "prioritize" | "decision_matrix" | "look_up" | "inspect_knowledge";
 export interface ToolCall { tool: ToolName; args: Record<string, unknown> }
 
 export const TOOL_SPECS: Record<ToolName, string> = {
@@ -138,8 +138,9 @@ export const TOOL_SPECS: Record<ToolName, string> = {
   set_estimate: "task_query:string, minutes:int",
   set_load: "task_query:string, cognitive_load:1-5",
   mark_done: "task_query:string",
-  ask_canvas: "what:grades|assignments|announcements|modules|syllabus, course:string|null, search:string|null — read the student's Canvas classes",
-  look_up: "source:web|mine, query:string, site:maa|usaaio|wikipedia|null, topic:grades|assignments|exams|events|study_time|worksheets|inbox|goals|null — READ-ONLY lookup, changes nothing. web = trusted sites only: maa (AMC/AIME/USAMO dates, qualifying scores, rules), usaaio (USAAIO rounds, deadlines, news), wikipedia (general facts and concepts). mine = the student's own saved records in full: every grade with its history, all assignments including finished and past ones, missing/zero work, exams, events, logged study time per goal, worksheets, inbox messages, saved goals. Use it when the Background doesn't hold the answer (\"when is the AIME\", \"what was my chem grade last week\", \"how many hours of USAAIO this month\", \"which physics assignments did I finish\", \"what is entropy\"). Live Canvas announcements/modules/syllabus -> ask_canvas. Make no schedule changes in the same turn",
+  ask_canvas: "what:grades|assignments|announcements|modules|syllabus, course:string|null, search:string|null — read the student's Canvas classes live (syllabus up to 1800 chars, assignment directions included)",
+  inspect_knowledge: "topic:all|school|classes|syllabus|homework|class_notes|graph, course:string|null, query:string|null — READ-ONLY combined knowledge inspection: school bell schedule/rules/day rotation, classes with teachers/periods/syllabi/modules/current units, open homework with directions/comments/worksheets, recent class notes + learned concepts, and Study Graph bridges/bottlenecks. Use FIRST whenever a request needs planning/scheduling or synthesis across school, classes, syllabus, homework or class notes; the app feeds the real facts back so you can plan from them. Changes nothing",
+  look_up: "source:web|mine, query:string, site:maa|usaaio|wikipedia|null, topic:grades|assignments|exams|events|study_time|worksheets|inbox|goals|syllabus|class_notes|classes|school|null — READ-ONLY lookup, changes nothing. web = trusted sites only: maa (AMC/AIME/USAMO dates, qualifying scores, rules), usaaio (USAAIO rounds, deadlines, news), wikipedia (general facts and concepts). mine = the student's own saved records in full: every grade with its history, all assignments including finished and past ones, missing/zero work, exams, events, logged study time per goal, worksheets, inbox messages, saved goals, plus syllabus/course contexts, recent class notes, classes/teachers, and school schedule/rules. Use it when the Background doesn't hold the answer (\"when is the AIME\", \"what was my chem grade last week\", \"how many hours of USAAIO this month\", \"which physics assignments did I finish\", \"what is entropy\", \"what did we cover in bio\", \"who teaches chem\"). Live Canvas announcements/modules/syllabus -> ask_canvas. Make no schedule changes in the same turn",
   timer: "action:start|pause|resume|stop, target:string|null (bucket key or task words)",
   draft_email: "to:string (email or who, e.g. 'counselor'), subject:string, body:string, reason:string — creates a draft the student reviews; never sends",
   check_in: "mood:1-5 (1 rough .. 5 great) — the student said how they feel",
@@ -915,6 +916,7 @@ export function validateCalls(raw: unknown): ToolCall[] {
     if (tool === "ask_canvas" && args.what == null) args.what = args.ask ?? args.ask_type ?? args.type;
     if (tool === "look_up") {
       if (args.query == null) args.query = args.q ?? args.question ?? args.search ?? "";
+      if (args.topic === "teachers") args.topic = "classes";
       if (args.source == null) args.source = args.topic != null && args.site == null ? "mine" : "web";
       if (args.source === "web" && !args.site) {
         const q = String(args.query).toLowerCase();
@@ -980,7 +982,17 @@ export function validateCalls(raw: unknown): ToolCall[] {
       mark_done: () => typeof args.task_query === "string",
       look_up: () => typeof args.query === "string" && args.query.length <= 200
         && (args.source === "mine" || (args.source === "web" && args.query.trim() !== "" && ["maa", "usaaio", "wikipedia"].includes(String(args.site))))
-        && (args.topic == null || ["grades", "assignments", "exams", "events", "study_time", "worksheets", "inbox", "goals"].includes(String(args.topic))),
+        && (args.topic == null || ["grades", "assignments", "exams", "events", "study_time", "worksheets", "inbox", "goals", "syllabus", "class_notes", "classes", "school"].includes(String(args.topic))),
+      inspect_knowledge: () => {
+        if (args.topic == null) args.topic = "all";
+        if (args.topic === "teachers") args.topic = "classes";
+        if (args.query == null && typeof args.q === "string") args.query = args.q;
+        if (typeof args.query === "string") args.query = args.query.slice(0, 200);
+        if (typeof args.course === "string") args.course = args.course.slice(0, 80);
+        return ["all", "school", "classes", "syllabus", "homework", "class_notes", "graph"].includes(String(args.topic))
+          && (args.course == null || typeof args.course === "string")
+          && (args.query == null || typeof args.query === "string");
+      },
       ask_canvas: () => ["grades", "assignments", "announcements", "modules", "syllabus", "courses"].includes(String(args.what)),
       timer: () => ["start", "pause", "resume", "stop"].includes(String(args.action)),
       draft_email: () => typeof args.to === "string" && typeof args.subject === "string" && typeof args.body === "string",
@@ -1133,7 +1145,10 @@ export function intendedTools(text: string): Set<ToolName> {
   on("set_load", /hard|easy|difficult|brutal|tough|simple|difficulty|\bload\b|intense|killer/);
   on("mark_done", /\bdone\b|finished|turned in|submitted|completed|handed in|already did/);
   on("ask_canvas", /grade|score|assignment|announcement|missing|syllabus|module|due\b|canvas|\bnews\b|what'?s (up|new) in/);
+  on("inspect_knowledge", /\b(school|class(es)?|syllabus|syllabi|homework|hw|class notes?|lecture notes?|what (are|is) we (doing|covering|learning)|current unit|module|teacher|period|bell schedule|study graph|knowledge graph|bottleneck|bridge)\b/);
+  on("inspect_knowledge", /\b(plan|prepare|study for|catch up|get ready|prioritize|what should i|how should i|schedule|work on|finish|do)\b.{0,60}\b(homework|hw|assignment|test|quiz|exam|syllabus|class|school|bio|chem|physics|calc|math|english|history|spanish)\b/);
   on("look_up", /\b(when is|when's|when does|what date|deadline|look (it |that )?up|search|google|what is|what's an?|who (is|was)|define|meaning of|wiki|aime|amc|usamo|usaaio|olympiad|history|how many|how much time|logged|last (week|month)|this month|finished|completed|average|grades?|scores?|assignments?|exams?|tests?|inbox|emails?|worksheets?|goals?)\b/);
+  on("look_up", /\b(syllabus|class notes?|lecture|what (did|do) we (cover|learn|do) in|covered in class|teacher|who teaches|period|bell schedule|school (hours|schedule|rules)|which classes)\b/);
   on("timer", /timer|focus|pomodoro|session|\bpause\b|\bresume\b|start (studying|working)|let'?s (study|work)/);
   on("draft_email", /email|e-mail|\bmail\b|write to|message (my|the)|reply to|counselor|teacher/);
   on("check_in", /feel|tired|burnt|burned out|exhausted|stress|great|awesome|motivated|sad|ugh|rough|meh|overwhelmed|anxious|happy|energ/);

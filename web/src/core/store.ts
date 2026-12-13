@@ -3,7 +3,7 @@
 // the client re-applies its pending edits on top of the server's document and retries.
 
 import { fmtLocal } from "./time";
-import { defaultState, type BrowserUsage, type BrowserUsageDay, type State, type Subtimer, type SubtimerStatus } from "./types";
+import { defaultState, type BrowserUsage, type BrowserUsageDay, type ClassNoteNode, type State, type Subtimer, type SubtimerStatus } from "./types";
 
 const DB = "study-relay", STORE = "kv";
 
@@ -88,6 +88,183 @@ export function httpTransport(base = ""): Transport {
   };
 }
 
+/** Lightweight mirrors of the relay's teacher-profile / course-context knowledge
+ *  (server/state.go). Kept structural here so normalize() can preserve them even
+ *  though older documents (and older clients) may not carry them. */
+export interface VoiceSignatureLike {
+  centroid_hz: number;
+  zcr: number;
+  energy: number;
+  samples: number;
+}
+
+export interface TeacherProfileLike {
+  class_name: string;
+  teacher: string;
+  subject: string;
+  keywords: Record<string, number>;
+  hours: number[];
+  weekdays: number[];
+  voice?: VoiceSignatureLike;
+  note_count: number;
+  confirmed_count: number;
+  updated_at: string;
+}
+
+export interface CourseContextLike {
+  course: string;
+  course_id: string;
+  teacher: string;
+  period: string;
+  syllabus: string;
+  current_unit: string;
+  modules: (string | Record<string, string | number | boolean>)[];
+  announcements: (string | Record<string, string | number | boolean>)[];
+  updated_at: string;
+}
+
+function clampStr(v: unknown, max: number): string {
+  return typeof v === "string" ? v.trim().slice(0, max) : "";
+}
+
+function finiteNumber(v: unknown, fallback = 0): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function sanitizeStringList(v: unknown, cap: number): (string | Record<string, string | number | boolean>)[] {
+  if (!Array.isArray(v)) return [];
+  const out: (string | Record<string, string | number | boolean>)[] = [];
+  for (const item of v.slice(0, cap)) {
+    if (typeof item === "string") {
+      const s = item.trim().slice(0, 200);
+      if (s) out.push(s);
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const rec: Record<string, string | number | boolean> = {};
+      for (const [k, val] of Object.entries(item as Record<string, unknown>).slice(0, 12)) {
+        if (typeof val === "string") rec[k.slice(0, 40)] = val.trim().slice(0, 200);
+        else if (typeof val === "boolean") rec[k.slice(0, 40)] = val;
+        else if (typeof val === "number" && Number.isFinite(val)) rec[k.slice(0, 40)] = val;
+      }
+      if (Object.keys(rec).length) out.push(rec);
+    }
+  }
+  return out;
+}
+
+function normalizeClassNoteNodesForStore(raw: unknown): ClassNoteNode[] {
+  if (!Array.isArray(raw)) return [];
+  const kinds = new Set(["concept", "term", "procedure", "example"]);
+  const sources = new Set(["graph", "transcript", "distill", "manual", "server"]);
+  const seen = new Set<string>();
+  const out: ClassNoteNode[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Record<string, unknown>;
+    const label = clampStr(r.label, 80);
+    if (!label) continue;
+    const className = clampStr(r.class_name, 60);
+    const key = `${className.toLowerCase()}|${label.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48);
+    const node: ClassNoteNode = {
+      id: clampStr(r.id, 80) || slug || `node-${out.length + 1}`,
+      class_name: className,
+      label,
+    };
+    const detail = clampStr(r.detail, 240);
+    if (detail) node.detail = detail;
+    if (kinds.has(String(r.kind))) node.kind = r.kind as ClassNoteNode["kind"];
+    const subject = clampStr(r.subject, 60);
+    if (subject) node.subject = subject;
+    if (sources.has(String(r.source))) node.source = r.source as ClassNoteNode["source"];
+    if (r.seen_count != null && Number.isFinite(Number(r.seen_count))) node.seen_count = Math.max(0, Math.min(99999, Math.round(Number(r.seen_count))));
+    const lastSeen = clampStr(r.last_seen_at, 40);
+    if (lastSeen) node.last_seen_at = lastSeen;
+    if (typeof r.updated_at === "number" && Number.isFinite(r.updated_at)) node.updated_at = r.updated_at;
+    out.push(node);
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
+function normalizeTeacherProfiles(raw: unknown): TeacherProfileLike[] {
+  if (!Array.isArray(raw)) return [];
+  const out: TeacherProfileLike[] = [];
+  for (const item of raw.slice(0, 40)) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Record<string, unknown>;
+    const className = clampStr(r.class_name, 60);
+    const teacher = clampStr(r.teacher, 60);
+    if (!className && !teacher) continue;
+    const keywords: Record<string, number> = {};
+    if (r.keywords && typeof r.keywords === "object" && !Array.isArray(r.keywords)) {
+      for (const [k, v] of Object.entries(r.keywords as Record<string, unknown>).slice(0, 80)) {
+        const key = k.trim().slice(0, 40);
+        const val = Number(v);
+        if (key && Number.isFinite(val)) keywords[key] = Math.max(0, Math.min(10, val));
+      }
+    }
+    const numList = (v: unknown, cap: number, maxVal?: number): number[] =>
+      Array.isArray(v) ? v.slice(0, cap).map((x) => Number(x)).filter((n) => Number.isFinite(n)).map((n) => (maxVal === undefined ? n : Math.max(0, Math.min(maxVal, n)))) : [];
+    const profile: TeacherProfileLike = {
+      class_name: className,
+      teacher,
+      subject: clampStr(r.subject, 60),
+      keywords,
+      hours: numList(r.hours, 24),
+      weekdays: numList(r.weekdays, 7, 7),
+      note_count: Math.max(0, Math.min(100000, Math.round(finiteNumber(r.note_count)))),
+      confirmed_count: Math.max(0, Math.min(100000, Math.round(finiteNumber(r.confirmed_count)))),
+      updated_at: clampStr(r.updated_at, 40),
+    };
+    if (r.voice && typeof r.voice === "object" && !Array.isArray(r.voice)) {
+      const voice = r.voice as Record<string, unknown>;
+      profile.voice = {
+        centroid_hz: Math.max(0, Math.min(20000, finiteNumber(voice.centroid_hz))),
+        zcr: Math.max(0, Math.min(1, finiteNumber(voice.zcr))),
+        energy: Math.max(0, Math.min(1, finiteNumber(voice.energy))),
+        samples: Math.max(0, Math.min(100000, Math.round(finiteNumber(voice.samples)))),
+      };
+    }
+    out.push(profile);
+  }
+  return out;
+}
+
+function normalizeCourseContexts(raw: unknown): CourseContextLike[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CourseContextLike[] = [];
+  for (const item of raw.slice(0, 40)) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Record<string, unknown>;
+    const course = clampStr(r.course, 80);
+    const courseId = clampStr(r.course_id, 80);
+    if (!course && !courseId) continue;
+    out.push({
+      course,
+      course_id: courseId,
+      teacher: clampStr(r.teacher, 60),
+      period: clampStr(r.period, 40),
+      syllabus: clampStr(r.syllabus, 3000),
+      current_unit: clampStr(r.current_unit, 120),
+      modules: sanitizeStringList(r.modules, 50),
+      announcements: sanitizeStringList(r.announcements, 50),
+      updated_at: clampStr(r.updated_at, 40),
+    });
+  }
+  return out;
+}
+
+/** Key-sorted JSON so two documents can be compared regardless of key order. */
+function stableStringify(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return `[${v.map(stableStringify).join(",")}]`;
+  const rec = v as Record<string, unknown>;
+  return `{${Object.keys(rec).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(rec[k])}`).join(",")}}`;
+}
+
 /** Fill fields an older document may lack. */
 export function normalize(s: Partial<State> | null | undefined): State {
   const d = defaultState();
@@ -137,6 +314,18 @@ export function normalize(s: Partial<State> | null | undefined): State {
     delete st.timer.active_subtimer_id;
   }
   st.meta = { ...d.meta, ...(s?.meta ?? {}), at_risk: s?.meta?.at_risk ?? [] };
+  // Class-note knowledge graph nodes (absent on older documents: keep absent).
+  if (s?.class_note_nodes != null) {
+    st.class_note_nodes = normalizeClassNoteNodesForStore(s.class_note_nodes);
+  } else delete st.class_note_nodes;
+  // Teacher profiles / course contexts mirror server knowledge that older
+  // clients may not type yet; preserve + sanitize them verbatim when present.
+  const extra = st as unknown as Record<string, unknown>;
+  const rawExtra = (s ?? {}) as unknown as Record<string, unknown>;
+  if (rawExtra.teacher_profiles != null) extra.teacher_profiles = normalizeTeacherProfiles(rawExtra.teacher_profiles);
+  else delete extra.teacher_profiles;
+  if (rawExtra.course_contexts != null) extra.course_contexts = normalizeCourseContexts(rawExtra.course_contexts);
+  else delete extra.course_contexts;
   return st;
 }
 
@@ -211,6 +400,30 @@ export class Store {
   private timer: ReturnType<typeof setInterval> | null = null;
   private onVisibility = () => { if (typeof document !== "undefined" && !document.hidden) void this.pull(); };
   private persistError = "";
+  /** True once a server document has been pulled or pushed successfully (or the
+   *  caller vouches for the loaded state via markSystemSynced). Until then the
+   *  local state may just be the blank defaultState() of a fresh/unauthenticated
+   *  browser, which must never be treated as conflicting offline edits. */
+  private syncedOnce = false;
+
+  get hasSynced(): boolean {
+    return this.syncedOnce;
+  }
+
+  /** Vouch that the current state came from a trusted source (e.g. restored
+   *  with a server version) so the next rebase treats pending edits as real. */
+  markSystemSynced(): void {
+    this.syncedOnce = true;
+  }
+
+  private isCleanDefaultState(): boolean {
+    const probe = structuredClone(this.state) as State;
+    if (probe.meta) {
+      delete probe.meta.put_id;
+      probe.meta.updated_at = "";
+    }
+    return stableStringify(normalize(probe)) === stableStringify(normalize(defaultState()));
+  }
 
   constructor(private transport: Transport | null, private persist = true) {}
 
@@ -224,7 +437,7 @@ export class Store {
   async load(): Promise<void> {
     if (this.persist) {
       const saved = await kvGet<{ version: number; state: State; unsent?: boolean; pendingCount?: number }>("doc");
-      if (saved) { this.state = normalize(saved.state); this.version = saved.version; this.revision++; }
+      if (saved) { this.state = normalize(saved.state); this.version = saved.version; this.revision++; if (saved.version > 0) this.syncedOnce = true; }
       const kept = await kvGet<State | null>("unsent");
       if (kept) this.offline = normalize(kept);
       if (saved?.unsent) {
@@ -267,6 +480,9 @@ export class Store {
       else delete st.browser_usage;
       this.afterMutate?.(st);
     };
+    // Tag whole-document replacements: a replace() authored against the blank
+    // pre-auth default must never replay over a real server document (see rebase).
+    (m as Mutation & { __storeReplace?: boolean }).__storeReplace = true;
     m(this.state);
     this.revision++;
     this.pending.push(m);
@@ -312,6 +528,19 @@ export class Store {
       this.tried.delete(putId);
       this.pending = this.pending.slice(Math.min(held, this.pending.length));
     }
+    const preAuth = !this.syncedOnce && this.version === 0;
+    if (preAuth) {
+      // Never synced yet: local state may be the blank defaultState() of a fresh
+      // or unauthenticated (401/403) browser. Do not snapshot it as a conflicting
+      // offline edit, and drop whole-document replace()s authored against it.
+      // Plain field edits still replay onto the server document below.
+      this.pending = this.pending.filter((m) => !(m as Mutation & { __storeReplace?: boolean }).__storeReplace);
+      if (this.unsent && !this.isCleanDefaultState()) {
+        this.offline = structuredClone(this.state);
+        this.persistKv("unsent", this.offline);
+      }
+      this.unsent = false;
+    }
     if (held === undefined || r.version !== this.version + 1) { // else: our own save, nothing newer on top of it
       if (this.unsent) {
         this.offline = structuredClone(this.state);
@@ -329,6 +558,7 @@ export class Store {
       this.unsent = false;
     }
     this.version = r.version;
+    this.syncedOnce = true;
     this.save();
   }
 
@@ -345,6 +575,7 @@ export class Store {
       if (this.flushing || this.version !== before) return false; // it went out meanwhile; this copy is old
       if (r.version === this.version && !this.pending.length) {
         this.status = "synced";
+        this.syncedOnce = true;
         if (prevStatus !== "synced") this.emit();
         return false;
       }
@@ -377,6 +608,7 @@ export class Store {
           const r = await this.transport!.put(this.version, this.state);
           if (r.ok) {
             this.version = r.version;
+            this.syncedOnce = true;
             this.pending = this.pending.slice(sent);
             this.tried.delete(id);
             this.unsent = false;

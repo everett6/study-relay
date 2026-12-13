@@ -322,6 +322,64 @@ export function browserFocusLines(state: State, now: Date): string {
   return lines.join("\n");
 }
 
+/** School bell schedule plus each class's teacher, period, current unit/modules and a syllabus highlight. */
+export function schoolClassLines(state: State, now?: Date, maxCourses = 8): string {
+  const dn = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const r = state.rules;
+  const ends = Object.entries(r.school_end_by_day ?? {}).map(([d, t]) => `${dn[+d]} ${t}`).join(", ");
+  const offDays = now ? (r.no_school_dates ?? []).filter((d) => d >= fmtDate(now)).slice(0, 6).join(", ") : "";
+  const head = `School: ${r.school_days.map((d) => dn[d]).join("/")} ${r.school_start}-${r.school_end}${ends ? ` (out ${ends})` : ""}` +
+    `${r.commute_min ? `, commute ${r.commute_min}m` : ""}${offDays ? `; no school ${offDays}` : ""}`;
+  const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
+  const ctxs = state.course_contexts ?? [];
+  if (ctxs.length) {
+    const lines = ctxs.slice(0, maxCourses).map((c) => {
+      const who = [c.teacher, c.period].filter(Boolean).join(", ");
+      const bits: string[] = [];
+      if (c.current_unit) bits.push(`now: ${c.current_unit}`);
+      if (c.modules?.length) bits.push(`modules: ${c.modules.slice(-4).join(", ")}`);
+      if (c.syllabus) bits.push(`syllabus: ${clip(c.syllabus, 180)}`);
+      if (c.announcements?.length) bits.push(`announcement: ${clip(c.announcements[0], 120)}`);
+      return `- ${c.course}${who ? ` (${who})` : ""}${bits.length ? ` — ${bits.join("; ")}` : ""}`;
+    });
+    return `${head}\nClasses:\n${lines.join("\n")}`;
+  }
+  // Fall back to the courses we know from grades/tasks so the model still knows the classes.
+  const names = [...new Set([
+    ...(state.grades ?? []).map((g) => g.course),
+    ...state.tasks.filter((t) => t.status === "open").map((t) => t.course),
+  ].filter(Boolean))].slice(0, maxCourses);
+  if (!names.length) return head;
+  return `${head}\nClasses: ${names.join(", ")}`;
+}
+
+/** Recent lecture summaries, learned teacher profiles, and the concepts actually covered in class. */
+export function classNotesLines(state: State, now?: Date, maxNotes = 5): string {
+  const clip = (s: string, n: number) => s.replace(/\s+/g, " ").trim().slice(0, n);
+  const notes = [...(state.class_notes ?? [])]
+    .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? ""))
+    .slice(0, maxNotes);
+  const lines: string[] = [];
+  for (const n of notes) {
+    const bits: string[] = [];
+    if (n.teacher) bits.push(n.teacher);
+    if (n.nodes_count != null) bits.push(`${n.nodes_count} concepts`);
+    const summary = n.summary ? clip(n.summary, 200) : "";
+    lines.push(`- ${(n.created_at ?? "").slice(0, 10)} ${n.class_name}${bits.length ? ` (${bits.join(", ")})` : ""}${summary ? `: ${summary}` : ""}`);
+  }
+  const profiles = (state.teacher_profiles ?? []).slice(0, 6);
+  for (const p of profiles) {
+    const top = Object.entries(p.keywords ?? {}).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([k]) => k);
+    if (top.length) lines.push(`- ${p.class_name}${p.teacher ? ` (${p.teacher})` : ""} learned terms: ${top.join(", ")}`);
+  }
+  const nodes = [...(state.class_note_nodes ?? [])]
+    .sort((a, b) => (b.seen_count ?? 0) - (a.seen_count ?? 0) || (b.last_seen_at ?? "").localeCompare(a.last_seen_at ?? ""))
+    .slice(0, 12);
+  if (nodes.length) lines.push(`Learned concepts: ${nodes.map((n) => n.label).join(", ")}`);
+  void now;
+  return lines.join("\n");
+}
+
 /** Compact GraphRAG summary (weaknesses -> concepts -> worksheets/tasks/sessions) strictly within maxTokens. */
 export function studyGraphLines(state: State, query: string, now: Date, maxTokens = 300): string {
   if (maxTokens < 15) return "";
@@ -330,11 +388,13 @@ export function studyGraphLines(state: State, query: string, now: Date, maxToken
   const hasGrades = (state.grades ?? []).some((g) => g.score != null && !g.ignore && !isPianoItem({ title: g.course }));
   const hasFlags = (state.flags ?? []).some((f) => f.status !== "dismissed" && !isPianoItem(f));
   const hasProblems = ((state as State & { problems?: unknown[] }).problems ?? []).length > 0;
+  const hasCourseContexts = (state.course_contexts ?? []).some((c) => c.course && !isPianoItem({ title: c.course }));
+  const hasClassNotes = (state.class_notes ?? []).length > 0 || (state.class_note_nodes ?? []).length > 0;
   const hasSubtimerWeakness = (state.sessions ?? []).some((s) =>
     (s.subtimers ?? []).some((sub) => sub.status === "review" || sub.elapsed_sec >= 720),
   ) || (state.timer?.state !== "idle" && (state.timer?.subtimers ?? []).some((sub) => sub.status === "review" || sub.elapsed_sec >= 720));
 
-  if (!hasTasks && !hasWorksheets && !hasGrades && !hasFlags && !hasProblems && !hasSubtimerWeakness) {
+  if (!hasTasks && !hasWorksheets && !hasGrades && !hasFlags && !hasProblems && !hasSubtimerWeakness && !hasCourseContexts && !hasClassNotes) {
     return "";
   }
 

@@ -55,6 +55,12 @@ type State struct {
 	// ClassNoteNodes are persistent concept nodes distilled from lectures; they prime
 	// transcription context and feed the Study Graph. Capped at 200 (see normalizeWeek).
 	ClassNoteNodes []ClassNoteNode `json:"class_note_nodes,omitempty"`
+	// CourseContexts are per-course syllabus/teacher/unit snapshots (mirrors web
+	// types.ts CourseContext). Capped at 40.
+	CourseContexts []CourseContext `json:"course_contexts,omitempty"`
+	// TeacherProfiles are learned per-class teacher/voice/keyword profiles used by
+	// the class-note classifier (mirrors web types.ts TeacherClassProfile). Capped at 40.
+	TeacherProfiles []TeacherClassProfile `json:"teacher_profiles,omitempty"`
 }
 
 // LinkedAccount is one named contributor link. The raw token is shown to the owner once at
@@ -76,14 +82,142 @@ type LinkedAccount struct {
 
 // ClassNoteRecord is one saved class-note transcript in the recent-history list.
 type ClassNoteRecord struct {
-	ID        string  `json:"id"`
-	ClassName string  `json:"class_name"`
-	FileName  string  `json:"file_name"`
-	URL       string  `json:"url,omitempty"`
-	Summary   string  `json:"summary,omitempty"`
-	CreatedAt string  `json:"created_at"`
-	Chars     int     `json:"chars"`
-	Seconds   float64 `json:"seconds,omitempty"`
+	ID                       string  `json:"id"`
+	ClassName                string  `json:"class_name"`
+	FileName                 string  `json:"file_name"`
+	URL                      string  `json:"url,omitempty"`
+	Summary                  string  `json:"summary,omitempty"`
+	CreatedAt                string  `json:"created_at"`
+	Chars                    int     `json:"chars"`
+	Seconds                  float64 `json:"seconds,omitempty"`
+	Teacher                  string  `json:"teacher,omitempty"`
+	NodesCount               int     `json:"nodes_count,omitempty"`
+	ClassificationConfidence float64 `json:"classification_confidence,omitempty"`
+	AutoSent                 bool    `json:"auto_sent,omitempty"`
+	DistilledAt              string  `json:"distilled_at,omitempty"`
+	// ClientID is the web client's stable per-transcript idempotency key
+	// (cn-…); POST /api/class-notes dedupes on it so lost-response retries
+	// do not double-upload or double-count teacher profiles.
+	ClientID string `json:"client_id,omitempty"`
+}
+
+// CourseContext mirrors web types.ts CourseContext: one course's syllabus,
+// teacher, period, current unit, modules and announcements.
+// Modules/Announcements are []json.RawMessage so object entries (with
+// arbitrary scalar fields, as web store.ts preserves) round-trip losslessly;
+// plain-string entries stay plain strings. See decodeStringList.
+type CourseContext struct {
+	Course        string            `json:"course"`
+	CourseID      string            `json:"course_id,omitempty"`
+	Teacher       string            `json:"teacher,omitempty"`
+	Period        string            `json:"period,omitempty"`
+	Syllabus      string            `json:"syllabus,omitempty"`
+	CurrentUnit   string            `json:"current_unit,omitempty"`
+	Modules       []json.RawMessage `json:"modules,omitempty"`
+	Announcements []json.RawMessage `json:"announcements,omitempty"`
+	UpdatedAt     string            `json:"updated_at,omitempty"`
+}
+
+// moduleNames extracts display names from module/announcement entries
+// (plain string, or object name/title/label/text field).
+func moduleNames(list []json.RawMessage) []string {
+	out := make([]string, 0, len(list))
+	for _, raw := range list {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			if strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+			continue
+		}
+		var o map[string]any
+		if err := json.Unmarshal(raw, &o); err != nil {
+			continue
+		}
+		for _, k := range []string{"name", "title", "label", "text"} {
+			if v, ok := o[k].(string); ok && strings.TrimSpace(v) != "" {
+				out = append(out, strings.TrimSpace(v))
+				break
+			}
+		}
+	}
+	return out
+}
+
+// UnmarshalJSON tolerates modules/announcements given as objects
+// ({"name":...}) as well as plain strings, preserving entries verbatim.
+func (c *CourseContext) UnmarshalJSON(data []byte) error {
+	type alias CourseContext
+	aux := &struct {
+		Modules       json.RawMessage `json:"modules"`
+		Announcements json.RawMessage `json:"announcements"`
+		*alias
+	}{alias: (*alias)(c)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	c.Modules = decodeStringList(aux.Modules)
+	c.Announcements = decodeStringList(aux.Announcements)
+	return nil
+}
+
+func decodeStringList(raw json.RawMessage) []json.RawMessage {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil
+	}
+	out := make([]json.RawMessage, 0, len(items))
+	for _, it := range items {
+		// Keep strings and objects verbatim; drop other scalars.
+		trimmed := bytesTrimSpace(it)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if trimmed[0] == '"' || trimmed[0] == '{' {
+			out = append(out, append(json.RawMessage(nil), it...))
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t' || b[0] == '\n' || b[0] == '\r') {
+		b = b[1:]
+	}
+	return b
+}
+
+// VoiceSignature is a teacher's voice fingerprint (mirrors web types.ts).
+// Fields are required (no omitempty) to match the TS required numbers.
+type VoiceSignature struct {
+	CentroidHz float64 `json:"centroid_hz"`
+	ZCR        float64 `json:"zcr"`
+	Energy     float64 `json:"energy"`
+	Samples    int     `json:"samples"`
+}
+
+// TeacherClassProfile mirrors web types.ts TeacherClassProfile: what the
+// classifier learned about one class/teacher (keywords, typical hours and
+// weekdays, voice fingerprint, note/confirmed counts). Keywords/hours/
+// weekdays/note_count/updated_at are required in TS, so no omitempty here;
+// sanitizeTeacherProfile guarantees non-nil map/slices.
+type TeacherClassProfile struct {
+	ClassName      string             `json:"class_name"`
+	Teacher        string             `json:"teacher,omitempty"`
+	Subject        string             `json:"subject,omitempty"`
+	Keywords       map[string]float64 `json:"keywords"`
+	Hours          []float64          `json:"hours"`
+	Weekdays       []float64          `json:"weekdays"`
+	Voice          *VoiceSignature    `json:"voice,omitempty"`
+	NoteCount      int                `json:"note_count"`
+	ConfirmedCount int                `json:"confirmed_count,omitempty"`
+	UpdatedAt      string             `json:"updated_at"`
 }
 
 // ClassNoteNode is one persistent concept node distilled from class lectures
@@ -487,6 +621,12 @@ func (s *State) normalizeWeek(now time.Time) {
 	if len(s.ClassNoteNodes) > 200 {
 		s.ClassNoteNodes = s.ClassNoteNodes[len(s.ClassNoteNodes)-200:]
 	}
+	if len(s.CourseContexts) > 40 {
+		s.CourseContexts = s.CourseContexts[len(s.CourseContexts)-40:]
+	}
+	if len(s.TeacherProfiles) > 40 {
+		s.TeacherProfiles = s.TeacherProfiles[len(s.TeacherProfiles)-40:]
+	}
 }
 
 const weeklyRotationDecisionKey = "weekly-rotation-2026-12"
@@ -613,6 +753,12 @@ func (s *State) fillDefaults() {
 	}
 	if len(s.ClassNoteNodes) > 200 {
 		s.ClassNoteNodes = s.ClassNoteNodes[len(s.ClassNoteNodes)-200:]
+	}
+	if len(s.CourseContexts) > 40 {
+		s.CourseContexts = s.CourseContexts[len(s.CourseContexts)-40:]
+	}
+	if len(s.TeacherProfiles) > 40 {
+		s.TeacherProfiles = s.TeacherProfiles[len(s.TeacherProfiles)-40:]
 	}
 	if len(s.Inbox) > 200 {
 		s.Inbox = s.Inbox[len(s.Inbox)-200:]

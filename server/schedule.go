@@ -270,7 +270,7 @@ func freeGapsOpt(r Rules, day time.Time, events []Event, blocks []Block, now tim
 		if isSlotHoldTitle(f.Kind, f.Title) {
 			continue
 		}
-		if includeSoftBuffers && (f.Kind == "buffer" || f.Kind == "dinner" || f.Kind == "prep") {
+		if includeSoftBuffers && (f.Kind == "buffer" || f.Kind == "prep") { // dinner stays protected
 			continue
 		}
 		cut(f.S, f.E)

@@ -196,6 +196,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /api/counselor/digest", s.auth(s.counselorDigestHTTP))
 	mux.HandleFunc("GET /api/report/transcript", s.auth(s.transcriptHTTP))
 	mux.HandleFunc("GET /api/study-graph", s.auth(s.studyGraphHTTP))
+	mux.HandleFunc("GET /api/knowledge", s.auth(s.knowledgeHTTP))
 	mux.HandleFunc("OPTIONS /api/extension/status", s.extCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
 	mux.HandleFunc("GET /api/extension/status", s.extCORS(s.auth(s.extensionStatusHTTP)))
 	mux.HandleFunc("OPTIONS /api/usage/browser", s.extCORS(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
@@ -219,6 +220,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /api/parent/link", s.auth(s.parentLinkHTTP))
 	mux.HandleFunc("POST /api/parent/link/off", s.auth(s.parentLinkOffHTTP))
 	mux.HandleFunc("POST /api/class-notes", s.auth(s.classNotesHTTP))
+	mux.HandleFunc("POST /api/class-notes/profile", s.auth(s.classNotesProfileHTTP))
 	mux.HandleFunc("GET /api/class-notes/status", s.auth(s.classNotesStatusHTTP))
 	mux.HandleFunc("POST /api/class-notes/transcribe", s.auth(s.classNotesTranscribeHTTP))
 	mux.HandleFunc("POST /api/class-notes/folder", s.auth(s.classNotesFolderHTTP))
@@ -368,6 +370,11 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		BaseVersion int64  `json:"base_version"`
 		State       *State `json:"state"`
+		// ClearKnowledge is the explicit escape hatch for the anti-clobber
+		// preservation below: when true, empty knowledge slices in the posted
+		// state intentionally clear the server's copies (instead of a fresh
+		// browser silently resurrecting them forever).
+		ClearKnowledge bool `json:"clear_knowledge,omitempty"`
 	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, 4*maxStateBytes))
 	if err := dec.Decode(&body); err != nil || body.State == nil {
@@ -387,11 +394,35 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 	// Linked-account token hashes never travel to the browser: keep the server's copy
 	// (and any revocation) unless the browser sent the full list back unchanged.
 	body.State.LinkedAccounts = mergeLinkedAccounts(body.State.LinkedAccounts, cur.LinkedAccounts)
-	if len(body.State.ClassNotes) == 0 && len(cur.ClassNotes) > 0 {
-		body.State.ClassNotes = cur.ClassNotes
+	// Sanitize knowledge slices on the sync path too (same caps as the
+	// class-notes endpoints) so a knowledge-heavy payload cannot blow the
+	// store size cap with unclamped fields.
+	body.State.TeacherProfiles = sanitizeTeacherProfiles(body.State.TeacherProfiles)
+	body.State.CourseContexts = sanitizeCourseContexts(body.State.CourseContexts)
+	body.State.ClassNoteNodes = sanitizeClassNoteNodes(body.State.ClassNoteNodes, "")
+	for i := range body.State.ClassNotes {
+		body.State.ClassNotes[i].Teacher = clampRunes(body.State.ClassNotes[i].Teacher, 60)
+		body.State.ClassNotes[i].ClassificationConfidence = finiteClamp(body.State.ClassNotes[i].ClassificationConfidence, 0, 1)
+		body.State.ClassNotes[i].Seconds = finiteClamp(body.State.ClassNotes[i].Seconds, 0, 86400)
+		if body.State.ClassNotes[i].NodesCount < 0 {
+			body.State.ClassNotes[i].NodesCount = 0
+		}
 	}
-	if len(body.State.ClassNoteNodes) == 0 && len(cur.ClassNoteNodes) > 0 {
-		body.State.ClassNoteNodes = cur.ClassNoteNodes
+	// Anti-clobber: a fresh/blank browser must not wipe server knowledge.
+	// Explicit clear_knowledge=true opts out (intentional clear).
+	if !body.ClearKnowledge {
+		if len(body.State.ClassNotes) == 0 && len(cur.ClassNotes) > 0 {
+			body.State.ClassNotes = cur.ClassNotes
+		}
+		if len(body.State.ClassNoteNodes) == 0 && len(cur.ClassNoteNodes) > 0 {
+			body.State.ClassNoteNodes = cur.ClassNoteNodes
+		}
+		if len(body.State.TeacherProfiles) == 0 && len(cur.TeacherProfiles) > 0 {
+			body.State.TeacherProfiles = cur.TeacherProfiles
+		}
+		if len(body.State.CourseContexts) == 0 && len(cur.CourseContexts) > 0 {
+			body.State.CourseContexts = cur.CourseContexts
+		}
 	}
 	body.State.Meta.UpdatedBy = "browser"
 	body.State.Meta.UpdatedAt = s.now().Format(localLayout)

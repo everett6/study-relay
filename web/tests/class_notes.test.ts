@@ -11,6 +11,13 @@ import {
   normalizeClassNoteNodes, mergeClassNoteNodes, buildNodePrompt, buildWhisperPrompt,
   extractNodesFromText, nodesFromDistill, parseDistilledConcepts, nodesFromMarkdown,
   serializeNodesMarkdown, nodesForClass, MAX_CLASS_NOTE_NODES, WHISPER_PROMPT_MAX,
+  spectralCentroidHz, zeroCrossingRate, highBandEnergyRatio, voiceSignatureFromSamples,
+  analyzeAudioBlobVoice, mergeVoiceSignatures,
+  tokenizeForKeywords, normalizeTeacherClassProfiles, classifyTeacherClass, updateTeacherClassProfile,
+  loadTeacherProfiles, saveTeacherProfiles, loadAutoSendEnabled, saveAutoSendEnabled,
+  buildOfflineSummary, queuePendingClassNote, loadPendingClassNote, loadPendingClassNotes, clearPendingClassNote,
+  discardPendingClassNote, retryPendingClassNote, retryPendingClassNotes, finishClassAndSendToCloud, MAX_PENDING_SEND_ATTEMPTS,
+  type TeacherClassProfile, type VoiceSignature,
 } from "../src/app/classNotes";
 import {
   normalizeLinkedAccount, normalizeLinkedAccounts, emptyDraft, draftToPayload,
@@ -96,7 +103,7 @@ describe("Drive folder + history helpers", () => {
 
   it("normalizes the older status shape (no folder/history)", () => {
     const s = normalizeClassNotesStatus({ transcriber: "browser", drive: false });
-    expect(s).toEqual({ transcriber: "browser", drive: false, folderId: "", saveAudio: false, history: [], nodes: [] });
+    expect(s).toEqual({ transcriber: "browser", drive: false, folderId: "", saveAudio: false, history: [], nodes: [], teacherProfiles: [], courseContexts: [] });
     expect(normalizeClassNotesStatus(null).transcriber).toBe("browser");
   });
 
@@ -305,5 +312,432 @@ describe("linkedAccountsView helpers", () => {
     const deleteFn = vi.fn(async () => ({}));
     await revokeLinkedAccount("acc 1", deleteFn as never);
     expect(deleteFn).toHaveBeenCalledWith("/api/linked/accounts/acc%201");
+  });
+});
+
+describe("acoustic voice features", () => {
+  it("spectral centroid of a single-bin spectrum is that bin's frequency", () => {
+    const mags = new Array(129).fill(0);
+    mags[10] = 5; // bin 10 of fftSize 256 at 8000 Hz -> 312.5 Hz
+    expect(spectralCentroidHz(mags, 8000, 256)).toBeCloseTo(312.5, 5);
+    expect(spectralCentroidHz([], 8000)).toBe(0);
+    expect(spectralCentroidHz([0, 0], 8000)).toBe(0);
+    expect(spectralCentroidHz([1, 1], 0)).toBe(0);
+  });
+
+  it("zero-crossing rate counts sign changes", () => {
+    expect(zeroCrossingRate([1, -1, 1, -1])).toBe(1);
+    expect(zeroCrossingRate([1, 1, 1])).toBe(0);
+    expect(zeroCrossingRate([])).toBe(0);
+    expect(zeroCrossingRate([0.5])).toBe(0);
+  });
+
+  it("high-band energy ratio is 0 for low-only and 1 for high-only spectra", () => {
+    const low = new Array(129).fill(0);
+    low[2] = 4;
+    expect(highBandEnergyRatio(low, 16000, 3000, 256)).toBe(0);
+    const high = new Array(129).fill(0);
+    high[100] = 4; // 6250 Hz
+    expect(highBandEnergyRatio(high, 16000, 3000, 256)).toBe(1);
+    expect(highBandEnergyRatio([0, 0], 16000)).toBe(0);
+  });
+
+  it("voiceSignatureFromSamples finds the centroid of a voiced sine and ignores silence", () => {
+    const sr = 16000;
+    const frames = 8;
+    const size = 1024;
+    const samples = new Float32Array(frames * size);
+    for (let i = 0; i < samples.length; i++) {
+      samples[i] = 0.5 * Math.sin(2 * Math.PI * 500 * i / sr);
+    }
+    const sig = voiceSignatureFromSamples(samples, sr, size);
+    expect(sig).not.toBeNull();
+    expect(sig!.centroid_hz).toBeGreaterThan(400);
+    expect(sig!.centroid_hz).toBeLessThan(650);
+    expect(sig!.samples).toBeGreaterThan(0);
+    expect(sig!.zcr).toBeGreaterThan(0);
+    expect(sig!.zcr).toBeLessThan(0.2);
+    expect(voiceSignatureFromSamples(new Float32Array(4096), sr)).toBeNull();
+    expect(voiceSignatureFromSamples([], sr)).toBeNull();
+  });
+
+  it("analyzeAudioBlobVoice returns null for an undecodable blob (unsupported in tests)", async () => {
+    const blob = new Blob(["not audio"], { type: "audio/webm" });
+    await expect(analyzeAudioBlobVoice(blob)).resolves.toBeNull();
+  });
+
+  it("mergeVoiceSignatures is sample-weighted and tolerant of missing sides", () => {
+    const a: VoiceSignature = { centroid_hz: 1000, zcr: 0.1, energy: 0.2, samples: 3 };
+    const b: VoiceSignature = { centroid_hz: 2000, zcr: 0.3, energy: 0.4, samples: 1 };
+    const merged = mergeVoiceSignatures(a, b)!;
+    expect(merged.centroid_hz).toBeCloseTo(1250, 5);
+    expect(merged.samples).toBe(4);
+    expect(mergeVoiceSignatures(undefined, b)).toEqual(b);
+    expect(mergeVoiceSignatures(a, null)).toEqual(a);
+    expect(mergeVoiceSignatures(null, null)).toBeUndefined();
+  });
+});
+
+describe("teacher/class profile learning", () => {
+  const bioText = "Mitosis chloroplast photosynthesis mitochondria enzyme substrate membrane";
+  const mathText = "integral derivative polynomial theorem congruence modulo factorization";
+
+  it("tokenizeForKeywords strips stopwords and short tokens", () => {
+    const toks = tokenizeForKeywords("The mitochondria and the Krebs cycle!");
+    expect(toks).toContain("mitochondria");
+    expect(toks).not.toContain("the");
+    expect(toks).not.toContain("and");
+  });
+
+  it("updateTeacherClassProfile creates a profile and learns keywords/hours/weekdays slowly", () => {
+    const when = new Date(2026, 0, 5, 9, 0, 0); // Monday 09:00 local
+    let profiles: TeacherClassProfile[] = [];
+    profiles = updateTeacherClassProfile(profiles, { className: "AP Bio", teacher: "Dr. Rivera", text: bioText, when });
+    expect(profiles).toHaveLength(1);
+    expect(profiles[0].class_name).toBe("AP Bio");
+    expect(profiles[0].teacher).toBe("Dr. Rivera");
+    expect(profiles[0].note_count).toBe(1);
+    expect(profiles[0].hours[9]).toBe(1);
+    expect(profiles[0].weekdays[0]).toBe(1); // Monday
+    expect(profiles[0].keywords.mitosis).toBeGreaterThan(0);
+    expect(profiles[0].keywords.the).toBeUndefined();
+
+    profiles = updateTeacherClassProfile(profiles, { className: "AP Bio", text: bioText, when });
+    expect(profiles[0].note_count).toBe(2);
+    expect(profiles[0].keywords.mitosis).toBeGreaterThan(0.5);
+    // Second class gets its own profile.
+    profiles = updateTeacherClassProfile(profiles, { className: "Algebra", text: mathText, when });
+    expect(profiles).toHaveLength(2);
+  });
+
+  it("keyword weights decay and stay capped at the top 60", () => {
+    let profiles = updateTeacherClassProfile([], { className: "Bio", text: bioText, when: new Date(2026, 0, 5, 9) });
+    const before = profiles[0].keywords.mitosis;
+    profiles = updateTeacherClassProfile(profiles, { className: "Bio", text: "totally unrelated vocabulary here", when: new Date(2026, 0, 6, 9) });
+    expect(profiles[0].keywords.mitosis).toBeLessThan(before);
+    const many = Array.from({ length: 120 }, (_, i) => `term${"x".repeat(1)}${i}word`).join(" ");
+    const big = updateTeacherClassProfile([], { className: "Big", text: many, when: new Date(2026, 0, 5, 9) });
+    expect(Object.keys(big[0].keywords).length).toBeLessThanOrEqual(60);
+  });
+
+  it("voice signature updates with a conservative rolling mean", () => {
+    const v1: VoiceSignature = { centroid_hz: 1000, zcr: 0.1, energy: 0.2, samples: 5 };
+    let profiles = updateTeacherClassProfile([], { className: "Bio", text: bioText, voice: v1, when: new Date(2026, 0, 5, 9) });
+    expect(profiles[0].voice?.centroid_hz).toBe(1000);
+    const v2: VoiceSignature = { centroid_hz: 2000, zcr: 0.3, energy: 0.4, samples: 5 };
+    profiles = updateTeacherClassProfile(profiles, { className: "Bio", text: bioText, voice: v2, when: new Date(2026, 0, 6, 9) });
+    // step = 1/min(20, 5+1) = 1/6 -> 1000 + 1000/6
+    expect(profiles[0].voice!.centroid_hz).toBeCloseTo(1000 + 1000 / 6, 5);
+    expect(profiles[0].voice!.samples).toBe(10);
+  });
+
+  it("confirmed updates bump confirmed_count; blank class names are rejected", () => {
+    let profiles = updateTeacherClassProfile([], { className: "Bio", text: bioText, confirmed: true, when: new Date(2026, 0, 5, 9) });
+    expect(profiles[0].confirmed_count).toBe(1);
+    expect(updateTeacherClassProfile(profiles, { className: "  ", text: bioText })).toHaveLength(1);
+    expect(updateTeacherClassProfile([], { className: "", text: bioText })).toEqual([]);
+  });
+
+  it("normalizeTeacherClassProfiles clamps junk and caps keywords/histograms", () => {
+    const profiles = normalizeTeacherClassProfiles([
+      { class_name: "Bio", teacher: "Rivera", keywords: { mitosis: 2, bad: -1, junk: "x" }, hours: [1, 2], weekdays: [3], voice: { centroid_hz: 1200, zcr: 2, energy: 9, samples: 4 }, note_count: 3 },
+      { class_name: "" },
+      { class_name: "Bio", teacher: "Rivera" },
+    ]);
+    expect(profiles).toHaveLength(1);
+    expect(profiles[0].hours).toHaveLength(24);
+    expect(profiles[0].weekdays).toHaveLength(7);
+    expect(profiles[0].keywords).toEqual({ mitosis: 2 });
+    expect(profiles[0].voice?.zcr).toBe(1);
+    expect(profiles[0].voice?.energy).toBe(1);
+    expect(normalizeTeacherClassProfiles(null)).toEqual([]);
+  });
+
+  it("profiles persist through storage helpers; auto-send defaults ON", () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+    expect(loadAutoSendEnabled(storage)).toBe(true);
+    saveAutoSendEnabled(false, storage);
+    expect(loadAutoSendEnabled(storage)).toBe(false);
+    saveAutoSendEnabled(true, storage);
+    expect(loadAutoSendEnabled(storage)).toBe(true);
+
+    const profiles = updateTeacherClassProfile([], { className: "Bio", text: bioText, when: new Date(2026, 0, 5, 9) });
+    saveTeacherProfiles(profiles, storage);
+    expect(loadTeacherProfiles(storage)[0].class_name).toBe("Bio");
+    store.set("teacher_profiles", "{broken");
+    expect(loadTeacherProfiles(storage)).toEqual([]);
+  });
+});
+
+describe("classifyTeacherClass (multi-signal)", () => {
+  function learnedProfiles(): TeacherClassProfile[] {
+    let profiles: TeacherClassProfile[] = [];
+    const mon9 = new Date(2026, 0, 5, 9, 0, 0);
+    const tue10 = new Date(2026, 0, 6, 10, 0, 0);
+    for (let i = 0; i < 4; i++) {
+      profiles = updateTeacherClassProfile(profiles, {
+        className: "AP Bio", teacher: "Dr. Rivera",
+        text: "mitosis chloroplast photosynthesis mitochondria enzyme substrate membrane",
+        voice: { centroid_hz: 1100, zcr: 0.12, energy: 0.2, samples: 10 }, when: mon9,
+      });
+      profiles = updateTeacherClassProfile(profiles, {
+        className: "Algebra", teacher: "Mr. Chen",
+        text: "integral derivative polynomial theorem congruence modulo factorization",
+        voice: { centroid_hz: 2400, zcr: 0.3, energy: 0.5, samples: 10 }, when: tue10,
+      });
+    }
+    return profiles;
+  }
+
+  it("classifies by vocabulary + teacher mention", () => {
+    const profiles = learnedProfiles();
+    const res = classifyTeacherClass({
+      text: "Today mitosis and the chloroplast do photosynthesis with enzyme substrate work, as Dr. Rivera explained.",
+      profiles, when: new Date(2026, 0, 12, 9, 15, 0),
+    });
+    expect(res.className).toBe("AP Bio");
+    expect(res.teacher).toBe("Dr. Rivera");
+    expect(res.confidence).toBeGreaterThan(0.2);
+    expect(res.confidence).toBeLessThanOrEqual(0.95);
+    expect(res.reasons.join(" ")).toMatch(/vocabulary|Rivera/i);
+    expect(res.candidates[0].className).toBe("AP Bio");
+  });
+
+  it("voice signature alone can tip the classification", () => {
+    const profiles = learnedProfiles();
+    const res = classifyTeacherClass({
+      text: "some generic words about the lesson today",
+      voice: { centroid_hz: 1150, zcr: 0.13, energy: 0.22, samples: 8 },
+      profiles, when: new Date(2026, 0, 12, 14, 0, 0),
+    });
+    expect(res.className).toBe("AP Bio");
+    expect(res.reasons.join(" ")).toMatch(/voice/i);
+  });
+
+  it("schedule histogram + calendar event matching contribute", () => {
+    const profiles = learnedProfiles();
+    const bySchedule = classifyTeacherClass({
+      text: "generic lesson words here",
+      profiles, when: new Date(2026, 0, 12, 9, 30, 0), // Monday 09:30 -> AP Bio slot
+    });
+    expect(bySchedule.className).toBe("AP Bio");
+
+    const events = [{
+      id: "e1", title: "Algebra", kind: "event" as const,
+      start: "2026-01-12T14:00:00", end: "2026-01-12T15:00:00",
+    }];
+    const byEvent = classifyTeacherClass({
+      text: "generic lesson words here",
+      profiles, when: new Date(2026, 0, 12, 14, 30, 0), events,
+    });
+    expect(byEvent.className).toBe("Algebra");
+    expect(byEvent.reasons.join(" ")).toMatch(/calendar/i);
+  });
+
+  it("courseContexts syllabus/unit terms help when no profile exists yet", () => {
+    const res = classifyTeacherClass({
+      text: "We start limits and continuity, then epsilon delta proofs for functions.",
+      profiles: [],
+      courseContexts: [{
+        course: "AP Calc", teacher: "Ms. Patel", current_unit: "Limits and Continuity",
+        syllabus: "limits continuity epsilon delta functions derivatives integrals",
+      }],
+      when: new Date(2026, 0, 12, 11, 0, 0),
+    });
+    expect(res.className).toBe("AP Calc");
+    expect(res.teacher).toBe("Ms. Patel");
+  });
+
+  it("confidence grows with evidence instead of overfitting one chunk", () => {
+    const text = "mitosis chloroplast photosynthesis";
+    const fresh = updateTeacherClassProfile([], { className: "AP Bio", text, when: new Date(2026, 0, 5, 9) });
+    const mature = learnedProfiles();
+    const a = classifyTeacherClass({ text, profiles: fresh, when: new Date(2026, 0, 12, 9) });
+    const b = classifyTeacherClass({ text, profiles: mature, when: new Date(2026, 0, 12, 9) });
+    expect(a.confidence).toBeGreaterThan(0);
+    expect(b.confidence).toBeGreaterThan(a.confidence);
+    expect(b.confidence).toBeLessThanOrEqual(0.95);
+  });
+
+  it("returns empty classification when there are no candidates", () => {
+    const res = classifyTeacherClass({ text: "hello world", profiles: [] });
+    expect(res.className).toBe("");
+    expect(res.confidence).toBe(0);
+    expect(res.candidates).toEqual([]);
+  });
+});
+
+describe("end-of-class cloud pipeline", () => {
+  function fakeStorage() {
+    const store = new Map<string, string>();
+    return {
+      store,
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    };
+  }
+
+  it("buildOfflineSummary produces Summary + Key Concepts + Homework sections", () => {
+    const md = buildOfflineSummary("Cells divide. Mitosis matters.", normalizeClassNoteNodes([{ label: "Mitosis", detail: "division" }]), "AP Bio");
+    expect(md).toContain("# AP Bio");
+    expect(md).toContain("## Summary");
+    expect(md).toContain("## Key Concepts");
+    expect(md).toContain("Mitosis");
+    expect(md).toContain("## Action Items / Homework");
+  });
+
+  it("finishClassAndSendToCloud classifies, distills, learns and POSTs with auto_sent", async () => {
+    const storage = fakeStorage();
+    const profiles: TeacherClassProfile[] = [];
+    const posts: Array<[string, unknown]> = [];
+    const apiFn = vi.fn(async (path: string, body?: unknown) => {
+      posts.push([path, body]);
+      if (path === "/api/class-notes") return { name: "note.md", url: "https://drive/x" };
+      if (path === "/api/llm/chat") return { choices: [{ message: { content: "# Summary\nCells divide.\n## Key Concepts\n- Mitosis — division\n## Action Items / Homework\n- Read ch 4 (due 2026-01-12)" } }] };
+      return {};
+    });
+    const res = await finishClassAndSendToCloud({
+      text: "mitosis chloroplast photosynthesis mitochondria enzyme",
+      profiles, classes: ["AP Bio"], apiFn: apiFn as never, storage,
+      courseContexts: [{ course: "AP Bio", teacher: "Dr. Rivera", current_unit: "Mitosis and Photosynthesis", syllabus: "mitosis chloroplast photosynthesis mitochondria enzyme substrate membrane" }],
+      seconds: 2700, folderId: "FOLDER1",
+      when: new Date(2026, 0, 5, 9, 0, 0),
+    });
+    expect(res.ok).toBe(true);
+    expect(res.distilled).toBe(true);
+    expect(res.classification.className).toBe("AP Bio");
+    expect(res.profiles[0].class_name).toBe("AP Bio");
+    expect(res.profiles[0].note_count).toBe(1);
+    expect(res.nodes.some((n) => n.label.toLowerCase().includes("mitosis"))).toBe(true);
+    const post = posts.find(([p]) => p === "/api/class-notes");
+    expect(post).toBeTruthy();
+    const body = post![1] as Record<string, unknown>;
+    expect(body.class).toBe("AP Bio");
+    expect(body.auto_sent).toBe(true);
+    expect(body.classification_confidence).toBeGreaterThan(0);
+    expect(String(body.summary)).toContain("# Summary");
+    expect(body.teacher_profile).toMatchObject({ class_name: "AP Bio" });
+    expect(body.seconds).toBe(2700);
+    expect(body.folder_id).toBe("FOLDER1");
+    expect(loadPendingClassNote(storage)).toBeNull();
+    // Profiles persisted to storage.
+    expect(loadTeacherProfiles(storage)).toHaveLength(1);
+  });
+
+  it("falls back to the offline summary when distillation fails, but still sends", async () => {
+    const storage = fakeStorage();
+    const apiFn = vi.fn(async (path: string) => {
+      if (path === "/api/class-notes") return { name: "note.md" };
+      throw new Error("model down");
+    });
+    const res = await finishClassAndSendToCloud({
+      text: "mitosis chloroplast photosynthesis",
+      className: "AP Bio", teacher: "Dr. Rivera",
+      profiles: [], apiFn: apiFn as never, storage,
+      when: new Date(2026, 0, 5, 9, 0, 0),
+    });
+    expect(res.ok).toBe(true);
+    expect(res.distilled).toBe(false);
+    expect(res.summary).toContain("## Key Concepts");
+    expect(res.payload.teacher).toBe("Dr. Rivera");
+    expect(res.payload.auto_sent).toBe(true);
+  });
+
+  it("queues the payload when the cloud POST fails and retry clears it", async () => {
+    const storage = fakeStorage();
+    const failing = vi.fn(async () => { throw new Error("drive down"); });
+    const res = await finishClassAndSendToCloud({
+      text: "mitosis chloroplast photosynthesis",
+      className: "AP Bio", profiles: [], apiFn: failing as never, storage,
+      onDistillTranscript: async () => "# Summary\nCells.",
+      when: new Date(2026, 0, 5, 9, 0, 0),
+    });
+    expect(res.ok).toBe(false);
+    expect(res.queued).toBe(true);
+    expect(res.error).toMatch(/drive down/);
+    const queued = loadPendingClassNote(storage);
+    expect(queued?.class).toBe("AP Bio");
+    expect(queued?.auto_sent).toBe(true);
+
+    const succeeding = vi.fn(async () => ({ name: "note.md" }));
+    await expect(retryPendingClassNote(succeeding as never, storage)).resolves.toBe(true);
+    expect(loadPendingClassNote(storage)).toBeNull();
+    clearPendingClassNote(storage);
+    expect(loadPendingClassNote(storage)).toBeNull();
+  });
+
+  it("queue/load round-trips a pending payload and rejects corrupt entries", () => {
+    const storage = fakeStorage();
+    queuePendingClassNote({
+      class: "AP Bio", auto_sent: true, text: "hello transcript",
+      summary: "# Summary", queued_at: "2026-01-05T09:00:00.000Z",
+    }, storage);
+    expect(loadPendingClassNote(storage)?.text).toBe("hello transcript");
+    storage.store.set("class_notes_pending_send", "{nope");
+    expect(loadPendingClassNote(storage)).toBeNull();
+    storage.store.set("class_notes_pending_send", JSON.stringify({ class: "Bio" }));
+    expect(loadPendingClassNote(storage)).toBeNull();
+  });
+
+  it("queue is multi-slot: appends, dedupes by client_id, and discard removes one", () => {
+    const storage = fakeStorage();
+    queuePendingClassNote({ class: "Bio", auto_sent: true, text: "one", client_id: "c1", queued_at: "2026-01-05T09:00:00.000Z" }, storage);
+    queuePendingClassNote({ class: "Math", auto_sent: true, text: "two", client_id: "c2", queued_at: "2026-01-05T10:00:00.000Z" }, storage);
+    expect(loadPendingClassNotes(storage).map((p) => p.text)).toEqual(["one", "two"]);
+    // Same client_id replaces instead of duplicating (lost-response retry).
+    queuePendingClassNote({ class: "Bio", auto_sent: true, text: "one-v2", client_id: "c1", queued_at: "2026-01-05T09:05:00.000Z" }, storage);
+    expect(loadPendingClassNotes(storage).map((p) => p.text)).toEqual(["two", "one-v2"]);
+    discardPendingClassNote("c2", storage);
+    expect(loadPendingClassNotes(storage).map((p) => p.text)).toEqual(["one-v2"]);
+    // Legacy single-object shape still loads.
+    storage.store.set("class_notes_pending_send", JSON.stringify({ class: "Bio", text: "legacy", queued_at: "2026-01-05T09:00:00.000Z" }));
+    expect(loadPendingClassNote(storage)?.text).toBe("legacy");
+  });
+
+  it("retryPendingClassNotes drains all slots and caps poison payloads at 5 attempts", async () => {
+    const storage = fakeStorage();
+    queuePendingClassNote({ class: "Bio", auto_sent: true, text: "one", client_id: "c1", queued_at: "2026-01-05T09:00:00.000Z" }, storage);
+    queuePendingClassNote({ class: "Math", auto_sent: true, text: "two", client_id: "c2", queued_at: "2026-01-05T10:00:00.000Z" }, storage);
+    const failing = vi.fn(async () => { throw new Error("down"); });
+    for (let i = 0; i < MAX_PENDING_SEND_ATTEMPTS; i++) {
+      await expect(retryPendingClassNotes(failing as never, storage)).resolves.toBe(0);
+    }
+    expect(loadPendingClassNotes(storage)).toEqual([]); // poison discarded, not retried forever
+
+    queuePendingClassNote({ class: "Bio", auto_sent: true, text: "one", client_id: "c1", queued_at: "2026-01-05T09:00:00.000Z" }, storage);
+    queuePendingClassNote({ class: "Math", auto_sent: true, text: "two", client_id: "c2", queued_at: "2026-01-05T10:00:00.000Z" }, storage);
+    const ok = vi.fn(async () => ({ name: "n.md" }));
+    await expect(retryPendingClassNotes(ok as never, storage)).resolves.toBe(2);
+    expect(loadPendingClassNotes(storage)).toEqual([]);
+  });
+
+  it("finishClassAndSendToCloud carries a stable client_id for idempotent retries", async () => {
+    const storage = fakeStorage();
+    const apiFn = vi.fn(async () => ({ name: "n.md" }));
+    const res = await finishClassAndSendToCloud({
+      text: "mitosis chloroplast", className: "AP Bio", profiles: [],
+      apiFn: apiFn as never, storage, clientId: "fixed-123",
+      onDistillTranscript: async () => "# Summary\nCells.",
+      when: new Date(2026, 0, 5, 9, 0, 0),
+    });
+    expect(res.payload.client_id).toBe("fixed-123");
+    const body = (apiFn.mock.calls[0] as unknown[])[1] as Record<string, unknown>;
+    expect(body.client_id).toBe("fixed-123");
+  });
+
+  it("voiceSignatureFromSamples handles non-power-of-two frame sizes", () => {
+    const sr = 16000;
+    const samples = new Float32Array(8192);
+    for (let i = 0; i < samples.length; i++) samples[i] = 0.5 * Math.sin(2 * Math.PI * 440 * i / sr);
+    const sig = voiceSignatureFromSamples(samples, sr, 1000); // rounds down to 512
+    expect(sig).not.toBeNull();
+    expect(sig!.centroid_hz).toBeGreaterThan(300);
+    expect(sig!.centroid_hz).toBeLessThan(600);
   });
 });

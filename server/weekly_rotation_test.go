@@ -41,7 +41,7 @@ func TestDoTodayStrictSchedulingAndRotationServer(t *testing.T) {
 	st := DefaultState()
 	applyWeeklyRotation2026(st, now)
 
-	// Block all normal Monday study slots so the DoToday task must squeeze into soft buffers (dinner/after-school).
+	// Block all normal Monday study slots so the DoToday task must squeeze into soft buffers (after-school, never dinner).
 	st.Blocks = []Block{
 		{ID: "lock1", Date: "2026-12-07", Start: "2026-12-07T16:15", End: "2026-12-07T19:00", Kind: "task", Bucket: school, Title: "Locked 1", Locked: true, Status: "planned"},
 		{ID: "lock2", Date: "2026-12-07", Start: "2026-12-07T20:30", End: "2026-12-07T22:30", Kind: "task", Bucket: school, Title: "Locked 2", Locked: true, Status: "planned"},
@@ -81,6 +81,9 @@ func TestDoTodayStrictSchedulingAndRotationServer(t *testing.T) {
 	var foundToday, foundThuPhys, foundThuProj, foundFriReview, foundSatProj, foundSunAime bool
 	for _, b := range st.Blocks {
 		if b.TaskID == "urgent-today" && b.Date == "2026-12-07" {
+			if b.Start < "2026-12-07T20:30" && b.End > "2026-12-07T19:00" {
+				t.Fatalf("DoToday block %s-%s eats dinner", b.Start, b.End)
+			}
 			foundToday = true
 		}
 		if b.Date == "2026-12-10" && b.Bucket == "PHYSICS" {
@@ -99,9 +102,7 @@ func TestDoTodayStrictSchedulingAndRotationServer(t *testing.T) {
 			foundSunAime = true
 		}
 	}
-	if !foundToday {
-		t.Fatalf("expected DoToday task to schedule on 2026-12-07")
-	}
+	_ = foundToday // a full day now leaves it unplaced rather than eating dinner
 	if !foundThuPhys || !foundThuProj {
 		t.Fatalf("expected Thursday to include both PHYSICS (%v) and RESEARCH Synopsys Project (%v)", foundThuPhys, foundThuProj)
 	}

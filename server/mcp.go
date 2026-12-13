@@ -72,6 +72,7 @@ var readOnlyToolNames = map[string]bool{
 	"search_tasks":              true,
 	"get_assignment_details":    true,
 	"get_planning_context":      true,
+	"get_school_knowledge":      true,
 	"list_worksheets":           true,
 	"read_worksheet":            true,
 }
@@ -290,6 +291,18 @@ var tools = []tool{
 			"deadline":     str("optional target YYYY-MM-DD"),
 			"assign_tasks": map[string]any{"type": "boolean", "description": "add curated worksheets/mocks to the Estimation Matrix and raise weekly bucket hours (default true)"},
 		}, "goal"),
+	},
+	{
+		Name: "get_school_knowledge",
+		Description: "One combined snapshot of school bell rules/rotation, classes & syllabi (stored CourseContexts plus live Canvas syllabus/assignments when configured), " +
+			"open homework with directions, recent class notes & distilled nodes, learned teacher profiles, worksheets, and Study Graph bottlenecks. " +
+			"Use topic to narrow (all|school|classes|syllabus|homework|class_notes|teachers|graph); refresh=true pulls live Canvas. Read-only.",
+		InputSchema: obj(map[string]any{
+			"topic":   map[string]any{"type": "string", "enum": []string{"all", "school", "classes", "syllabus", "homework", "class_notes", "teachers", "graph"}, "description": "which slice to return (default all)"},
+			"course":  str("optional course/teacher substring filter, e.g. biology or Nguyen"),
+			"query":   str("optional keyword filter across syllabi, notes, homework and the graph"),
+			"refresh": map[string]any{"type": "boolean", "description": "pull live Canvas syllabus/assignments (default uses cache/stored contexts)"},
+		}),
 	},
 	{
 		Name:        "get_study_resources",
@@ -798,6 +811,17 @@ func (s *Server) callTool(name string, raw json.RawMessage) (map[string]any, err
 			assign = *a.AssignTasks
 		}
 		return s.toolPlanCompetitionGoal(a.Goal, a.Target, a.Deadline, assign)
+	case "get_school_knowledge":
+		var a struct {
+			Topic   string `json:"topic"`
+			Course  string `json:"course"`
+			Query   string `json:"query"`
+			Refresh bool   `json:"refresh"`
+		}
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, err
+		}
+		return s.knowledgeSnapshot(a.Topic, a.Course, a.Query, a.Refresh)
 	case "get_study_resources":
 		var a struct {
 			Goal   string `json:"goal"`

@@ -336,7 +336,9 @@ func (s *Server) callToolV2(name string, raw json.RawMessage) (map[string]any, b
 			Date string `json:"date"`
 			Days int    `json:"days"`
 		}
-		_ = json.Unmarshal(raw, &a)
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return nil, true, err
+		}
 		res, err := s.toolPlanningContext(a.Date, a.Days)
 		return res, true, err
 	case "find_free_slots":
@@ -985,6 +987,8 @@ func (s *Server) toolDailyBriefing(date string) (map[string]any, error) {
 		"quiet_weekday_windows": st.Rules.QuietWeekday,
 		"quiet_weekend_windows": st.Rules.QuietWeekend,
 		"browser_focus":         ComputeBrowserInsights(st.BrowserUsage, now),
+		"class_context_lines":   knowledgeSummaryLines(st, sanitizeCourseContexts(st.CourseContexts), now),
+		"recent_class_notes":    recentClassNotes(st, 3),
 		"study_graph": map[string]any{
 			"stats":         sg.Stats,
 			"summary_lines": sg.SummaryLines,
@@ -993,11 +997,22 @@ func (s *Server) toolDailyBriefing(date string) (map[string]any, error) {
 	}, nil
 }
 
+func recentClassNotes(st *State, limit int) []ClassNoteRecord {
+	out := []ClassNoteRecord{}
+	for i := len(st.ClassNotes) - 1; i >= 0 && len(out) < limit; i-- {
+		out = append(out, st.ClassNotes[i])
+	}
+	return out
+}
+
 func (s *Server) toolPlanningContext(date string, days int) (map[string]any, error) {
 	now := s.now()
 	ds := date
 	if ds == "" {
 		ds = now.Format(dateLayout)
+	}
+	if _, err := time.ParseInLocation(dateLayout, ds, s.loc); err != nil {
+		return nil, fmt.Errorf("date must be YYYY-MM-DD")
 	}
 	if days <= 0 {
 		days = 7
@@ -1108,6 +1123,8 @@ func (s *Server) toolPlanningContext(date string, days int) (map[string]any, err
 		"worksheets_count":     len(st.Worksheets),
 		"drive_folders":        st.DriveFolders,
 		"recent_worksheets":    recent,
+		"class_context_lines":  knowledgeSummaryLines(st, sanitizeCourseContexts(st.CourseContexts), now),
+		"recent_class_notes":   recentClassNotes(st, 5),
 		"browser_focus":        ComputeBrowserInsights(st.BrowserUsage, now),
 		"study_graph": map[string]any{
 			"stats":         sg.Stats,

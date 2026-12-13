@@ -1,7 +1,7 @@
 // The student's own calendar edits: adding blocks, changing them, and finding the one they mean.
 // Pure helpers; the engine applies them and re-plans everything else around the result.
 
-import type { Block, CalEvent, State, Task } from "../core/types";
+import { SCHOOL, type Block, type CalEvent, type State, type Task } from "../core/types";
 import { customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem } from "../core/schedule";
 import { atMin, fmtDate, fmtLocal, isoDow, minutesBetween, parseLocal, startOfDay } from "../core/time";
 import { resolveBucket, resolveTarget } from "../ai/heuristics";
@@ -286,7 +286,10 @@ export function findAutoSlot(
   const freeStrictPad = freeIntervals(probeRules, day, events, toBusy(activeDay, brkMs), now);
   const freeStrictNoPad = freeIntervals(probeRules, day, events, toBusy(activeDay, 0), now);
   const freeFlexPad = freeIntervals(probeRules, day, events, toBusy(hardBlocks, brkMs), now);
-  const freeSoft = freeIntervals(probeRules, day, events, toBusy(hardBlocks, 0), now, { includeSoftBuffers: true });
+  // Dinner stays protected even on the soft-buffer fallback (mirrors schedule.ts must-today squeeze).
+  const dinnerBusy: [Date, Date][] = fixedSpans(st.rules, day, events)
+    .filter((f) => f.kind === "dinner").map((f) => [f.s, f.e] as [Date, Date]);
+  const freeSoft = freeIntervals(probeRules, day, events, toBusy(hardBlocks, 0).concat(dinnerBusy), now, { includeSoftBuffers: true });
 
   const tryAllModes = (
     ivs: ReturnType<typeof freeIntervals>,
@@ -305,7 +308,8 @@ export function findAutoSlot(
     tryAllModes(freeStrictPad, "best free slot") ??
     tryAllModes(freeStrictNoPad, "fits cleanly between blocks") ??
     tryAllModes(freeFlexPad, "uses flexible planned time (other blocks auto-shift)") ??
-    tryAllModes(freeSoft, "uses soft buffer time (snack/dinner/prep)");
+    // Dinner stays protected even on the soft-buffer fallback (mirrors schedule.ts must-today squeeze).
+    tryAllModes(freeSoft, "uses soft buffer time (snack/prep)");
 
   if (hit) return hit;
 
@@ -341,4 +345,147 @@ export function freeWindows(st: State, date: string, now: Date = new Date()): Fr
   return ivs
     .map((iv) => ({ start: hhmm(iv.s), end: hhmm(iv.e), minutes: minutesBetween(iv.s, iv.e) }))
     .filter((w) => w.minutes >= 15);
+}
+
+/** One-click duration presets for manual planning (never type start/end unless you want exact clock time). */
+export const DURATION_PRESETS = [25, 30, 45, 60, 90, 120] as const;
+export const durationPresetLabel = (m: number): string => (m === 120 ? "2h" : `${m}m`);
+
+/** Pull a relay token out of a pasted pairing link (`https://…/#pair=TOKEN`) or accept a raw token. */
+export function parsePairingToken(raw: string): string | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const fromHash = text.match(/#pair=([A-Za-z0-9_-]{8,256})/)?.[1] ?? text.match(/[?&]pair=([A-Za-z0-9_-]{8,256})/)?.[1];
+  if (fromHash) return fromHash;
+  return /^[A-Za-z0-9_-]{8,256}$/.test(text) ? text : null;
+}
+
+/** 401/403/unauthenticated relay failures — the schedule must never be replanned from empty local state then. */
+export const isAuthErrorText = (text: string): boolean =>
+  /\b401\b|\b403\b|bad relay token|unauthori[sz]ed|forbidden|not signed in|sign in/i.test(text);
+
+/**
+ * macOS trackpads emit sub-6px jitter on pointerdown; a click-to-open must survive it.
+ * Only a deliberate drag (>=6px on either axis, or >=threshold on the drag axis) counts as a drag.
+ */
+export function isClickJitter(dx: number, dy: number, threshold = 6): boolean {
+  return Math.abs(dx) < threshold && Math.abs(dy) < threshold;
+}
+
+/** Minutes of one day's study window that are protected (school, dinner, events, sleep, buffers). */
+export function protectedMinutes(st: State, date: string): number {
+  if (!realDate(date)) return 0;
+  const day = parseLocal(`${date}T00:00`);
+  const [ws, we] = [startOfDay(day), addDaysLocal(day, 1)];
+  let total = 0;
+  for (const f of fixedSpans(st.rules, day, st.events.filter((x) => !x.deleted_at))) {
+    if (isHiddenHold(f)) continue;
+    const s = Math.max(f.s.getTime(), ws.getTime()), e = Math.min(f.e.getTime(), we.getTime());
+    if (e > s) total += Math.round((e - s) / 60000);
+  }
+  return total;
+}
+
+const addDaysLocal = (d: Date, n: number): Date => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+
+export interface DayCapacity {
+  date: string;
+  /** planned + done study minutes already on the calendar that day */
+  scheduledMin: number;
+  /** protected minutes (school/dinner/events/sleep/buffers) inside the day */
+  protectedMin: number;
+  /** open study minutes left (free windows, floored at 0) */
+  openMin: number;
+  /** the planner's soft daily study cap for the day */
+  capMin: number;
+}
+
+/** Institutional capacity breakdown for one day: scheduled vs protected vs open study time. */
+export function dayCapacity(st: State, date: string, now: Date = new Date()): DayCapacity {
+  const scheduledMin = st.blocks
+    .filter((b) => !b.deleted_at && b.date === date && b.status !== "missed")
+    .reduce((sum, b) => sum + minutesOf(b), 0);
+  const openMin = freeWindows(st, date, now).reduce((sum, w) => sum + w.minutes, 0);
+  return {
+    date,
+    scheduledMin,
+    protectedMin: protectedMinutes(st, date),
+    openMin,
+    capMin: st.rules.day_caps?.[date] ?? st.rules.daily_study_min ?? 150,
+  };
+}
+
+/** Human one-liner for a DayCapacity, e.g. "2h scheduled · 9h protected · 3h30m open". */
+export function describeDayCapacity(c: DayCapacity): string {
+  const fmt = (m: number) => (m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${m % 60 ? `${m % 60}m` : ""}`);
+  return `${fmt(c.scheduledMin)} scheduled · ${fmt(c.protectedMin)} protected · ${fmt(c.openMin)} open`;
+}
+
+export interface BestSlotPick {
+  date: string;
+  start: string;
+  end: string;
+  quiet: boolean;
+  note: string;
+  /** conflict warnings for the picked slot (empty = clean) */
+  warnings: string[];
+  /** balance impact vs the lightest day in the searched range */
+  balanceNote: string;
+}
+
+/**
+ * Institutional Free-Slot Picker: one click picks the best open window on `date`
+ * (preferring quiet hours for high-load work), with conflict warnings and a
+ * balance note comparing the day's load to the lightest day nearby.
+ */
+export function pickBestSlot(
+  st: State,
+  date: string,
+  durationMin: number,
+  opts: { goal?: string; taskId?: string; kind?: "study" | "busy" | "event"; now?: Date; ignoreBlockIds?: string[] } = {},
+): BestSlotPick | { error: string } {
+  const now = opts.now ?? new Date();
+  const work: State = opts.ignoreBlockIds?.length
+    ? { ...st, blocks: st.blocks.filter((b) => !opts.ignoreBlockIds!.includes(b.id)) }
+    : st;
+  const slot = findAutoSlot(work, date, durationMin, { goal: opts.goal, taskId: opts.taskId, kind: opts.kind, now });
+  if ("error" in slot) return slot;
+  const warnings: string[] = [];
+  const range = checkRange(work, date, slot.start, slot.end);
+  if (range.error) warnings.push(range.error);
+  warnings.push(...range.overlaps.map((t) => `Overlaps ${t}`));
+  if (/soft buffer/.test(slot.note)) warnings.push("Uses soft buffer time (snack/prep) — dinner, school, events and sleep stay protected.");
+  if (/flexible planned/.test(slot.note)) warnings.push("Displaces flexible planned time; other blocks auto-shift around it.");
+  // balance: compare this day's scheduled load with the lightest of the next 7 days
+  const dayLoad = (d: string) => work.blocks.filter((b) => !b.deleted_at && b.date === d && b.status !== "missed")
+    .reduce((sum, b) => sum + minutesOf(b), 0);
+  const day0 = parseLocal(`${date}T00:00`);
+  const loads = Array.from({ length: 7 }, (_, i) => dayLoad(fmtDate(addDaysLocal(day0, i))));
+  const lightest = Math.min(...loads);
+  const mine = loads[0];
+  const balanceNote = mine <= lightest + 30
+    ? "Keeps the week balanced — this is one of the lighter days."
+    : `Heavier day: ${mine - lightest}m more than the lightest day this week.`;
+  return { date, start: slot.start, end: slot.end, quiet: slot.quiet, note: slot.note, warnings, balanceNote };
+}
+
+/** Shift one planned block to the next free slot of the same length on its day (or the next day with room). */
+export function nextFreeSlotForBlock(
+  st: State,
+  blockId: string,
+  now: Date = new Date(),
+): { date: string; start: string; end: string; note: string } | { error: string } {
+  const b = st.blocks.find((x) => x.id === blockId);
+  if (!b) return { error: "Block not found." };
+  const dur = minutesOf(b);
+  const ignore = new Set([b.id]);
+  for (let i = 0; i < 7; i++) {
+    const d = fmtDate(addDaysLocal(parseLocal(`${b.date}T00:00`), i));
+    const pick = pickBestSlot(st, d, dur, { goal: b.bucket !== SCHOOL ? b.bucket : undefined, taskId: b.task_id, now, ignoreBlockIds: [b.id] });
+    if ("error" in pick) continue;
+    if (d === b.date && pick.start <= b.start.slice(11)) continue; // must actually move later/somewhere else
+    return { date: d, start: pick.start, end: pick.end, note: pick.note };
+  }
+  void ignore;
+  return { error: "No later free slot this week for that block." };
 }

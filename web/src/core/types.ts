@@ -416,6 +416,41 @@ export interface ClassNoteNode {
   updated_at?: number;
 }
 
+/** Syllabus / current-unit snapshot for one Canvas course (mirrors server/state.go CourseContext). */
+export interface CourseContext {
+  course: string;
+  course_id?: string;
+  teacher?: string;
+  period?: string;
+  syllabus?: string;
+  current_unit?: string;
+  modules?: string[];
+  announcements?: string[];
+  updated_at?: string;
+}
+
+/** Lightweight vocal signature learned per teacher/class (mirrors server VoiceSignature). */
+export interface VoiceSignature {
+  centroid_hz: number;
+  zcr: number;
+  energy: number;
+  samples: number;
+}
+
+/** Slowly-learned profile for one teacher/class pair (mirrors server TeacherClassProfile). */
+export interface TeacherClassProfile {
+  class_name: string;
+  teacher?: string;
+  subject?: string;
+  keywords: Record<string, number>;
+  hours: number[];
+  weekdays: number[];
+  voice?: VoiceSignature;
+  note_count: number;
+  confirmed_count?: number;
+  updated_at: string;
+}
+
 export interface State {
   goals?: StudentGoal[];
   decisions?: ChatDecision[];
@@ -448,9 +483,13 @@ export interface State {
   /** Focus extension rules and domain-only usage stats synced from browser extensions */
   browser_usage?: BrowserUsage;
   /** Recent class notes transcripts synced via the relay */
-  class_notes?: { id: string; class_name: string; file_name: string; url?: string; summary?: string; created_at: string; chars: number; seconds?: number }[];
+  class_notes?: { id: string; class_name: string; file_name: string; url?: string; summary?: string; created_at: string; chars: number; seconds?: number; teacher?: string; nodes_count?: number; classification_confidence?: number; auto_sent?: boolean; distilled_at?: string }[];
   /** Persistent concept nodes distilled from class lectures; primes Whisper and feeds the Study Graph. */
   class_note_nodes?: ClassNoteNode[];
+  /** Syllabus, teacher, period, current unit and modules per Canvas course. */
+  course_contexts?: CourseContext[];
+  /** Slowly learned teacher/class profiles (keywords, hours, voice) for classifying class audio. */
+  teacher_profiles?: TeacherClassProfile[];
 }
 
 export const SCHOOL = "SCHOOL";

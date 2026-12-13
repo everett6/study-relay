@@ -138,7 +138,7 @@ func TestMCPHandshake(t *testing.T) {
 			t.Fatal("schema must be an object")
 		}
 	}
-	want := "get_schedule_and_buckets,add_or_override_task,apply_event_override,control_study_timer,canvas_explore,get_grades,list_inbox,draft_email,get_week_overview,mark_task_done,manage_block,set_bucket_target,check_in_mood,get_momentum_and_sessions,update_rules_and_breaks,manage_research_milestone,plan_competition_goal,get_study_resources,get_counselor_digest,apply_school_preset,get_audit_log,approve_all,set_daily_habit,set_recurring_schedule,batch_update_schedule,replan_now,triage_canvas_opportunities,log_problem_set,get_next_problems,swap_block_focus,get_daily_briefing,get_planning_context,find_free_slots,reschedule_missed_blocks,search_tasks,delete_task_or_event,get_assignment_details,list_worksheets,read_worksheet,create_worksheet,assign_worksheet_task"
+	want := "get_schedule_and_buckets,add_or_override_task,apply_event_override,control_study_timer,canvas_explore,get_grades,list_inbox,draft_email,get_week_overview,mark_task_done,manage_block,set_bucket_target,check_in_mood,get_momentum_and_sessions,update_rules_and_breaks,manage_research_milestone,plan_competition_goal,get_school_knowledge,get_study_resources,get_counselor_digest,apply_school_preset,get_audit_log,approve_all,set_daily_habit,set_recurring_schedule,batch_update_schedule,replan_now,triage_canvas_opportunities,log_problem_set,get_next_problems,swap_block_focus,get_daily_briefing,get_planning_context,find_free_slots,reschedule_missed_blocks,search_tasks,delete_task_or_event,get_assignment_details,list_worksheets,read_worksheet,create_worksheet,assign_worksheet_task"
 	if strings.Join(names, ",") != want {
 		t.Fatalf("tools = %v", names)
 	}
