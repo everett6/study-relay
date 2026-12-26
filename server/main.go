@@ -24,6 +24,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"runtime/debug"
 	"slices"
@@ -229,8 +230,11 @@ func (s *Server) hasSessionCookie(r *http.Request) bool {
 	return err == nil && subtle.ConstantTimeCompare([]byte(c.Value), []byte(sessionCookieValue(s.cfg.Token))) == 1
 }
 
-// cookieCSRFOK guards cookie-only state-changing requests: a present Origin
-// must be same-host, and Sec-Fetch-Site must not be cross-site.
+// cookieCSRFOK guards cookie-only state-changing requests: the request must
+// prove same-origin intent with either a same-host Origin header (browsers
+// send Origin on every cross-window/fetch POST) or an explicit
+// Sec-Fetch-Site: same-origin marker. A cookie POST carrying neither is
+// rejected: it cannot be shown to originate from our own origin.
 func cookieCSRFOK(r *http.Request) bool {
 	if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
 		return false
@@ -239,7 +243,95 @@ func cookieCSRFOK(r *http.Request) bool {
 		u, err := url.Parse(o)
 		return err == nil && u.Host == r.Host
 	}
-	return true
+	return strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "same-origin")
+}
+
+// safeRelayContentURL sanitizes an untrusted URL synced from a client before
+// it is stored and later rendered as a link / passed to window.open. Only
+// "" (absent), same-origin relative /api/... paths, and Google Drive/Docs
+// https URLs survive; everything else (javascript:, data:, arbitrary
+// schemes/hosts, protocol-relative URLs) becomes "". Whitespace and control
+// characters are stripped first so obfuscations like "java\tscript:" or
+// leading spaces cannot smuggle a scheme past the check.
+func safeRelayContentURL(raw string) string {
+	cleaned := strings.Map(func(c rune) rune {
+		if c <= ' ' || c == 0x7f {
+			return -1
+		}
+		return c
+	}, raw)
+	if cleaned == "" {
+		return ""
+	}
+	// Relative same-origin API paths only ("/api/..." or "/api"); reject
+	// protocol-relative ("//host") and backslash variants ("/\host").
+	if strings.HasPrefix(cleaned, "/") {
+		if strings.HasPrefix(cleaned, "//") || strings.HasPrefix(cleaned, "/\\") {
+			return ""
+		}
+		u, err := url.Parse(cleaned)
+		if err != nil {
+			return ""
+		}
+		// Repeatedly percent-decode the path (capped) so multi-encoded
+		// payloads cannot hide, then normalize it with path.Clean so
+		// traversal like /api/../admin or /api/%2e%2e fails closed instead
+		// of riding the /api/ prefix past this check.
+		p := u.Path
+		for i := 0; i < 8; i++ {
+			unesc, uerr := url.PathUnescape(p)
+			if uerr != nil {
+				return ""
+			}
+			if unesc == p {
+				break
+			}
+			p = unesc
+		}
+		if strings.Contains(p, "\\") {
+			return ""
+		}
+		p = path.Clean(p)
+		if p != "/api" && !strings.HasPrefix(p, "/api/") {
+			return ""
+		}
+		u.Path = p
+		u.RawPath = ""
+		return u.String()
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return ""
+	}
+	switch strings.ToLower(u.Hostname()) {
+	case "drive.google.com", "docs.google.com":
+		return cleaned
+	}
+	return ""
+}
+
+// sanitizeURLsInState normalizes and filters every client-supplied URL field
+// in a synced State through safeRelayContentURL, so a poisoned state cannot
+// carry javascript:/data:/traversal URLs into storage and later <a href> /
+// window.open sinks.
+func sanitizeURLsInState(st *State) {
+	for i := range st.Tasks {
+		st.Tasks[i].DownloadURL = safeRelayContentURL(st.Tasks[i].DownloadURL)
+		st.Tasks[i].DriveURL = safeRelayContentURL(st.Tasks[i].DriveURL)
+	}
+	for i := range st.Worksheets {
+		st.Worksheets[i].DownloadURL = safeRelayContentURL(st.Worksheets[i].DownloadURL)
+		st.Worksheets[i].DriveURL = safeRelayContentURL(st.Worksheets[i].DriveURL)
+	}
+	for i := range st.DriveFolders {
+		st.DriveFolders[i].DriveURL = safeRelayContentURL(st.DriveFolders[i].DriveURL)
+	}
+	for i := range st.ClassNotes {
+		st.ClassNotes[i].URL = safeRelayContentURL(st.ClassNotes[i].URL)
+	}
+	for i := range st.Inbox {
+		st.Inbox[i].URL = safeRelayContentURL(st.Inbox[i].URL)
+	}
 }
 
 // Routes wires every endpoint.
@@ -367,6 +459,14 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 			if !headerOK && cookieOK && isStateChanging(r.Method) && !cookieCSRFOK(r) {
 				httpError(w, http.StatusForbidden, "cross-site request rejected")
 				return
+			}
+			// Sliding renewal: a cookie-only GET /api/sync (the client's
+			// daily boot/poll read) re-emits sf_session so active sessions
+			// refresh their 30-day MaxAge instead of expiring mid-use.
+			// Header-authenticated requests don't need it, and SSE/asset
+			// paths are excluded by the exact path match.
+			if !headerOK && cookieOK && r.Method == http.MethodGet && r.URL.Path == "/api/sync" {
+				s.setSessionCookie(w, r)
 			}
 		} else if !s.localRequest(r) {
 			httpError(w, http.StatusForbidden, "origin not allowed")
@@ -525,6 +625,11 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 			body.State.ClassNotes[i].NodesCount = 0
 		}
 	}
+	// Defense-in-depth: strip javascript:/data:/arbitrary-scheme/traversal
+	// URLs from every synced URL field (tasks, worksheets, drive folders,
+	// class notes, inbox) so a poisoned State cannot turn a later
+	// <a href> / window.open(download_url) into script execution.
+	sanitizeURLsInState(body.State)
 	// Anti-clobber: a fresh/blank browser must not wipe server knowledge.
 	// Explicit clear_knowledge=true opts out (intentional clear).
 	if !body.ClearKnowledge {
@@ -545,7 +650,14 @@ func (s *Server) postSync(w http.ResponseWriter, r *http.Request) {
 	body.State.Meta.UpdatedAt = s.now().Format(localLayout)
 	nv, trimmed, err := s.store.PutWithTrimmed(body.BaseVersion, body.State)
 	if errors.Is(err, ErrConflict) {
-		v, cur, _ := s.store.Get()
+		v, cur, err := s.store.Get()
+		if err != nil || cur == nil {
+			if err == nil {
+				err = errors.New("store returned no state")
+			}
+			fail500(w, err)
+			return
+		}
 		writeJSON(w, http.StatusConflict, map[string]any{"error": "version conflict", "version": v, "state": sanitizeStateForClient(*cur)})
 		return
 	}
@@ -639,6 +751,21 @@ func (s *Server) sessionHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) logoutHTTP(w http.ResponseWriter, r *http.Request) {
+	// CSRF: a cross-site page must not be able to log the victim out by
+	// POSTing here with their sf_session cookie. Mirror auth()'s cookie-only
+	// rule: when no valid Bearer/X-Relay-Token header is presented (i.e. the
+	// request relies on the cookie), require a same-origin request. A valid
+	// header proves intent without ambient cookie authority, so it bypasses
+	// the check (same as auth()).
+	got := r.Header.Get("X-Relay-Token")
+	if got == "" {
+		got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	headerOK := s.cfg.Token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.cfg.Token)) == 1
+	if !headerOK && s.hasSessionCookie(r) && !cookieCSRFOK(r) {
+		httpError(w, http.StatusForbidden, "cross-site request rejected")
+		return
+	}
 	clearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -181,14 +181,23 @@ const MINUTE_SETTINGS = {
 
 /** Validate a partial routine update without changing any settings the user left out. */
 const DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
-/** 1=Mon..7=Sun from a number, "3", "Wed", "wednesday", "Weds", "Thurs"…; null if it isn't a weekday. */
+const DAY_FULL_NAMES = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+/** 1=Mon..7=Sun from a number, "3", "Wed", "wednesday", "Weds", "Thurs"…; null if it isn't a weekday.
+ *  The token must BE a day name — prefixes of other words ("sunblock", "monopoly") never match. */
 export function dayNum(v: unknown): number | null {
   if (typeof v === "number") return Number.isInteger(v) && v >= 1 && v <= 7 ? v : null;
   if (typeof v !== "string") return null;
   const t = v.trim().toLowerCase();
   if (/^[1-7]$/.test(t)) return Number(t);
-  const i = DAY_NAMES.findIndex((d) => t.startsWith(d) || (d === "thu" && /^th(u|ur|urs)?$/.test(t)) || (d === "tue" && t === "tues"));
-  return i >= 0 && /^[a-z]+$/.test(t) && t.length <= 9 ? i + 1 : null;
+  if (!/^[a-z]+$/.test(t) || t.length > 9) return null;
+  const fi = DAY_FULL_NAMES.indexOf(t);
+  if (fi >= 0) return fi + 1;
+  // abbreviations only: mon, tue(s), wed(s), thu(r|rs|urs), fri, sat, sun
+  const i = DAY_NAMES.findIndex((d) => t === d
+    || (d === "tue" && t === "tues")
+    || (d === "wed" && t === "weds")
+    || (d === "thu" && /^th(u|ur|urs)$/.test(t)));
+  return i >= 0 ? i + 1 : null;
 }
 /** Weekday lists and weekday-keyed objects in model output -> ISO numbers ("Mon" -> 1, "Sunday" -> 7). */
 export function normalizeDays(args: Record<string, unknown>, listKeys: string[], objectKeys: string[]): void {
@@ -562,7 +571,19 @@ export function parseCommon(text: string, now: Date, buckets: Pick<Bucket, "key"
     const named = [...m[2].matchAll(new RegExp(`\\b(${ALL_DAYS})\\b`, "g"))].map((x) => x[1]);
     let dates = named.map((d) => dayOf(d)!);
     if (named.length === 2 && /\b(to|through|thru|-|until|till)\b/.test(m[2])) {
-      dates = []; for (let d = new Date(`${dayOf(named[0])}T12:00`); dates.length < 7; d = addDays(d, 1)) { dates.push(fmtDate(d)); if (fmtDate(d) >= dayOf(named[1])!) break; }
+      const startD = dayOf(named[0]);
+      let endD = dayOf(named[1]);
+      // A range whose end resolves BEFORE its start wraps the week boundary
+      // ("Friday to Monday" said on a Sunday): push the end into the next week
+      // instead of walking 7 days past an end that is never reached.
+      if (startD && endD && endD < startD) endD = fmtDate(addDays(new Date(`${endD}T12:00`), 7));
+      if (startD && endD) {
+        dates = [];
+        for (let d = new Date(`${startD}T12:00`); dates.length < 14; d = addDays(d, 1)) {
+          dates.push(fmtDate(d));
+          if (fmtDate(d) >= endD!) break;
+        }
+      }
     }
     if (!dates.length && dayOf(m[2])) dates = [dayOf(m[2])!];
     const title = m[1].startsWith("on") ? "Trip" : m[1][0].toUpperCase() + m[1].slice(1);
@@ -878,9 +899,6 @@ export function ruleParse(text: string, now: Date, buckets: Pick<Bucket, "key" |
             if (e < 24 * 60) durEnd = hmStr(e);
           }
         }
-        if (end && Number(end.slice(0, 2)) < Number(start.slice(0, 2)) && Number(start.slice(0, 2)) >= 12) {
-          // e.g. "4 to 6pm": start got +12, or "7 to 10pm"
-        }
         calls.push({ tool: "add_event", args: { title: title.replace(/\b\w/g, (x) => x.toUpperCase()), date: d, start, end: end ?? durEnd } });
       }
     }
@@ -1014,8 +1032,10 @@ export function validateCalls(raw: unknown): ToolCall[] {
       add_block: () => {
         args.what ??= args.title ?? args.target;
         if (args.end == null && isTime(args.start) && Number(args.minutes) >= 5) {
-          const e = Number(String(args.start).slice(0, 2)) * 60 + Number(String(args.start).slice(3)) + Math.round(Number(args.minutes));
-          args.end = hmStr(e);
+          const startMins = Number(String(args.start).slice(0, 2)) * 60 + Number(String(args.start).slice(3));
+          const e = startMins + Math.round(Number(args.minutes));
+          // Clamp to end-of-day: hmStr(1470) would be "24:30", which isTime rejects.
+          args.end = e >= 24 * 60 ? "23:59" : hmStr(e);
         }
         if (!["study", "busy", "event"].includes(String(args.kind))) args.kind = "study";
         return typeof args.what === "string" && !!args.what.trim() && isTime(args.start) && isTime(args.end) && String(args.start) < String(args.end)
@@ -1131,8 +1151,10 @@ export function validateCalls(raw: unknown): ToolCall[] {
       block_time: () => typeof args.title === "string" && !!args.title.trim() && isTime(args.start) && isTime(args.end) && String(args.start) < String(args.end) &&
         Array.isArray(args.dates) && args.dates.length > 0 && args.dates.length <= 31 && args.dates.every(isDate),
       set_due: () => typeof args.task_query === "string" && isDate(args.date) && (args.time == null || isTime(args.time)),
-      set_workload: () => (["lighter", "normal", "heavier"].includes(String(args.level)) || (Number(args.daily_minutes) >= 30 && Number(args.daily_minutes) <= 360)) &&
-        (args.date == null || isDate(args.date)),
+      set_workload: () => (args.level == null
+        ? (Number(args.daily_minutes) >= 30 && Number(args.daily_minutes) <= 360) // minutes-only form
+        : ["lighter", "normal", "heavier"].includes(String(args.level))) // a given level must be exact
+        && (args.date == null || isDate(args.date)),
       focus_day: () => typeof args.bucket === "string" && isDate(args.date),
       undo_last: () => true,
       set_goal_days: () => typeof args.bucket === "string"

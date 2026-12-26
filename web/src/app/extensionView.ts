@@ -449,6 +449,8 @@ export function openExtensionSheet(deps: ExtensionSheetDeps): void {
     class: "ext-card ext-rules-form stack",
     onsubmit: async (e: Event) => {
       e.preventDefault();
+      // Invalidate any in-flight GET so it can never overwrite just-saved rules.
+      loadSeq++;
       const config: BrowserFocusConfig = {
         mode: VALID_MODES.has(modeSelect.value as FocusMode) ? (modeSelect.value as FocusMode) : "study_blocks",
         block_yt_shorts: shortsCheck.checked,
@@ -464,6 +466,8 @@ export function openExtensionSheet(deps: ExtensionSheetDeps): void {
         else applyConfigToForm(config);
         formDirty = false;
         if (res?.insights) renderDashboard(normalizeInsights(res.insights));
+        statusBanner.className = "ext-status ok small";
+        statusBanner.textContent = "Domain-only privacy: only hostnames & daily seconds are stored — never full URLs or page content.";
         deps.toast("Focus rules saved and synced to your extensions.", "ok");
         deps.onSaved?.();
       } catch (err) {
@@ -471,6 +475,14 @@ export function openExtensionSheet(deps: ExtensionSheetDeps): void {
       } finally {
         saveBtn.disabled = false;
         saveBtn.textContent = "Save Focus Rules";
+        // Save bumped loadSeq to invalidate any in-flight GET, but that GET's
+        // `finally` (seq !== loadSeq) then skips re-enabling Refresh and leaves
+        // the "Loading…" banner stuck. Save owns the UI now: restore both here.
+        refreshBtn.disabled = false;
+        if (statusBanner.textContent === "Loading browser focus insights…") {
+          statusBanner.className = "ext-status ok small";
+          statusBanner.textContent = "Domain-only privacy: only hostnames & daily seconds are stored — never full URLs or page content.";
+        }
       }
     },
   },

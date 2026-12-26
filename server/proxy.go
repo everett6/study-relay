@@ -20,9 +20,14 @@ const maxProxyBody = 8 << 20
 
 var linkNext = regexp.MustCompile(`<([^>]+)>;\s*rel="next"`)
 
+// hasTraversalSegment reports whether raw contains a "." / ".." segment or a
+// percent-encoded variant of one, at any encoding depth. It unescapes in a
+// loop until the output stops changing (capped at 8 rounds) so deeply nested
+// encodings like %25252e%25252e cannot hide a traversal payload behind
+// multiple decode passes.
 func hasTraversalSegment(raw string) bool {
 	cur := raw
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 8; i++ {
 		low := strings.ToLower(cur)
 		if strings.Contains(low, "..") || strings.Contains(low, "%2e") {
 			return true

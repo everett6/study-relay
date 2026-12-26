@@ -141,7 +141,11 @@ export function goalPace(state: State, goal: StudentGoal, now: Date): string {
   const key = resolveBucket(goal.text, state.buckets);
   const bucket = key ? state.buckets.find((b) => b.key === key) : undefined;
   if (!bucket || bucket.key === SCHOOL) return "";
+  // Synced/older goals may be missing `added`: without it there is no since-date
+  // to pace against, so skip the pace line instead of crashing on Invalid Date.
+  if (!goal.added) return "";
   const since = parseLocal(goal.added);
+  if (Number.isNaN(since.getTime())) return "";
   const days = (now.getTime() - since.getTime()) / 864e5;
   if (!(days >= 7)) return ""; // too new to judge
   const hours = state.sessions.filter((x) => x.bucket === bucket.key && new Date(x.ended_at) >= since)

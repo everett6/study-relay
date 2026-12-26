@@ -103,3 +103,14 @@ describe("paid relay models", () => {
     } finally { globalThis.fetch = real; }
   });
 });
+
+describe("goalPace with a missing `added` date (audit round 5)", () => {
+  it("does not crash contextSections when a goal has no `added` field", () => {
+    const s = full();
+    (s.goals ?? []).push({ id: "g2", text: "Keep up chess", kind: "goal", by: "2027-02-01", added: "" as unknown as string });
+    expect(() => contextSections(s, "", NOW, false)).not.toThrow();
+    const sections = contextSections(s, "", NOW, false);
+    const goals = sections.find((sec) => sec.name === "Your goals");
+    expect(goals?.text ?? "").not.toContain("chess:"); // no pace line for the dateless goal
+  });
+});

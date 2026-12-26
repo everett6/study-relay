@@ -17,6 +17,8 @@ export class Voice {
   private rec: Rec | null = null;
   listening = false;
   private listenPromise: Promise<string> | null = null;
+  /** Settles the in-flight listen() with the text heard so far (Safari's onend is unreliable). */
+  private forceSettle: (() => void) | null = null;
 
   /** Listen for one utterance. onPartial gets live text; resolves with the final text ("" if nothing). */
   listen(onPartial: (t: string) => void): Promise<string> {
@@ -32,8 +34,10 @@ export class Voice {
       rec.interimResults = true;
       let finalText = "", interim = "";
       let settled = false;
-      const settle = (v: string) => { if (settled) return; settled = true; this.listenPromise = null; this.listening = false; resolve(v); };
-      const fail = (e: Error) => { if (settled) return; settled = true; this.listenPromise = null; this.listening = false; reject(e); };
+      const settle = (v: string) => { if (settled) return; settled = true; this.listenPromise = null; this.listening = false; this.forceSettle = null; resolve(v); };
+      const fail = (e: Error) => { if (settled) return; settled = true; this.listenPromise = null; this.listening = false; this.forceSettle = null; reject(e); };
+      // Lets stop()/abort() settle the promise even when the browser never fires onend.
+      this.forceSettle = () => settle((finalText || interim).trim());
       rec.onresult = (e) => {
         interim = "";
         for (let i = e.resultIndex; i < e.results.length; i++) {
@@ -58,8 +62,31 @@ export class Voice {
     return p;
   }
 
-  stop(): void { try { this.rec?.stop(); } catch { /* already stopped */ } }
-  abort(): void { try { this.rec?.abort(); } catch { /* noop */ } this.listening = false; this.listenPromise = null; }
+  /** Stop listening: ends the recognizer and settles the pending listen() promise
+   *  with whatever was heard so far, so the mic state never wedges (Safari keeps
+   *  `listening` true and the promise pending if only stop() is called). */
+  stop(): void {
+    const rec = this.rec;
+    const settleNow = this.forceSettle;
+    this.listening = false;
+    this.listenPromise = null;
+    this.rec = null;
+    this.forceSettle = null;
+    try { rec?.stop(); } catch { /* already stopped */ }
+    settleNow?.(); // resolves the promise with the text heard so far
+  }
+
+  /** Hard cancel: abort the recognizer and settle the pending listen() promise ("" — nothing usable). */
+  abort(): void {
+    const rec = this.rec;
+    const settleNow = this.forceSettle;
+    this.listening = false;
+    this.listenPromise = null;
+    this.rec = null;
+    this.forceSettle = null;
+    try { rec?.abort(); } catch { /* noop */ }
+    settleNow?.();
+  }
 
   speak(text: string): Promise<void> {
     if (!("speechSynthesis" in window) || !text) return Promise.resolve();

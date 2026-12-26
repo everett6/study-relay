@@ -1,9 +1,9 @@
 // The student's own calendar edits: adding blocks, changing them, and finding the one they mean.
 // Pure helpers; the engine applies them and re-plans everything else around the result.
 
-import { SCHOOL, type Block, type CalEvent, type State, type Task } from "../core/types";
-import { aimeGapOk, customTitle, fixedSpans, freeIntervals, isHiddenHold, isPianoItem } from "../core/schedule";
-import { atMin, fmtDate, fmtLocal, isoDow, minutesBetween, pad, parseLocal, startOfDay } from "../core/time";
+import { SCHOOL, type Block, type Bucket, type CalEvent, type State, type Task } from "../core/types";
+import { aimeGapOk, customTitle, fixedSpans, freeIntervals, isDoTodayTask, isHiddenHold, isPianoItem } from "../core/schedule";
+import { addDays, atMin, fmtDate, fmtLocal, isoDow, isoWeek, minutesBetween, pad, parseLocal, startOfDay } from "../core/time";
 import { resolveBucket, resolveTarget } from "../ai/heuristics";
 
 export interface RangeCheck {
@@ -21,7 +21,7 @@ const HOLD = /^((skipped|removed) block|late start)$/i;
 
 const TIME = /^([01]\d|2[0-3]):[0-5]\d$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
-const realDate = (d: string) => { const x = parseLocal(`${d}T00:00`); return DATE.test(d) && x.getTime() > 0 && fmtDate(x) === d; };
+export const realDate = (d: string): boolean => { const x = parseLocal(`${d}T00:00`); return DATE.test(d) && x.getTime() > 0 && fmtDate(x) === d; };
 
 /** Can this time be used, and what would it overlap? `ignore` = the block/event being edited. */
 export function checkRange(st: State, date: string, start: string, end: string, ignore: ReadonlySet<string> = new Set()): RangeCheck {
@@ -164,7 +164,7 @@ export function shiftPlan(st: State, date: string, how: { start?: string | null;
   const walls = [...(how.override ? [] : spans.filter((f) => f.kind !== "sleep").map((f) => [f.s.getTime(), f.e.getTime()])),
     ...stays.map((b) => [parseLocal(b.start).getTime(), parseLocal(b.end).getTime()])].sort((a, b) => a[0] - b[0]);
   const sleep = spans.find((f) => f.kind === "sleep")?.s.getTime() ?? Infinity;
-  const limit = how.override ? day.getTime() + (24 * 60 - 1) * 60000 : sleep;
+  const limit = how.override ? parseLocal(`${date}T23:59`).getTime() : sleep;
   const out: DayShift = { moves: [], blocked: null };
   let free = Math.max(now.getTime(), day.getTime()), prevEnd = 0;
   for (const b of todo) {
@@ -358,9 +358,16 @@ export const durationPresetLabel = (m: number): string => (m === 120 ? "2h" : `$
 export function parsePairingToken(raw: string): string | null {
   const text = raw.trim();
   if (!text) return null;
-  const fromHash = text.match(/#pair=([A-Za-z0-9_-]{8,256})/)?.[1] ?? text.match(/[?&]pair=([A-Za-z0-9_-]{8,256})/)?.[1];
+  // Pasted links may be percent-encoded (e.g. `%2F` inside the fragment) and
+  // often pick up trailing sentence punctuation. Decode leniently — a malformed
+  // escape must not throw — and trim `[.,!?;:]+$` before matching so the token
+  // itself never ends with punctuation.
+  let decoded = text;
+  try { decoded = decodeURIComponent(text); } catch { /* keep raw text */ }
+  const candidate = decoded.replace(/[.,!?;:]+$/, "").trim();
+  const fromHash = candidate.match(/#pair=([A-Za-z0-9._~+/=-]{8,256})/)?.[1] ?? candidate.match(/[?&]pair=([A-Za-z0-9._~+/=-]{8,256})/)?.[1];
   if (fromHash) return fromHash;
-  return /^[A-Za-z0-9_-]{8,256}$/.test(text) ? text : null;
+  return /^[A-Za-z0-9._~+/=-]{8,256}$/.test(candidate) ? candidate : null;
 }
 
 /** 401/403/unauthenticated relay failures — the schedule must never be replanned from empty local state then. */
@@ -508,4 +515,136 @@ export function nextFreeSlotForBlock(
     return { date: d, start: pick.start, end: pick.end, note: pick.note };
   }
   return { error: "No later free slot this week for that block." };
+}
+
+/** Remove any blackout event titled "Day cleared" starting at ${date}T00:00. */
+export function clearLegacyDayClearedEvents(events: CalEvent[], date: string): CalEvent[] {
+  const startOfDayStr = `${date}T00:00`;
+  return events.filter((ev) => !(ev.kind === "blackout" && ev.title === "Day cleared" && ev.start.startsWith(startOfDayStr)));
+}
+
+export interface ManualSuggestion {
+  id: string;
+  kind: "task" | "goal";
+  title: string;
+  subtitle: string;
+  goal?: string;
+  taskId?: string;
+  minutes: number;
+  urgent?: boolean;
+}
+
+const SHORT_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const fmtShortDur = (m: number): string => {
+  const rounded = Math.max(1, Math.round(m));
+  if (rounded < 60) return `${rounded}m`;
+  const h = Math.floor(rounded / 60);
+  const rem = rounded % 60;
+  return rem ? `${h}h ${rem}m` : `${h}h`;
+};
+
+/**
+ * Minutes still needed for goal bucket `b` in `date`'s ISO week.
+ * Subtracts week-matched `b.logged_minutes` and planned (non-deleted, non-missed, non-done)
+ * unlinked blocks for `b.key` in that ISO week so completed blocks are not double-counted.
+ */
+export function goalRemainingMin(st: State, b: Bucket, date: string): number {
+  const targetDay = realDate(date) ? parseLocal(`${date}T12:00`) : new Date();
+  const targetWeek = isoWeek(targetDay);
+  const targetMin = Math.round(b.target_hours * 60);
+  const loggedMin = b.week === targetWeek ? b.logged_minutes : 0;
+  let schedMin = 0;
+  for (const blk of st.blocks) {
+    if (blk.deleted_at || blk.task_id || blk.bucket !== b.key || blk.status === "missed" || blk.status === "done") continue;
+    const s = parseLocal(blk.start);
+    if (!Number.isFinite(s.getTime()) || isoWeek(s) !== targetWeek) continue;
+    const dur = Math.max(0, minutesOf(blk));
+    if (dur > 0) schedMin += dur;
+  }
+  return Math.max(0, targetMin - loggedMin - schedMin);
+}
+
+/**
+ * Pure, deterministic suggestions (no AI/LLM calls) for manually filling a day:
+ * open non-piano homework tasks (do_today first, then soonest due) and weekly
+ * goals still behind target for `date`'s ISO week.
+ */
+export function manualSuggestions(st: State, date: string, now: Date = new Date()): ManualSuggestion[] {
+  const todayStart = startOfDay(now);
+  const todayStr = fmtDate(todayStart);
+  const tomorrowStr = fmtDate(addDays(todayStart, 1));
+  const targetDay = realDate(date) ? parseLocal(`${date}T12:00`) : now;
+  const targetDow = isoDow(targetDay);
+  const taskCap = Math.min(90, st.rules.block_min ? Math.max(st.rules.block_min, 60) : 60);
+  const goalCap = Math.max(15, st.rules.block_min || 45);
+
+  const rankedTasks = st.tasks
+    .filter((t) => !t.deleted_at && t.status === "open" && t.work_mode !== "classwork" && !isPianoItem(t))
+    .map((t) => {
+      const rem = Math.max(0, (t.human_minutes ?? t.estimated_minutes) - t.logged_minutes);
+      if (rem <= 0) return null;
+      const dueDate = t.due_at ? parseLocal(t.due_at) : null;
+      const validDue = dueDate && Number.isFinite(dueDate.getTime()) ? dueDate : null;
+      const dueStr = validDue ? fmtDate(validDue) : null;
+      const overdue = !!dueStr && dueStr < todayStr;
+      const dueSoon = !!validDue && !overdue && validDue.getTime() - now.getTime() <= 48 * 3600000;
+      const doToday = isDoTodayTask(t, now) || (!!t.do_today && t.do_today_date === date);
+      const dueLabel = !validDue
+        ? "No due date"
+        : overdue
+          ? "Overdue"
+          : dueStr === todayStr
+            ? "Due today"
+            : dueStr === tomorrowStr
+              ? "Due tomorrow"
+              : `Due ${SHORT_DAYS[validDue.getDay()]}`;
+      const suggestion: ManualSuggestion = {
+        id: `task:${t.id}`,
+        kind: "task",
+        title: t.title,
+        subtitle: [t.course?.trim(), dueLabel, `${fmtShortDur(rem)} left`].filter(Boolean).join(" · "),
+        taskId: t.id,
+        minutes: Math.max(15, Math.min(taskCap, Math.round(rem / 5) * 5)),
+        ...(doToday || overdue || dueSoon ? { urgent: true } : {}),
+      };
+      return { doToday, dueMs: validDue ? validDue.getTime() : Infinity, title: t.title, suggestion };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .sort((a, b) => (a.doToday !== b.doToday ? (a.doToday ? -1 : 1) : a.dueMs !== b.dueMs ? a.dueMs - b.dueMs : a.title.localeCompare(b.title)))
+    .map((x) => x.suggestion);
+
+  const dateKey = realDate(date) ? date : fmtDate(now);
+  const rankedGoals = st.buckets
+    .filter((b) => b.key !== SCHOOL && b.target_hours > 0)
+    .map((b) => {
+      const allowedDays = st.rules.goal_days?.[b.key];
+      if (realDate(date) && allowedDays?.length && !allowedDays.includes(targetDow)) return null;
+      const rem = goalRemainingMin(st, b, dateKey);
+      if (rem <= 0) return null;
+      const suggestion: ManualSuggestion = {
+        id: `goal:${b.key}`,
+        kind: "goal",
+        goal: b.key,
+        title: b.name,
+        subtitle: `${fmtShortDur(rem)} left this week`,
+        minutes: Math.max(15, Math.min(goalCap, Math.round(rem / 5) * 5)),
+      };
+      return { rem, key: b.key, suggestion };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+    .sort((a, b) => (b.rem !== a.rem ? b.rem - a.rem : a.key.localeCompare(b.key)))
+    .map((x) => x.suggestion);
+
+  const seen = new Set<string>();
+  const out: ManualSuggestion[] = [];
+  const push = (item: ManualSuggestion) => {
+    if (seen.has(item.id) || out.length >= 10) return;
+    seen.add(item.id);
+    out.push(item);
+  };
+  for (const item of rankedTasks.slice(0, 6)) push(item);
+  for (const item of rankedGoals.slice(0, 4)) push(item);
+  for (const item of rankedTasks.slice(6)) push(item);
+  for (const item of rankedGoals.slice(4)) push(item);
+  return out;
 }

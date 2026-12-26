@@ -99,7 +99,8 @@ export function evaluateBlock(
     return { blocked: false, domain, category, reason: "" };
   }
 
-  if (settings.blockYTShorts && isYouTubeShorts(url)) {
+  const isAllowlisted = domainMatchesAny(domain, settings.customAllowlist);
+  if (settings.blockYTShorts && !isAllowlisted && isYouTubeShorts(url)) {
     return {
       blocked: true,
       domain,
@@ -108,7 +109,6 @@ export function evaluateBlock(
     };
   }
 
-  const isAllowlisted = domainMatchesAny(domain, settings.customAllowlist);
   if (
     settings.blockYouTubeAll &&
     !isAllowlisted &&

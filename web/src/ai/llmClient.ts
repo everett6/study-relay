@@ -500,7 +500,7 @@ export function plannerSystem(state: State, text = "", opts: { compact?: boolean
     "- Evening words mean PM: \"7 tonight\" = 19:00, \"6:30 tonight\" = 18:30, \"4 to 6pm\" = 16:00-18:00.\n" +
     "- Use as many tool calls as needed (up to 16) to complete everything the student asked for, including multi-day edits, goal breakdowns, or Relay AI configuration.\n" +
     "- After any change the planner re-plans everything else by itself. Only call tools for what the student asked to change.\n" +
-    "- Hard-protected classes (Spanish Sunday 10:30–11:30 AM; ThinkAcademy Wednesday 6:00–9:00 PM + ~30 min drive each way from 1239 Sabal Dr = 5:30–9:30 PM), School, and Sleep cutoff stay protected. Dinner, after-school decompress, quiet windows, and unpinned planned blocks are recommendations that can be overridden when the student asks (set override=true on plan_work, move_block, or shift_day).\n" +
+    "- Hard-protected classes (Spanish Sunday 10:30–11:30 AM; ThinkAcademy Wednesday 6:00–9:00 PM + ~30 min drive each way = 5:30–9:30 PM), School, and Sleep cutoff stay protected. Dinner, after-school decompress, quiet windows, and unpinned planned blocks are recommendations that can be overridden when the student asks (set override=true on plan_work, move_block, or shift_day).\n" +
     "- \"No school today/tomorrow/this week\", a break, a sick day -> days_off with those dates (copy from the Dates line). A trip or being away -> days_off with away=true. set_schedule school_days is ONLY for a permanent change to the weekly routine.\n" +
     "- Lunch, meals, breaks or \"don't schedule 5-6\" -> block_time with every date meant (copy from Dates). A one-off outing (dentist, party, game) -> add_event.\n" +
     "- A deadline moved -> set_due. \"Today is a <goal> day\" -> focus_day. Asking for more or less work -> set_workload (date for \"today\", null for every day). \"Undo that\" -> undo_last.\n" +
@@ -779,7 +779,10 @@ export class LLMClient {
 
   private saveHistory(): void {
     this.chatHistory = pruneHistory(this.chatHistory);
-    try { sessionStorage.removeItem("studyflow_chat_history"); } catch { /* ignore */ }
+    // Persist the pruned history (≤16 turns × 3000 chars ≈ 50 KB, safe for
+    // sessionStorage) so a reload keeps the conversation; clearHistory() and
+    // sign-out remove it.
+    try { sessionStorage.setItem("studyflow_chat_history", JSON.stringify(this.chatHistory)); } catch { /* private mode/quota: memory only */ }
   }
 
   constructor(onChange: (s: LLMStatus) => void = () => {}) { this.onChange = onChange; }
@@ -1030,7 +1033,13 @@ export class LLMClient {
     let txt: string;
     try { txt = await engine.chat(req(true)); }
     catch (e) {
-      if (!/response_format|400/i.test(String((e as Error)?.message ?? e))) throw e;
+      // Only retry without response_format when the 400 is about the JSON format
+      // itself (some :free models reject it). A bare "400" or any other error
+      // (timeouts containing "400", quota, schema-independent failures) rethrows.
+      const msg = String((e as Error)?.message ?? e);
+      const rejectsFormat = /response_format/i.test(msg)
+        || (/\b400\b/.test(msg) && /bad request|json|schema|response_format/i.test(msg));
+      if (!rejectsFormat) throw e;
       txt = await engine.chat(req(false));
     }
     this.lastRaw = txt;

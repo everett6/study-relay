@@ -41,6 +41,9 @@ export interface Rules {
   weekly_focus?: string;
   /** short routines done every day (or on set weekdays): one block of `minutes` on each of those days */
   habits?: Habit[];
+  /** YYYY-MM-DD dates where auto-planning of study & habit blocks is paused so the student builds the day manually;
+   * real free windows stay open and pinned/done blocks remain. */
+  manual_days?: string[];
   class_notes_folder?: string;
   class_notes_save_audio?: boolean;
 }

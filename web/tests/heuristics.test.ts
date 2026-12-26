@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { heuristicEstimate, intendedTools, ruleParse, validateCalls } from "../src/ai/heuristics";
+import { dayNum, heuristicEstimate, intendedTools, ruleParse, validateCalls } from "../src/ai/heuristics";
 import { defaultState } from "../src/core/types";
 
 const NOW = new Date(2026, 10, 19, 15, 0);
@@ -124,5 +124,67 @@ describe("rule parser (LLM fallback)", () => {
 
     const unrelatedDec = heuristicEstimate({ category: "homework", course: "Algebra 2", title: "Rubric reflection 3.10-4.2", points: 10 });
     expect(unrelatedDec.minutes).toBe(35);
+  });
+});
+
+describe("validateCalls add_block end-of-day clamp (audit round 4)", () => {
+  it("clamps a missing end that would cross midnight to 23:59 instead of 24:30", () => {
+    const calls = validateCalls([{
+      tool: "add_block",
+      args: { what: "Late review", kind: "study", start: "23:30", minutes: 60, dates: ["2026-12-14"] },
+    }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args.end).toBe("23:59");
+  });
+
+  it("still derives a normal end when start + minutes fits in the day", () => {
+    const calls = validateCalls([{
+      tool: "add_block",
+      args: { what: "Evening review", kind: "study", start: "22:30", minutes: 60, dates: ["2026-12-14"] },
+    }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args.end).toBe("23:30");
+  });
+
+  it("drops a block starting at 23:59 whose clamped end is not after start", () => {
+    const calls = validateCalls([{
+      tool: "add_block",
+      args: { what: "Too late", kind: "study", start: "23:59", minutes: 30, dates: ["2026-12-14"] },
+    }]);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("audit round 5 fixes (heuristics)", () => {
+  it("dayNum requires an exact day name: 'sunblock' is not Sunday", () => {
+    expect(dayNum("sun")).toBe(7);
+    expect(dayNum("Sunday")).toBe(7);
+    expect(dayNum("sunblock")).toBeNull();
+    expect(dayNum("monopoly")).toBeNull();
+    expect(dayNum("tues")).toBe(2);
+    expect(dayNum("thurs")).toBe(4);
+    expect(dayNum("saturday")).toBe(6);
+  });
+
+  it("rejects a set_workload with an invalid level", () => {
+    const calls = validateCalls([{ tool: "set_workload", args: { level: "way heavier", date: "2026-11-20" } }]);
+    expect(calls).toHaveLength(0);
+    expect(validateCalls([{ tool: "set_workload", args: { level: "heavier", date: "2026-11-20" } }])).toHaveLength(1);
+    // minutes-only form still works without a level
+    expect(validateCalls([{ tool: "set_workload", args: { daily_minutes: 120 } }])).toHaveLength(1);
+  });
+
+  it("handles a week-wrapping trip range ('Friday to Monday' said midweek)", () => {
+    // NOW is Thursday 2026-11-19: "Friday to Monday" must span Fri 20 -> Mon 23.
+    const calls = ruleParse("I'm going on a trip Friday to Monday", NOW, B);
+    const trip = calls.find((c) => c.tool === "days_off" && c.args.away === true);
+    expect(trip).toBeTruthy();
+    expect(trip!.args.dates).toEqual(["2026-11-20", "2026-11-21", "2026-11-22", "2026-11-23"]);
+  });
+
+  it("still parses a same-week trip range", () => {
+    const calls = ruleParse("I'm going on a trip Friday to Saturday", NOW, B);
+    const trip = calls.find((c) => c.tool === "days_off" && c.args.away === true);
+    expect(trip!.args.dates).toEqual(["2026-11-20", "2026-11-21"]);
   });
 });

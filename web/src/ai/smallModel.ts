@@ -57,7 +57,9 @@ export function pm(t: unknown, bedtime = false): string | null {
   const min = Number(m[2]);
   if (min > 59) return null;
   if (h === 0) return `00:${m[2]}`; // midnight is midnight: never noon
-  if (h < 7 || (bedtime && h < 12)) h += 12;
+  // Bare hours 1-7 mean PM for school-age scheduling (parity with heuristics parseTime):
+  // "at 7" is 19:00, never 07:00. A bedtime of 8-11 stays PM via the bedtime rule.
+  if (h <= 7 || (bedtime && h < 12)) h += 12;
   return h > 23 ? null : `${pad(h)}:${m[2]}`;
 }
 const what = (c: Ctx) => one([...c.goals, ...c.tasks]);

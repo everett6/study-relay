@@ -6,7 +6,8 @@ import { ruleParse } from "../src/ai/heuristics";
 import { LLMClient } from "../src/ai/llmClient";
 import { repairCalls } from "../src/ai/memory";
 import { Engine } from "../src/app/engine";
-import { checkRange, describeWork, shiftPlan } from "../src/app/blocks";
+import { checkRange, describeWork, shiftPlan, parsePairingToken } from "../src/app/blocks";
+import { fmtLocal, parseLocal } from "../src/core/time";
 import { Store, type Transport } from "../src/core/store";
 import type { State } from "../src/core/types";
 
@@ -146,6 +147,56 @@ describe("shifting a day", () => {
     expect(usa.start >= `${SAT}T10:30`).toBe(true);
     expect(aime.start >= usa.end).toBe(true);
     expect(shiftPlan(st, SAT, { shift: 10 * 60 }, NOW).blocked).toBeTruthy();
+  });
+});
+
+describe("DST day-end (shiftPlan override) and pairing tokens", () => {
+  it("spring-forward day: a 23:30 block is not falsely rejected past midnight", () => {
+    // 2026-03-08 is spring-forward in America/Los_Angeles (2am -> 3am, a 23h day).
+    // Old limit day+1439min lands at 00:59 local next day... on fall-back it lands
+    // at 22:59 same day, falsely rejecting 23:30. The 23:59 wall-clock limit is exact.
+    const st = buildBlockState();
+    const day = "2026-03-08";
+    const now = parseLocal(`${day}T08:00`);
+    st.blocks = st.blocks.filter((b) => b.date <= day);
+    st.blocks.push({ id: "late", date: day, start: `${day}T23:00`, end: `${day}T23:30`, kind: "bucket", bucket: "PHYSICS", title: "Late physics", load: 3, quiet: false, locked: false, status: "planned" });
+    const p = shiftPlan(st, day, { shift: 0, override: true }, now);
+    expect(p.blocked).toBeNull();
+    expect(p.moves.some((m) => m.id === "late")).toBe(true);
+    // Sanity: the limit itself is 23:59 wall-clock on both DST transition days.
+    for (const d of ["2026-03-08", "2026-11-01"]) {
+      expect(fmtLocal(parseLocal(`${d}T23:59`)).slice(11)).toBe("23:59");
+    }
+    // Fall-back day (25h): shifting a 23:00-23:30 block by +20m must also fit.
+    const fb = "2026-11-01";
+    const st2 = buildBlockState();
+    st2.blocks = [{ id: "late2", date: fb, start: `${fb}T23:00`, end: `${fb}T23:30`, kind: "bucket", bucket: "PHYSICS", title: "Late", load: 3, quiet: false, locked: false, status: "planned" }];
+    const p2 = shiftPlan(st2, fb, { shift: 20, override: true }, parseLocal(`${fb}T08:00`));
+    expect(p2.blocked).toBeNull();
+    expect(p2.moves.find((m) => m.id === "late2")?.end).toBe(`${fb}T23:50`);
+  });
+  it("parsePairingToken accepts custom token chars but rejects whitespace/#/& noise", () => {
+    expect(parsePairingToken("Ab3._~+/=-xYz9")).toBe("Ab3._~+/=-xYz9");
+    expect(parsePairingToken("https://relay.example/#pair=Ab3._~+/=-xYz9")).toBe("Ab3._~+/=-xYz9");
+    expect(parsePairingToken("https://relay.example/?pair=Ab3._~+/=-xYz9")).toBe("Ab3._~+/=-xYz9");
+    expect(parsePairingToken("has space token")).toBeNull();
+    expect(parsePairingToken("abc#defghijk")).toBeNull();
+    expect(parsePairingToken("abc&defghijk")).toBeNull();
+    expect(parsePairingToken("short")).toBeNull();
+  });
+
+  it("parsePairingToken decodes percent-encoded fragments and trims trailing sentence punctuation", () => {
+    // Percent-encoded fragment (e.g. copied from a URL bar that escaped the token).
+    expect(parsePairingToken("https://relay.example/#pair=Ab3%2BxYz9")).toBe("Ab3+xYz9");
+    expect(parsePairingToken("https://relay.example/#pair=Ab3._~%2F%3D-xYz9")).toBe("Ab3._~/=-xYz9");
+    // Trailing sentence punctuation from chat messages must not join the token.
+    expect(parsePairingToken("https://relay.example/#pair=Ab3._~+/=-xYz9.")).toBe("Ab3._~+/=-xYz9");
+    expect(parsePairingToken("https://relay.example/#pair=Ab3._~+/=-xYz9?!;:,")).toBe("Ab3._~+/=-xYz9");
+    expect(parsePairingToken("Ab3._~+/=-xYz9.")).toBe("Ab3._~+/=-xYz9");
+    // A malformed escape must not throw — it fails closed instead.
+    expect(parsePairingToken("https://relay.example/#pair=Ab3%zz-xYz9")).toBeNull();
+    // Punctuation-only stripping never eats interior token characters.
+    expect(parsePairingToken("https://relay.example/#pair=Ab3..xYz9")).toBe("Ab3..xYz9");
   });
 });
 

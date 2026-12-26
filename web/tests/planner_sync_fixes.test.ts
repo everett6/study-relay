@@ -8,6 +8,8 @@ import { Store, kvGet, kvSet, type Transport } from "../src/core/store";
 import { mergeTasks, parseICS, syncCanvas, type Fetcher } from "../src/core/canvas";
 import { dinnerStart, isDoTodayTask, plan, splitChunks, validateBlock } from "../src/core/schedule";
 import { nextFreeSlotForBlock, findAutoSlot } from "../src/app/blocks";
+import { Engine, planKey } from "../src/app/engine";
+import { LLMClient } from "../src/ai/llmClient";
 import { schedulePieces } from "../src/app/planWork";
 import { rankClasswork, rankTasksWithOptions, taskSignals } from "../src/core/matrix";
 import { gradeTrend, matchCourse, recordGrades, subjectFocus } from "../src/core/grades";
@@ -82,6 +84,48 @@ describe("canvas merge/sync", () => {
 });
 
 describe("schedule fixes", () => {
+  it("engine stamps do_today_date on pin and clears it on unpin; yesterday's pin expires on rollover unless due today", () => {
+    let now = parseLocal("2026-12-07T09:00");
+    const st = defaultState();
+    st.tasks = [task({ id: "pin1", title: "Pin me" }), task({ id: "due1", title: "Due today", due_at: "2026-12-08T23:59" })];
+    const store = new Store(null, false);
+    store.state = st;
+    const engine = new Engine(store, new LLMClient(), () => now);
+    engine.setTaskDoToday("pin1", true);
+    const pinned = store.state.tasks.find((t) => t.id === "pin1")!;
+    expect(pinned.do_today).toBe(true);
+    expect(pinned.do_today_date).toBe("2026-12-07");
+    // Rollover: yesterday's pin no longer counts (undated task)...
+    now = parseLocal("2026-12-08T09:00");
+    expect(isDoTodayTask(pinned, now)).toBe(false);
+    // ...unless the task is due today.
+    expect(isDoTodayTask(task({ id: "due1", do_today: true, do_today_date: "2026-12-07", due_at: "2026-12-08T23:59" }), now)).toBe(true);
+    // planKey distinguishes pin dates (a rollover replan is triggered).
+    const a = defaultState(); a.tasks = [task({ id: "x", do_today: true, do_today_date: "2026-12-07" })];
+    const b = defaultState(); b.tasks = [task({ id: "x", do_today: true, do_today_date: "2026-12-08" })];
+    expect(planKey(a)).not.toBe(planKey(b));
+    // Unpin clears the date; quadrant/batch/distill paths stamp too.
+    engine.setTaskDoToday("pin1", false);
+    expect(store.state.tasks.find((t) => t.id === "pin1")!.do_today_date).toBeUndefined();
+    engine.moveTaskToQuadrant("pin1", "do");
+    expect(store.state.tasks.find((t) => t.id === "pin1")!.do_today_date).toBe("2026-12-08");
+    engine.moveTaskToQuadrant("pin1", "later");
+    expect(store.state.tasks.find((t) => t.id === "pin1")!.do_today_date).toBeUndefined();
+    engine.batchUpdateTasks(["pin1"], { do_today: true });
+    expect(store.state.tasks.find((t) => t.id === "pin1")!.do_today_date).toBe("2026-12-08");
+    engine.applyMatrixDistill([{ task_id: "pin1", priority: "high", do_today: true, est_minutes: 45, cognitive_load: 3 }]);
+    expect(store.state.tasks.find((t) => t.id === "pin1")!.do_today_date).toBe("2026-12-08");
+    engine.applyMatrixDistill([{ task_id: "pin1", priority: "low", do_today: false, est_minutes: 45, cognitive_load: 3 }]);
+    expect(store.state.tasks.find((t) => t.id === "pin1")!.do_today_date).toBeUndefined();
+    // addTasks stamps an auto-detected do-today pin.
+    engine.addTasks([task({ id: "new1", title: "Need to do this today" })]);
+    expect(store.state.tasks.find((t) => t.id === "new1")!.do_today_date).toBe("2026-12-08");
+    // clearUndo drops the stack (sign-out).
+    expect(engine.lastManual).toBeGreaterThan(0);
+    engine.clearUndo();
+    expect(engine.lastManual).toBe(0);
+    expect(engine.undoLast()).toBeNull();
+  });
   it("isDoTodayTask expires a dated pin after its day, for undated and future-due tasks", () => {
     const now = new Date(2026, 11, 8, 12, 0); // Dec 8
     expect(isDoTodayTask(task({ do_today: true, do_today_date: "2026-12-07" }), now)).toBe(false);

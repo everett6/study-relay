@@ -2,6 +2,7 @@
 // Uses ONLY document.createElement / textContent — NEVER innerHTML / outerHTML
 
 import type { WorksheetItem, DriveFolderItem, DriveStatusInfo, CreateWorksheetInput, AssignWorksheetInput } from "./worksheetsApi";
+import { isValidDriveUrl } from "../core/urls";
 
 /** Options for the main worksheets panel */
 export interface WorksheetsPanelOpts {
@@ -53,7 +54,6 @@ export interface WorksheetEditorFormOpts {
 
 // Drive folder ID regex for URL validation
 const DRIVE_ID_REGEX = /^[A-Za-z0-9_-]{10,128}$/;
-const DRIVE_URL_REGEX = /^https:\/\/(drive\.google\.com|docs\.google\.com)\//;
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string> = {}): SVGElementTagNameMap[K] {
@@ -62,7 +62,10 @@ function svgEl<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<strin
   return e;
 }
 function btn(label: string, cls: string, onclick: () => void): HTMLButtonElement {
-  const b = el("button", label, cls); b.onclick = onclick; return b;
+  const b = el("button", label, cls);
+  b.type = "button"; // never submit an ancestor form
+  b.onclick = onclick;
+  return b;
 }
 function field(label: string, input: HTMLElement): HTMLLabelElement {
   const l = el("label", "", "field"); l.textContent = label; l.append(input); return l;
@@ -85,17 +88,6 @@ function safeLink(href: string, text: string, className?: string): HTMLAnchorEle
   a.rel = "noopener noreferrer";
   if (className) a.className = className;
   return a;
-}
-
-/** Validate a Drive folder/file URL */
-function isValidDriveUrl(url: string): boolean {
-  if (!DRIVE_URL_REGEX.test(url)) return false;
-  try {
-    const u = new URL(url);
-    return u.hostname === "drive.google.com" || u.hostname === "docs.google.com";
-  } catch {
-    return false;
-  }
 }
 
 /** Format file size */
@@ -423,12 +415,14 @@ function renderWorksheetCard(w: WorksheetItem, opts: WorksheetsPanelOpts): HTMLE
     const dueInput = el("input", "", "");
     dueInput.type = "datetime-local";
     dueInput.placeholder = "Due date";
+    dueInput.setAttribute("aria-label", "Assignment due date and time");
     dueInput.style.width = "180px";
     assignWrap.append(dueInput);
 
     const minInput = el("input", "", "");
     minInput.type = "number";
     minInput.placeholder = "Est. minutes";
+    minInput.setAttribute("aria-label", "Estimated minutes");
     minInput.min = "5";
     minInput.max = "480";
     minInput.step = "5";
@@ -436,6 +430,7 @@ function renderWorksheetCard(w: WorksheetItem, opts: WorksheetsPanelOpts): HTMLE
     assignWrap.append(minInput);
 
     const assignBtn = el("button", "Assign Task", "btn sm");
+    assignBtn.type = "button";
     assignBtn.onclick = () => {
       const due = dueInput.value || undefined;
       const parsedMinutes = minInput.value.trim() === "" ? undefined : Number(minInput.value);
@@ -487,6 +482,7 @@ export function renderTaskWorksheetBar(opts: TaskWorksheetBarOpts): HTMLElement 
 
   if (worksheetId || downloadUrl) {
     const dlBtn = el("button", "Download Worksheet", "btn primary sm");
+    dlBtn.type = "button";
     dlBtn.onclick = () => onDownload("pdf");
     bar.append(dlBtn);
   }

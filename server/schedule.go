@@ -188,6 +188,10 @@ func isSchoolDay(r Rules, day time.Time) bool {
 	return false
 }
 
+func isManualDay(r Rules, date string) bool {
+	return slices.Contains(r.ManualDays, date)
+}
+
 func parseLocal(v string, loc *time.Location) (time.Time, error) {
 	if len(v) > 16 {
 		v = v[:16]
@@ -1057,7 +1061,11 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 	for i := 0; i < 7; i++ {
 		d := now.AddDate(0, 0, i)
 		days[i] = d
-		daySlots[i] = FreeGaps(st.Rules, d, st.Events, st.Blocks, now)
+		if isManualDay(st.Rules, d.Format(dateLayout)) {
+			daySlots[i] = nil
+		} else {
+			daySlots[i] = FreeGaps(st.Rules, d, st.Events, st.Blocks, now)
+		}
 	}
 
 	// takeIn claims the first free time from day `from` to `maxDay`, ending by `by` (zero = any time).
@@ -1232,6 +1240,9 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 			wd = 7
 		}
 		ds := d.Format(dateLayout)
+		if isManualDay(st.Rules, ds) {
+			continue
+		}
 		for _, h := range st.Rules.Habits {
 			if h.Minutes < 5 || !h.On(wd, st.Rules.RestDays) || hasHabitBlock(st.Blocks, h.ID, ds) ||
 				slices.Contains(st.Rules.SkipGoalDates[ds], h.ID) {
@@ -1620,7 +1631,10 @@ func ReplanServer(st *State, now time.Time, newID func() string, loc *time.Locat
 			}
 		}
 		if rt.mustToday && rem > 0 {
-			softSlots := freeGapsOpt(st.Rules, days[0], st.Events, st.Blocks, now, true)
+			var softSlots []span
+			if !isManualDay(st.Rules, todayStr) {
+				softSlots = freeGapsOpt(st.Rules, days[0], st.Events, st.Blocks, now, true)
+			}
 			brkDur := time.Duration(brk) * time.Minute
 			cutDay0 := func(cs, ce time.Time) {
 				next := make([]span, 0, len(daySlots[0])+1)

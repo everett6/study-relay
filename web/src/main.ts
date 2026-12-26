@@ -2,7 +2,7 @@ import "./styles.css";
 import type { Block, InboxItem, State, Subtimer, Task, WorkMode } from "./core/types";
 import { SCHOOL } from "./core/types";
 import { addDays, fmtDate, fmtLocal, hm12, isoDow, minutesBetween, parseLocal, startOfDay } from "./core/time";
-import { cushion, customTitle, fixedSpans, isDoTodayTask, isHiddenHold, isPianoItem, REVIEW, scheduleQuality } from "./core/schedule";
+import { cushion, customTitle, fixedSpans, isDoTodayTask, isHiddenHold, isManualDay, isPianoItem, REVIEW, scheduleQuality } from "./core/schedule";
 import { DEFAULT_TARGET, subjectFocus, type FocusLevel } from "./core/grades";
 import { Store, api, httpTransport } from "./core/store";
 import { fetchGrades, mergeTasks, proxyFetcher, syncCanvas, syncICS } from "./core/canvas";
@@ -14,8 +14,8 @@ import { CfCScheduler } from "./ai/cfcScheduler";
 import { MODE_COPY, recentRecord } from "./ai/momentum";
 import { Engine, TRACE_ACTIONS, uid, workKey, type Reply } from "./app/engine";
 import { CLASSWORK_QUAD, CW_CUTOFF, EFFORT_IMPACT, QUADRANT, rankClasswork, rankTasks, type ClassworkEval, type ClassworkQuad, type TaskRank } from "./core/matrix";
-import { MatrixMapView } from "./app/matrixView";
-import { checkRange, dayCapacity, describeDayCapacity, durationPresetLabel, DURATION_PRESETS, findAutoSlot, freeWindows, hmAdd, isAuthErrorText, isClickJitter, nextFreeSlotForBlock, parsePairingToken, pickBestSlot } from "./app/blocks";
+import { MatrixMapView, detachMatrixKeyboard } from "./app/matrixView";
+import { checkRange, dayCapacity, describeDayCapacity, durationPresetLabel, DURATION_PRESETS, findAutoSlot, freeWindows, goalRemainingMin, hmAdd, isAuthErrorText, isClickJitter, manualSuggestions, nextFreeSlotForBlock, parsePairingToken, pickBestSlot, type ManualSuggestion } from "./app/blocks";
 import { Voice, speechSupported } from "./app/voice";
 import { extractItems, fileFromClipboard, readImage, type Found } from "./app/screenshot";
 import { ICON, btn, closeTopSheet, confetti, confirmSheet, h, hasOpenSheet, ring, sheet, svg, toast } from "./app/dom";
@@ -25,6 +25,7 @@ import { assignWorksheetAsTask, buildTrackDriveSeed, createOrUpdateWorksheet, de
 import { openExtensionSheet } from "./app/extensionView";
 import { openStudyGraphSheet } from "./app/studyGraphView";
 import { distillTranscriptWithModel, openClassNotes, type ClassNoteNode } from "./app/classNotes";
+import { safeHref } from "./core/urls";
 import { buildStudyGraph } from "./core/studyGraph";
 import { linkedAccountsSection } from "./app/linkedAccountsView";
 import { distillHomeworkWithFreeModel, distillTranscriptWithFreeModel, fetchFreeDistillModels } from "./ai/distill";
@@ -37,13 +38,16 @@ let tasksMode: "list" | "matrix" | "classwork" | "worksheets" = "list";
 let wsQuery = "", wsTrack = "", wsBusy = false, wsLoaded = false, wsFoldersLoaded = false;
 let wsWorksheets: WorksheetItem[] = [], wsFolders: DriveFolderItem[] = [];
 let wsStatus: DriveStatusInfo | null = null, wsLastSync: string | undefined;
+let wsRefreshSeq = 0;
 
 /** Pull the worksheet list from the relay (falls back to relay-pushed state). */
 async function refreshWorksheets(sync = false): Promise<void> {
+  const seq = ++wsRefreshSeq;
   wsBusy = true;
   render();
   try {
     const res = await fetchWorksheets(sync ? { sync: true } : undefined);
+    if (seq !== wsRefreshSeq) return; // a newer refresh superseded this one
     wsWorksheets = res.worksheets ?? [];
     wsFolders = res.folders ?? [];
     wsStatus = res.status ?? null;
@@ -51,10 +55,10 @@ async function refreshWorksheets(sync = false): Promise<void> {
     wsLoaded = true;
     wsFoldersLoaded = true;
   } catch (err) {
+    if (seq !== wsRefreshSeq) return;
     toast(`Worksheets unavailable: ${(err as Error).message}`, "warn");
   } finally {
-    wsBusy = false;
-    render();
+    if (seq === wsRefreshSeq) { wsBusy = false; render(); }
   }
 }
 
@@ -90,7 +94,7 @@ async function worksheetDownloadById(worksheetId: string, title?: string, fallba
   try {
     await downloadWorksheetFile(worksheetId, "pdf", title || "worksheet");
   } catch (err) {
-    if (fallbackUrl) { window.open(fallbackUrl, "_blank", "noopener"); return; }
+    if (fallbackUrl) { const safe = safeHref(fallbackUrl); if (safe) { window.open(safe, "_blank", "noopener"); return; } }
     toast(`Download failed: ${(err as Error).message}`, "warn");
   }
 }
@@ -125,7 +129,7 @@ function taskWorksheetBar(t: Task): HTMLElement | null {
       const w = relayWorksheets().find((x) => x.id === t.worksheet_id);
       if (w) void worksheetDownload(w, "pdf");
       else if (t.worksheet_id) void worksheetDownloadById(t.worksheet_id, t.title, t.download_url);
-      else if (t.download_url) window.open(t.download_url, "_blank", "noopener");
+      else if (t.download_url) { const safe = safeHref(t.download_url); if (safe) window.open(safe, "_blank", "noopener"); }
     },
   });
 }
@@ -204,6 +208,7 @@ let llmStatus: LLMStatus;
 let relayModelName = "";
 let relayFallbackActive = false;
 let modelSheetRefresh: (() => void) | null = null;
+let manualBuilderRefresh: (() => void) | null = null;
 const llm = new LLMClient((s) => { llmStatus = s; renderModelChip(); modelSheetRefresh?.(); });
 llmStatus = llm.status;
 const engine = new Engine(store, llm);
@@ -350,9 +355,9 @@ addEventListener("hashchange", () => {
   // Same-tab #pair= navigation (tab already loaded): sign in + close the dialog.
   if (parsePairingToken(location.hash)) { void applyPairingHash(true); return; }
   const v = location.hash.slice(1) as View;
-  if (["today", "week", "board", "tasks", "inbox"].includes(v) && v !== view) { view = v; render(); }
+  if (["today", "week", "board", "tasks", "inbox"].includes(v) && v !== view) { detachMatrixKeyboard(); view = v; render(); }
 });
-function go(v: View) { view = v; location.hash = v; render(); (document.getElementById("view") as HTMLElement).focus({ preventScroll: true }); scrollTo({ top: 0 }); }
+function go(v: View) { if (view !== v) detachMatrixKeyboard(); view = v; location.hash = v; render(); (document.getElementById("view") as HTMLElement).focus({ preventScroll: true }); scrollTo({ top: 0 }); }
 
 // ------------------------------------------------------------------ render
 let renderQueued = false;
@@ -398,6 +403,8 @@ function render() {
     renderQueued = false;
     const main = document.getElementById("view")!;
     renderChrome();
+    // Matrix keyboard is document-level: detach whenever we're not on Matrix.
+    if (view !== "tasks" || tasksMode !== "matrix") detachMatrixKeyboard();
     if (bootPending) {
       main.replaceChildren(h("div", { class: "page" },
         h("section", { class: "card pad stack", style: "--i:0", "aria-busy": "true" },
@@ -423,9 +430,7 @@ function render() {
     }
     const active = document.activeElement as (HTMLInputElement & HTMLSelectElement & HTMLTextAreaElement) | null;
     const isLiveFilter = !!(active && main.contains(active) && (
-      active.hasAttribute?.("data-preserve-focus")
-      || active.classList?.contains("mx-search-input")
-      || active.classList?.contains("ws-search-input")
+      active.classList?.contains("mx-search-input")
       || (active as HTMLInputElement).type === "search"));
     let focusRestore: { cls: string; tag: string; selStart: number | null; selEnd: number | null; value: string } | null = null;
     if (active && main.contains(active) && /INPUT|TEXTAREA|SELECT/.test(active.tagName) && (active as HTMLInputElement).type !== "checkbox" && lastView === view && !isLiveFilter) {
@@ -457,7 +462,7 @@ function render() {
       if (preservedDoneListOpen != null) { const dl = main.querySelector<HTMLDetailsElement>("details.done-list"); if (dl) dl.open = preservedDoneListOpen; }
     }
     if (focusRestore) {
-      const sel = focusRestore.tag === "SELECT" ? "select" : focusRestore.cls.includes("mx-search-input") ? ".mx-search-input" : focusRestore.cls.includes("ws-search-input") ? ".ws-search-input" : 'input[type="search"], [data-preserve-focus], select';
+      const sel = focusRestore.tag === "SELECT" ? "select" : focusRestore.cls.includes("mx-search-input") ? ".mx-search-input" : 'input[type="search"], select';
       const target = main.querySelector<HTMLInputElement & HTMLSelectElement>(sel);
       if (target) {
         try {
@@ -814,9 +819,18 @@ function Today(s: State) {
         h("div", { class: "row", style: "flex-wrap:wrap" },
           h("span", { class: "muted", style: "white-space:nowrap" }, left ? `${fmtMins(left)} of work left` : "All done"),
           addBlockButton("btn sm"),
+          btn("btn ghost sm", () => clearDayWithConfirm(today), "Clear today"),
+          btn("btn ghost sm", () => openManualDayBuilder(fmtDate(addDays(t, 1))), "Plan tomorrow"),
           btn("btn ghost sm", openDailyReview, "Daily review"))),
       h("p", { class: "muted small" }, describeDayCapacity(dayCapacity(s, today, t))),
-      items.length ? h("ol", { class: "timeline" }, items.map((x) => x.node)) : h("p", { class: "muted" }, "Nothing left on today's plan.")),
+      isManualDay(s.rules, today) ? h("div", { class: "manual-banner", role: "status" },
+        h("span", { class: "manual-banner-text" },
+          h("span", { class: "manual-pill" }, "Manual day"),
+          " Auto-plan is paused so your blocks stay put."),
+        h("div", { class: "row wrap", style: "gap:6px" },
+          btn("btn sm", () => openManualDayBuilder(today), "Build manually"),
+          btn("btn ghost sm", () => { engine.resumeAutoDay(today); editToast("Auto-plan resumed for today."); }, "Resume auto-plan"))) : null,
+      items.length ? h("ol", { class: "timeline" }, items.map((x) => x.node)) : h("p", { class: "muted" }, isManualDay(s.rules, today) ? "Manual day — tap Build manually or + Add block to plan it your way." : "Nothing left on today's plan.")),
     goals.length ? h("section", { class: "card", style: "--i:4" },
       h("div", { class: "card-head" }, h("h3", null, "This week's goals"), h("button", { class: "link", onclick: openSettings }, "Edit")),
       h("div", { class: "goals" }, goals.map((b) => {
@@ -1027,50 +1041,162 @@ function editToast(text: string) {
   } } : undefined);
 }
 
+const fmtDurCompact = (m: number): string => {
+  const r = Math.max(1, Math.round(m));
+  if (r < 60) return `${r}m`;
+  const hrs = Math.floor(r / 60), rem = r % 60;
+  return rem ? `${hrs}h${rem}m` : `${hrs}h`;
+};
+
+function dayShortLabel(date: string, ref: Date = now()): string {
+  const todayStr = fmtDate(ref);
+  const tomorrowStr = fmtDate(addDays(ref, 1));
+  if (date === todayStr) return "Today";
+  if (date === tomorrowStr) return "Tomorrow";
+  return parseLocal(`${date}T12:00`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+}
+
+function taskDueCompact(dueAt: string | null | undefined, todayStr: string, tomorrowStr: string): string {
+  if (!dueAt) return "";
+  const d = parseLocal(dueAt);
+  if (!Number.isFinite(d.getTime())) return "";
+  const ds = fmtDate(d);
+  if (ds < todayStr) return "Overdue";
+  if (ds === todayStr) return "Due today";
+  if (ds === tomorrowStr) return "Due tomorrow";
+  return `Due ${d.toLocaleDateString("en-US", { weekday: "short" })}`;
+}
+
+/** Clear a day's planned blocks so the user can plan manually. Never deletes done blocks or piano. */
+function clearDayWithConfirm(date: string, onDone?: () => void): void {
+  const label = dayShortLabel(date);
+  const planned = store.state.blocks.filter((b) => !b.deleted_at && b.date === date && b.status === "planned" && !isPianoItem(b));
+  const autoCount = planned.filter((b) => !b.locked).length;
+  const pinnedCount = planned.filter((b) => b.locked).length;
+  if (pinnedCount === 0) {
+    const res = engine.clearDay(date);
+    editToast(res.cleared
+      ? `Cleared ${res.cleared} block${res.cleared === 1 ? "" : "s"}. ${label} is ready for manual planning.`
+      : `${label} is now a manual day (auto-plan paused).`);
+    onDone?.();
+    return;
+  }
+  const total = autoCount + pinnedCount;
+  let close = () => {};
+  const run = (includePinned: boolean) => {
+    close();
+    const res = engine.clearDay(date, { includePinned });
+    const keptMsg = res.keptPinned ? ` (kept ${res.keptPinned} pinned)` : "";
+    editToast(res.cleared
+      ? `Cleared ${res.cleared} block${res.cleared === 1 ? "" : "s"}${keptMsg}. ${label} is paused for manual planning.`
+      : `${label} is paused for manual planning${keptMsg}.`);
+    onDone?.();
+  };
+  close = sheet(`Clear ${label}?`, h("div", { class: "stack" },
+    h("p", { class: "muted" },
+      `${label} has ${pinnedCount} pinned/manual block${pinnedCount === 1 ? "" : "s"}${autoCount ? ` and ${autoCount} auto-planned block${autoCount === 1 ? "" : "s"}` : ""}. Completed blocks and piano are never removed.`),
+    h("div", { class: "row end wrap" },
+      btn("btn ghost", () => close(), "Cancel"),
+      btn("btn", () => run(false), autoCount ? `Clear unpinned only (${autoCount})` : "Keep pinned & pause auto"),
+      btn("btn primary danger", () => run(true), `Clear all planned (${total})`))));
+}
+
 type SlotKind = "study" | "busy" | "event";
 interface SlotForm { title?: string; kind?: SlotKind; goal?: string; taskId?: string; date: string; start: string; end: string; auto?: boolean; durationMin?: number }
 type SlotSaveValue = { title: string; kind: SlotKind; goal: string; taskId: string; date: string; start: string; end: string; dates: string[]; auto: boolean; durationMin: number; previewSummary: string };
 
 /** The one form for adding and editing a block or event. `save` returns an error, or null when done. */
-function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; allowAuto?: boolean; ignore?: string[]; action: string; save: (v: SlotSaveValue) => string | null; done: () => void }) {
+function slotForm(init: SlotForm, opts: {
+  kinds: SlotKind[];
+  also?: boolean;
+  allowAuto?: boolean;
+  ignore?: string[];
+  action: string;
+  save: (v: SlotSaveValue) => string | null;
+  done: () => void;
+  onAddAnother?: (v: SlotSaveValue) => void;
+}) {
   const s = store.state;
+  const nowDate = now();
+  const todayStr = fmtDate(nowDate);
+  const tomorrowStr = fmtDate(addDays(nowDate, 1));
   let kind: SlotKind = init.kind ?? "study";
   let autoMode = !!init.auto;
   let manualModeChosen = false;
   let exactTimes = false;
+  let selectedGoal = init.goal && init.goal !== SCHOOL ? init.goal : "";
+  let selectedTaskId = init.taskId ?? "";
+  let whatMode: "goal" | "task" | "custom" = selectedTaskId ? "task" : selectedGoal ? "goal" : init.title ? "custom" : "goal";
+  let assignPickerOpen = !selectedTaskId;
+  let assignQuery = "";
   let durationMin = Math.max(5, init.durationMin ?? (init.start && init.end ? minutesBetween(parseLocal(`${init.date}T${init.start}`), parseLocal(`${init.date}T${init.end}`)) : s.rules.block_min || 45));
   let previewSummary = "";
-  const title = h("input", { value: init.title ?? "", maxlength: "80", placeholder: kind === "event" ? "Event name (e.g. Orchestra, Dentist)" : "Name (optional for study)", "aria-label": "Name" }) as HTMLInputElement;
-  const open = s.tasks.filter((t) => t.status === "open" && !isPianoItem(t)).sort((a, b) => (a.due_at ?? "9").localeCompare(b.due_at ?? "9"));
-  const what = h("select", { "aria-label": "What it's for" },
-    h("option", { value: "" }, "Just this name"),
-    h("optgroup", { label: "Goals" }, ...s.buckets.filter((b) => b.key !== SCHOOL).map((b) => h("option", { value: `g:${b.key}` }, b.name))),
-    h("optgroup", { label: "Assignments" }, ...open.slice(0, 60).map((t) => h("option", { value: `t:${t.id}` }, `${t.course}: ${t.title}`.slice(0, 70))))) as HTMLSelectElement;
-  what.value = init.taskId ? `t:${init.taskId}` : init.goal && init.goal !== SCHOOL ? `g:${init.goal}` : "";
-  const date = h("input", { type: "date", value: init.date }) as HTMLInputElement;
+
+  const goals = s.buckets.filter((b) => b.key !== SCHOOL);
+  const openTasks = () => store.state.tasks
+    .filter((t) => !t.deleted_at && t.status === "open" && t.work_mode !== "classwork" && !isPianoItem(t))
+    .sort((a, b) => (a.due_at ?? "9").localeCompare(b.due_at ?? "9"));
+
+  const title = h("input", {
+    value: init.title ?? "",
+    maxlength: "80",
+    placeholder: kind === "event" ? "Event name (e.g. Orchestra, Dentist)" : kind === "busy" ? "What is blocked off?" : "Optional label (e.g. Chapter 4)",
+    "aria-label": "Name",
+  }) as HTMLInputElement;
+  const titleLabelText = h("span", null, "Name");
+  const titleLabel = h("label", null, titleLabelText, title);
+
+  const kindRow = h("div", { class: "chips", role: "group", "aria-label": "Type" });
+
+  // --- "What it's for" centerpiece ---
+  const whatBadge = h("span", { class: "muted small" });
+  const goalChips = h("div", { class: "goal-chips", role: "group", "aria-label": "What it's for" });
+  const selectedPill = h("div", { class: "selected-what-pill", hidden: true });
+  const assignSearch = h("input", {
+    type: "search",
+    class: "assignment-search",
+    placeholder: "Search assignments or courses…",
+    "aria-label": "Search assignments",
+    autocomplete: "off",
+  }) as HTMLInputElement;
+  const assignList = h("div", { class: "assignment-list", role: "listbox", "aria-label": "Assignments" });
+  const assignWrap = h("div", { class: "assignment-picker", hidden: true }, assignSearch, assignList);
+  const customNoteHost = h("div", { class: "what-custom-host" });
+  const whatSection = h("div", { class: "slot-section what-picker" },
+    h("div", { class: "slot-section-head" }, h("span", { class: "slot-section-title" }, "What it's for"), whatBadge),
+    goalChips,
+    selectedPill,
+    assignWrap,
+    customNoteHost);
+  const nonStudyTitleHost = h("div", { class: "slot-nonstudy-title" });
+
+  // --- "When" section ---
+  const date = h("input", { type: "date", value: init.date, "aria-label": "Date" }) as HTMLInputElement;
+  const dateQuickRow = h("div", { class: "date-quick-row", role: "group", "aria-label": "Quick date" });
+  const modeRow = h("div", { class: "mode-seg", role: "group", "aria-label": "Scheduling mode" });
   const start = h("input", { type: "time", value: init.start, step: "300" }) as HTMLInputElement;
   const end = h("input", { type: "time", value: init.end, step: "300" }) as HTMLInputElement;
   const startSel = h("select", { "aria-label": "Select start time" }) as HTMLSelectElement;
   const startSelLabel = h("label", null, "Start time", startSel);
-  const freeRow = h("div", { class: "chips", role: "group", "aria-label": "Free time slots" });
-  const freeWrap = h("div", { class: "stack", style: "gap:6px" }, h("span", { class: "muted small" }, "Free times on this day"), freeRow);
-  const bestSlotBtn = h("button", { type: "button", class: "btn ghost sm" }, "✦ Pick best free slot");
-  const bestSlotNote = h("p", { class: "muted small", role: "status", "aria-live": "polite" });
   const durInput = h("input", { type: "number", min: "5", max: "480", step: "5", value: String(durationMin), "aria-label": "Duration in minutes" }) as HTMLInputElement;
-  const durChips = h("div", { class: "chips", role: "group", "aria-label": "Duration presets" });
   const durField = h("label", null, "Minutes", durInput);
-  const durWrap = h("div", { class: "stack", style: "gap:6px" }, h("span", { class: "muted small" }, "Duration"), durChips, durField);
+  const durChips = h("div", { class: "chips", role: "group", "aria-label": "Duration presets" });
+  const durWrap = h("div", { class: "stack tight" }, durChips);
+  const timeDurRow = h("div", { class: "field-row slot-time-dur" }, startSelLabel, durField);
+  const freeRow = h("div", { class: "chips free-windows-row", role: "group", "aria-label": "Open windows" });
+  const freeWrap = h("div", { class: "stack tight" }, h("span", { class: "muted small" }, "Open windows"), freeRow);
   const startLabel = h("label", null, "Start", start);
   const endLabel = h("label", null, "End", end);
   const exactWrap = h("div", { class: "field-row" }, startLabel, endLabel);
-  const exactToggle = btn("btn ghost sm", () => { exactTimes = !exactTimes; drawModes(); } , "Enter exact HH:MM");
-  const modeRow = h("div", { class: "chips", role: "group", "aria-label": "Scheduling mode" });
+  const bestSlotBtn = h("button", { type: "button", class: "btn ghost sm" }, "✦ Pick best free slot");
+  const exactToggle = btn("btn ghost sm", () => { exactTimes = !exactTimes; drawModes(); }, "Exact HH:MM");
+  const auxRow = h("div", { class: "slot-aux-row" }, bestSlotBtn, exactToggle);
+  const bestSlotNote = h("p", { class: "muted small slot-best-note", role: "status", "aria-live": "polite", hidden: true });
+  const note = h("p", { class: "slot-note small", role: "status", "aria-live": "polite" });
   const also = new Set<string>();
   const alsoRow = h("div", { class: "chips" });
-  const note = h("p", { class: "slot-note small", role: "status", "aria-live": "polite" });
   const go = h("button", { type: "button", class: "btn primary" }, opts.action);
-  const studyRow = h("label", null, "For", what);
-  const kindRow = h("div", { class: "chips", role: "group", "aria-label": "Type" });
+  const goAnother = opts.onAddAnother ? h("button", { type: "button", class: "btn" }, "Save & add another") : null;
 
   const actionLabel = () => {
     if (!opts.allowAuto) return opts.action;
@@ -1080,8 +1206,212 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
   };
 
   const syncEndFromStartAndDur = () => {
-    const e = start.value ? hmAdd(start.value, durationMin) : null;
-    if (e) end.value = e;
+    if (start.value) end.value = hmAdd(start.value, durationMin) ?? "23:59";
+  };
+
+  const shortCourse = (c: string) => c.split(/[/(]/)[0].trim();
+
+  const fitDurationToTask = (taskId: string) => {
+    const tk = store.state.tasks.find((x) => x.id === taskId);
+    const rem = tk ? Math.max(15, (tk.human_minutes ?? tk.estimated_minutes) - tk.logged_minutes) : 0;
+    if (rem >= 5) {
+      durationMin = Math.min(store.state.rules.block_min || 60, Math.round(rem / 5) * 5);
+      durInput.value = String(durationMin);
+      if (!autoMode) syncEndFromStartAndDur();
+      drawDurChips();
+    }
+  };
+
+  const selectedTarget = () => {
+    if (kind !== "study") return { goal: "", taskId: "" };
+    if (whatMode === "task" && selectedTaskId) return { goal: "", taskId: selectedTaskId };
+    if (whatMode === "goal" && selectedGoal) return { goal: selectedGoal, taskId: "" };
+    return { goal: "", taskId: "" };
+  };
+
+  const placeTitleInput = () => {
+    if (kind !== "study") {
+      titleLabelText.textContent = kind === "event" ? "Event name" : "What is blocked off?";
+      title.placeholder = kind === "event" ? "Event name (e.g. Orchestra, Dentist)" : "What is blocked off?";
+      nonStudyTitleHost.hidden = false;
+      customNoteHost.hidden = true;
+      if (!nonStudyTitleHost.contains(titleLabel)) nonStudyTitleHost.append(titleLabel);
+      return;
+    }
+    nonStudyTitleHost.hidden = true;
+    customNoteHost.hidden = false;
+    titleLabelText.textContent = whatMode === "custom" ? "Block name" : "Optional label";
+    title.placeholder = whatMode === "custom" ? "What will you study?" : "Optional label (e.g. Chapter 4)";
+    if (!customNoteHost.contains(titleLabel)) customNoteHost.append(titleLabel);
+  };
+
+  const drawAssignList = () => {
+    const q = assignQuery.trim().toLowerCase();
+    const matches = openTasks().filter((t) =>
+      !q || `${t.course} ${t.title}`.toLowerCase().includes(q));
+    if (!matches.length) {
+      assignList.replaceChildren(h("div", { class: "assignment-empty muted small" }, q ? `No assignments match “${assignQuery.trim()}”.` : "No open assignments."));
+      return;
+    }
+    assignList.replaceChildren(...matches.slice(0, 40).map((t) => {
+      const rem = Math.max(0, (t.human_minutes ?? t.estimated_minutes) - t.logged_minutes);
+      const due = taskDueCompact(t.due_at, todayStr, tomorrowStr);
+      const active = selectedTaskId === t.id;
+      return h("button", {
+        type: "button",
+        role: "option",
+        "aria-selected": String(active),
+        class: `assignment-row ${active ? "on" : ""}`,
+        onclick: () => {
+          selectedTaskId = t.id;
+          selectedGoal = "";
+          whatMode = "task";
+          assignPickerOpen = false;
+          assignQuery = "";
+          assignSearch.value = "";
+          if (autoMode) fitDurationToTask(t.id);
+          drawWhat();
+          check();
+        },
+      },
+        h("div", { class: "assignment-row-main" },
+          h("div", { class: "assignment-row-top" },
+            t.course ? h("span", { class: "assignment-course" }, shortCourse(t.course)) : null,
+            due ? h("span", { class: `assignment-due ${due === "Overdue" ? "late" : ""}` }, due) : null),
+          h("span", { class: "assignment-title" }, t.title)),
+        rem > 0 ? h("span", { class: "assignment-rem" }, `${fmtDurCompact(rem)} left`) : null);
+    }));
+  };
+
+  const drawWhat = () => {
+    whatSection.hidden = kind !== "study";
+    placeTitleInput();
+    if (kind !== "study") return;
+
+    goalChips.replaceChildren(
+      ...goals.map((b) => {
+        const c = COLORS[b.key] ?? "teal";
+        const active = whatMode === "goal" && selectedGoal === b.key;
+        return h("button", {
+          type: "button",
+          class: `goal-chip ${c} ${active ? "on" : ""}`,
+          "aria-pressed": String(active),
+          onclick: () => {
+            if (active) {
+              selectedGoal = "";
+            } else {
+              whatMode = "goal";
+              selectedGoal = b.key;
+              selectedTaskId = "";
+            }
+            drawWhat();
+            check();
+          },
+        }, h("i", { class: "goal-dot", "aria-hidden": "true" }), h("span", null, bucketShort(b.key)));
+      }),
+      h("button", {
+        type: "button",
+        class: `goal-chip special ${whatMode === "task" ? "on" : ""}`,
+        "aria-pressed": String(whatMode === "task"),
+        onclick: () => {
+          whatMode = "task";
+          selectedGoal = "";
+          assignPickerOpen = !selectedTaskId;
+          drawWhat();
+          if (assignPickerOpen) requestAnimationFrame(() => assignSearch.focus());
+          check();
+        },
+      }, h("span", null, "Assignment")),
+      h("button", {
+        type: "button",
+        class: `goal-chip special ${whatMode === "custom" ? "on" : ""}`,
+        "aria-pressed": String(whatMode === "custom"),
+        onclick: () => {
+          whatMode = "custom";
+          selectedGoal = "";
+          selectedTaskId = "";
+          drawWhat();
+          requestAnimationFrame(() => title.focus());
+          check();
+        },
+      }, h("span", null, "Custom")));
+
+    if (whatMode === "goal" && selectedGoal) {
+      const b = goals.find((x) => x.key === selectedGoal);
+      const c = COLORS[selectedGoal] ?? "teal";
+      const rem = b && b.target_hours > 0 ? Math.max(0, goalRemainingMin(store.state, b, date.value || init.date)) : 0;
+      whatBadge.textContent = b?.name ?? selectedGoal;
+      selectedPill.hidden = false;
+      selectedPill.className = `selected-what-pill ${c}`;
+      selectedPill.replaceChildren(
+        h("i", { class: "goal-dot", "aria-hidden": "true" }),
+        h("span", { class: "selected-what-text" },
+          h("b", null, b?.name ?? selectedGoal),
+          rem > 0 ? h("small", null, ` · ${fmtDurCompact(rem)} left this week`) : null),
+        btn("link sm-link", () => { selectedGoal = ""; drawWhat(); check(); }, "Clear"));
+    } else if (whatMode === "task" && selectedTaskId) {
+      const tk = store.state.tasks.find((x) => x.id === selectedTaskId);
+      const rem = tk ? Math.max(0, (tk.human_minutes ?? tk.estimated_minutes) - tk.logged_minutes) : 0;
+      whatBadge.textContent = "Assignment";
+      selectedPill.hidden = false;
+      selectedPill.className = "selected-what-pill teal";
+      selectedPill.replaceChildren(
+        h("i", { class: "goal-dot", "aria-hidden": "true" }),
+        h("span", { class: "selected-what-text" },
+          h("b", null, tk ? `${tk.course ? `${shortCourse(tk.course)}: ` : ""}${tk.title}` : "Assignment"),
+          rem > 0 ? h("small", null, ` · ${fmtDurCompact(rem)} left`) : null),
+        h("div", { class: "selected-what-actions" },
+          btn("link sm-link", () => { assignPickerOpen = !assignPickerOpen; drawWhat(); if (assignPickerOpen) requestAnimationFrame(() => assignSearch.focus()); }, assignPickerOpen ? "Hide" : "Change"),
+          btn("link sm-link", () => { selectedTaskId = ""; assignPickerOpen = true; drawWhat(); check(); }, "Clear")));
+    } else {
+      whatBadge.textContent = whatMode === "task" ? "Pick one below" : whatMode === "custom" ? "Freeform" : "";
+      selectedPill.hidden = true;
+      selectedPill.replaceChildren();
+    }
+
+    const showAssign = whatMode === "task" && (assignPickerOpen || !selectedTaskId);
+    assignWrap.hidden = !showAssign;
+    if (showAssign) drawAssignList();
+  };
+
+  assignSearch.addEventListener("input", () => {
+    assignQuery = assignSearch.value;
+    drawAssignList();
+  });
+
+  const drawDateQuick = () => {
+    const cur = date.value || init.date;
+    dateQuickRow.replaceChildren(
+      h("button", {
+        type: "button",
+        class: `chip ${cur === todayStr ? "on" : "off"}`,
+        "aria-pressed": String(cur === todayStr),
+        onclick: () => applyDateChange(todayStr, true),
+      }, "Today"),
+      h("button", {
+        type: "button",
+        class: `chip ${cur === tomorrowStr ? "on" : "off"}`,
+        "aria-pressed": String(cur === tomorrowStr),
+        onclick: () => applyDateChange(tomorrowStr, true),
+      }, "Tomorrow"),
+      date);
+  };
+
+  const applyDateChange = (nextDate: string, snapFree: boolean) => {
+    date.value = nextDate;
+    if (snapFree && opts.allowAuto && !autoMode && !exactTimes) {
+      const wins = freeWindows(store.state, nextDate, now());
+      if (wins.length) {
+        start.value = wins[0].start;
+        syncEndFromStartAndDur();
+      }
+    }
+    drawDateQuick();
+    drawWhat();
+    drawAlso();
+    drawTimeChoices();
+    drawModes();
+    check();
   };
 
   const drawTimeChoices = () => {
@@ -1096,9 +1426,9 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
       times.push(start.value);
       times.sort();
     }
-    startSel.replaceChildren(...times.map((t) => {
-      const label = inFree(t) ? `${hm12(`2026-01-01T${t}`)} · free` : hm12(`2026-01-01T${t}`);
-      return h("option", { value: t }, label);
+    startSel.replaceChildren(...times.map((tm) => {
+      const label = inFree(tm) ? `${hm12(`2026-01-01T${tm}`)} · free` : hm12(`2026-01-01T${tm}`);
+      return h("option", { value: tm }, label);
     }));
     startSel.value = start.value;
 
@@ -1108,6 +1438,7 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
       return h("button", {
         type: "button",
         class: `chip ${active ? "on" : "off"}`,
+        "aria-pressed": String(active),
         onclick: () => {
           start.value = w.start;
           startSel.value = w.start;
@@ -1119,7 +1450,7 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
           drawDurChips();
           check();
         },
-      }, `${hm12(`2026-01-01T${w.start}`)}–${hm12(`2026-01-01T${w.end}`)}`);
+      }, `${hm12(`2026-01-01T${w.start}`)}–${hm12(`2026-01-01T${w.end}`)} · ${fmtDurCompact(w.minutes)}`);
     }));
   };
 
@@ -1128,51 +1459,72 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
     startSelLabel.hidden = autoMode || exactTimes;
     exactWrap.hidden = autoMode || !exactTimes;
     exactToggle.hidden = autoMode;
-    exactToggle.textContent = exactTimes ? "Use time dropdown" : "Enter exact HH:MM";
+    exactToggle.textContent = exactTimes ? "Use time list" : "Exact HH:MM";
+    timeDurRow.hidden = !autoMode && exactTimes;
+    durField.hidden = !autoMode && exactTimes;
     durWrap.hidden = !autoMode && exactTimes;
     freeWrap.hidden = autoMode || !freeRow.childElementCount;
     if (!opts.allowAuto) return;
     modeRow.replaceChildren(
-      h("button", { type: "button", class: `chip ${autoMode ? "on" : "off"}`, "aria-pressed": String(autoMode),
-        onclick: () => { manualModeChosen = true; autoMode = true; drawModes(); check(); } }, "Auto time (best free slot)"),
-      h("button", { type: "button", class: `chip ${!autoMode ? "on" : "off"}`, "aria-pressed": String(!autoMode),
-        onclick: () => { manualModeChosen = true; autoMode = false; drawTimeChoices(); drawModes(); check(); } }, "Select time"));
+      h("button", {
+        type: "button",
+        class: `mode-seg-btn ${!autoMode ? "on" : ""}`,
+        "aria-pressed": String(!autoMode),
+        onclick: () => { manualModeChosen = true; autoMode = false; drawTimeChoices(); drawModes(); check(); },
+      }, "Select time"),
+      h("button", {
+        type: "button",
+        class: `mode-seg-btn ${autoMode ? "on" : ""}`,
+        "aria-pressed": String(autoMode),
+        onclick: () => { manualModeChosen = true; autoMode = true; drawModes(); check(); },
+      }, "Auto free slot"));
   };
+
   const drawDurChips = () => {
     durChips.replaceChildren(...DURATION_PRESETS.map((m) =>
-      h("button", { type: "button", class: `chip ${durationMin === m ? "on" : "off"}`, "aria-pressed": String(durationMin === m),
+      h("button", {
+        type: "button",
+        class: `chip ${durationMin === m ? "on" : "off"}`,
+        "aria-pressed": String(durationMin === m),
         onclick: () => {
           durationMin = m;
           durInput.value = String(m);
           if (!autoMode) syncEndFromStartAndDur();
           drawDurChips();
           check();
-        } }, durationPresetLabel(m))));
+        },
+      }, durationPresetLabel(m))));
   };
+
   const drawKinds = () => {
-    kindRow.replaceChildren(...opts.kinds.map((k) => h("button", { type: "button", class: `chip ${k === kind ? "on" : "off"}`, "aria-pressed": String(k === kind),
-      onclick: () => {
-        kind = k;
-        title.placeholder = kind === "event" ? "Event name (e.g. Orchestra, Dentist)" : kind === "busy" ? "What is blocked off?" : "Name (optional for study)";
-        if (opts.allowAuto && !manualModeChosen) {
-          autoMode = kind === "study" && init.start == null;
-        }
-        drawKinds(); drawTimeChoices(); drawModes(); check();
-      } }, { study: "Study", busy: "Busy", event: "Event" }[k])));
+    kindRow.replaceChildren(...opts.kinds.map((k) =>
+      h("button", {
+        type: "button",
+        class: `chip ${k === kind ? "on" : "off"}`,
+        "aria-pressed": String(k === kind),
+        onclick: () => {
+          kind = k;
+          if (opts.allowAuto && !manualModeChosen) {
+            autoMode = kind === "study" && init.start == null;
+          }
+          drawKinds(); drawWhat(); drawTimeChoices(); drawModes(); check();
+        },
+      }, { study: "Study", busy: "Busy", event: "Event" }[k])));
     kindRow.hidden = opts.kinds.length < 2;
-    studyRow.hidden = kind !== "study";
   };
+
   const drawAlso = () => {
     const d0 = parseLocal(`${date.value || init.date}T00:00`);
     also.delete(date.value);
     alsoRow.replaceChildren(...Array.from({ length: 6 }, (_, i) => fmtDate(addDays(d0, i + 1))).map((d) =>
-      h("button", { type: "button", class: `chip ${also.has(d) ? "on" : "off"}`, "aria-pressed": String(also.has(d)), onclick: () => { if (!also.delete(d)) also.add(d); drawAlso(); check(); } },
-        parseLocal(`${d}T00:00`).toLocaleDateString("en-US", { weekday: "short", day: "numeric" }))));
+      h("button", {
+        type: "button",
+        class: `chip ${also.has(d) ? "on" : "off"}`,
+        "aria-pressed": String(also.has(d)),
+        onclick: () => { if (!also.delete(d)) also.add(d); drawAlso(); check(); },
+      }, parseLocal(`${d}T00:00`).toLocaleDateString("en-US", { weekday: "short", day: "numeric" }))));
   };
-  const selectedTarget = () => {
-    const [t, id] = [what.value.slice(0, 1), what.value.slice(2)];
-    return { goal: kind === "study" && t === "g" ? id : "", taskId: kind === "study" && t === "t" ? id : "" };
-  };
+
   const check = () => {
     const days = [date.value, ...also];
     const btnText = actionLabel();
@@ -1185,6 +1537,7 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
         note.className = "slot-note small warn";
         note.textContent = err.res.error;
         (go as HTMLButtonElement).disabled = true;
+        if (goAnother) (goAnother as HTMLButtonElement).disabled = true;
         go.textContent = btnText;
         return false;
       }
@@ -1192,14 +1545,15 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
       if (okSlots.length === 1) {
         const s0 = okSlots[0].res;
         previewSummary = `${hm12(`${okSlots[0].d}T${s0.start}`)}–${hm12(`${okSlots[0].d}T${s0.end}`)}`;
-        note.className = `slot-note small ${s0.note.includes("soft buffer") ? "warn" : "muted"}`;
+        note.className = `slot-note small ${s0.note.includes("soft buffer") ? "warn" : "ok"}`;
         note.textContent = `Auto-places at ${previewSummary} (${s0.note}).`;
       } else {
         previewSummary = okSlots.map((x) => `${parseLocal(`${x.d}T12:00`).toLocaleDateString("en-US", { weekday: "short" })} ${hm12(`${x.d}T${x.res.start}`)}–${hm12(`${x.d}T${x.res.end}`)}`).join(", ");
-        note.className = "slot-note small muted";
+        note.className = "slot-note small ok";
         note.textContent = `Auto-places: ${previewSummary}.`;
       }
       (go as HTMLButtonElement).disabled = false;
+      if (goAnother) (goAnother as HTMLButtonElement).disabled = false;
       go.textContent = btnText;
       return true;
     }
@@ -1207,21 +1561,62 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
     const error = res.find((r) => r.error)?.error ?? null;
     const hits = [...new Set(res.flatMap((r) => r.overlaps))];
     previewSummary = start.value && end.value ? `${hm12(`2026-01-01T${start.value}`)}–${hm12(`2026-01-01T${end.value}`)}` : "";
-    note.className = `slot-note small ${error || hits.length ? "warn" : "muted"}`;
+    note.className = `slot-note small ${error || hits.length ? "warn" : "ok"}`;
     note.textContent = error ?? (hits.length
       ? `${previewSummary} overlaps ${hits.slice(0, 3).join(", ")}${hits.length > 3 ? ` and ${hits.length - 3} more` : ""}. You can still save it.`
-      : `${previewSummary} is free. Everything else re-plans around it.`);
+      : `${previewSummary} is free.`);
     (go as HTMLButtonElement).disabled = !!error;
+    if (goAnother) (goAnother as HTMLButtonElement).disabled = !!error;
     go.textContent = !error && hits.length ? "Save anyway" : btnText;
     return !error;
   };
+
+  const resetForAnother = () => {
+    title.value = "";
+    selectedGoal = "";
+    selectedTaskId = "";
+    whatMode = "goal";
+    assignPickerOpen = true;
+    assignQuery = "";
+    assignSearch.value = "";
+    also.clear();
+    bestSlotNote.textContent = "";
+    bestSlotNote.hidden = true;
+    const wins = freeWindows(store.state, date.value || init.date, now());
+    if (wins.length) {
+      start.value = wins[0].start;
+      syncEndFromStartAndDur();
+    }
+    drawWhat();
+    drawTimeChoices();
+    drawAlso();
+    check();
+    requestAnimationFrame(() => (kind === "study" ? goalChips.querySelector<HTMLElement>("button") : title)?.focus());
+  };
+
+  const currentValue = (): SlotSaveValue => {
+    const { goal, taskId } = selectedTarget();
+    return {
+      title: title.value.trim(),
+      kind,
+      goal,
+      taskId,
+      date: date.value,
+      start: start.value,
+      end: end.value,
+      dates: [date.value, ...also],
+      auto: autoMode,
+      durationMin,
+      previewSummary,
+    };
+  };
+
   bestSlotBtn.addEventListener("click", () => {
-    // In Auto mode Save re-runs findAutoSlot and ignores start/end — switch to Select-time
-    // mode with the picked values so the click actually places the block there.
     manualModeChosen = true;
     autoMode = false;
     const { goal, taskId } = selectedTarget();
     const pick = pickBestSlot(store.state, date.value || init.date, durationMin, { goal: goal || undefined, taskId: taskId || undefined, kind, now: now(), ignoreBlockIds: opts.ignore });
+    bestSlotNote.hidden = false;
     if ("error" in pick) { bestSlotNote.textContent = pick.error; return; }
     start.value = pick.start;
     end.value = pick.end;
@@ -1237,32 +1632,20 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
     check();
   });
   start.addEventListener("input", () => {
-    const e = start.value ? hmAdd(start.value, durationMin) : null;
-    if (e) end.value = e;
+    syncEndFromStartAndDur();
     drawTimeChoices();
     check();
   });
   end.addEventListener("input", () => {
     if (start.value && end.value > start.value) {
-      durationMin = Math.max(5, minutesBetween(parseLocal(`${init.date}T${start.value}`), parseLocal(`${init.date}T${end.value}`)));
+      const refDate = date.value || init.date;
+      durationMin = Math.max(5, minutesBetween(parseLocal(`${refDate}T${start.value}`), parseLocal(`${refDate}T${end.value}`)));
       durInput.value = String(durationMin);
       drawDurChips();
     }
     check();
   });
-  date.addEventListener("input", () => { drawAlso(); drawTimeChoices(); drawModes(); check(); });
-  what.addEventListener("change", () => {
-    if (autoMode && what.value.startsWith("t:")) {
-      const t = store.state.tasks.find((x) => x.id === what.value.slice(2));
-      const rem = t ? Math.max(15, (t.human_minutes ?? t.estimated_minutes) - t.logged_minutes) : 0;
-      if (rem >= 5) {
-        durationMin = Math.min(store.state.rules.block_min || 60, Math.round(rem / 5) * 5);
-        durInput.value = String(durationMin);
-        drawDurChips();
-      }
-    }
-    check();
-  });
+  date.addEventListener("input", () => { drawDateQuick(); drawWhat(); drawAlso(); drawTimeChoices(); drawModes(); check(); });
   durInput.addEventListener("input", () => {
     const v = Number(durInput.value);
     if (Number.isFinite(v) && v >= 5) {
@@ -1274,20 +1657,48 @@ function slotForm(init: SlotForm, opts: { kinds: SlotKind[]; also?: boolean; all
   });
   go.addEventListener("click", () => {
     if (!check()) return;
-    const { goal, taskId } = selectedTarget();
-    const err = opts.save({ title: title.value.trim(), kind, goal, taskId,
-      date: date.value, start: start.value, end: end.value, dates: [date.value, ...also],
-      auto: autoMode, durationMin, previewSummary });
+    const v = currentValue();
+    const err = opts.save(v);
     if (err) { note.className = "slot-note small warn"; note.textContent = err; return; }
     opts.done();
   });
-  drawKinds(); drawTimeChoices(); drawModes(); drawDurChips(); drawAlso(); check();
-  const dateAndStartRow = h("div", { class: "field-row" }, h("label", null, "Date", date), startSelLabel);
-  const body = h("div", { class: "stack slot-form" }, kindRow, modeRow, h("label", null, "Name", title), studyRow, dateAndStartRow, freeWrap,
-    h("div", { class: "stack", style: "gap:6px" }, bestSlotBtn, bestSlotNote), exactWrap, durWrap,
-    h("div", { class: "row end" }, exactToggle),
-    opts.also ? h("div", { class: "stack", style: "gap:6px" }, h("span", { class: "muted small" }, "Also on"), alsoRow) : null, note);
-  return { body, go };
+  goAnother?.addEventListener("click", () => {
+    if (!check()) return;
+    const v = currentValue();
+    const err = opts.save(v);
+    if (err) { note.className = "slot-note small warn"; note.textContent = err; return; }
+    opts.onAddAnother?.(v);
+    resetForAnother();
+  });
+
+  drawKinds(); drawWhat(); drawDateQuick(); drawTimeChoices(); drawModes(); drawDurChips(); drawAlso(); check();
+
+  const whenSection = h("div", { class: "slot-section" },
+    h("div", { class: "slot-section-head" }, h("span", { class: "slot-section-title" }, "When")),
+    dateQuickRow,
+    modeRow,
+    freeWrap,
+    timeDurRow,
+    exactWrap,
+    durWrap,
+    auxRow,
+    bestSlotNote,
+    note);
+
+  const alsoSection = opts.also
+    ? h("div", { class: "slot-section slot-also" },
+      h("div", { class: "slot-section-head" }, h("span", { class: "slot-section-title" }, "Also add on")),
+      alsoRow)
+    : null;
+
+  const body = h("div", { class: "stack slot-form" },
+    kindRow,
+    nonStudyTitleHost,
+    whatSection,
+    whenSection,
+    alsoSection);
+
+  return { body, go, goAnother };
 }
 
 /** Add a block or event: Study defaults to auto-placing by duration; Event/Busy defaults to selecting a free time. */
@@ -1310,15 +1721,205 @@ function openAddBlock(at: Partial<SlotForm> = {}) {
   const form: SlotForm = { ...at, kind, date, start, end: at.end ?? hmAdd(start, dur) ?? "23:59",
     auto: defaultAuto, durationMin: dur };
   let summary = "";
-  const f = slotForm(form, { kinds: ["study", "busy", "event"], also: true, allowAuto: true, action: kind === "event" ? "Add event" : "Add block",
-    save: (v) => {
-      const label = v.title || (v.taskId ? store.state.tasks.find((x) => x.id === v.taskId)?.title : "") || (v.goal ? store.state.buckets.find((b) => b.key === v.goal)?.name : "") || (v.kind === "event" ? "event" : "block");
-      summary = v.previewSummary ? `${label} (${v.previewSummary})` : label;
-      if (v.auto) return engine.addAutoBlock({ kind: v.kind, title: v.title, goal: v.goal || undefined, taskId: v.taskId || undefined, dates: v.dates, durationMin: v.durationMin });
-      return engine.addBlock({ kind: v.kind, title: v.title, goal: v.goal || undefined, taskId: v.taskId || undefined, dates: v.dates, start: v.start, end: v.end });
+  const saveFn = (v: SlotSaveValue) => {
+    const label = v.title || (v.taskId ? store.state.tasks.find((x) => x.id === v.taskId)?.title : "") || (v.goal ? store.state.buckets.find((b) => b.key === v.goal)?.name : "") || (v.kind === "event" ? "event" : "block");
+    summary = v.previewSummary ? `${label} (${v.previewSummary})` : label;
+    if (v.auto) return engine.addAutoBlock({ kind: v.kind, title: v.title, goal: v.goal || undefined, taskId: v.taskId || undefined, dates: v.dates, durationMin: v.durationMin });
+    return engine.addBlock({ kind: v.kind, title: v.title, goal: v.goal || undefined, taskId: v.taskId || undefined, dates: v.dates, start: v.start, end: v.end });
+  };
+  const f = slotForm(form, {
+    kinds: ["study", "busy", "event"],
+    also: true,
+    allowAuto: true,
+    action: kind === "event" ? "Add event" : "Add block",
+    save: saveFn,
+    done: () => { close(); editToast(`Added ${summary}.`); },
+    onAddAnother: () => { editToast(`Added ${summary}.`); },
+  });
+  const close = sheet(
+    kind === "event" ? "Add an event" : "Add a block",
+    h("div", { class: "stack" }, f.body, h("div", { class: "row end wrap" }, f.goAnother, f.go)),
+    { focusSelector: ".goal-chip, input" },
+  );
+}
+
+/** Dedicated zero-AI manual day builder sheet (uses only local rules — $0). */
+function openManualDayBuilder(initialDate: string = fmtDate(now())): void {
+  let date = initialDate;
+  const body = h("div", { class: "stack manual-builder" });
+  const dateInput = h("input", {
+    type: "date",
+    value: date,
+    "aria-label": "Choose day",
+    onchange: () => {
+      if (dateInput.value) { date = dateInput.value; draw(); }
     },
-    done: () => { close(); editToast(`Added ${summary}.`); } });
-  const close = sheet(kind === "event" ? "Add an event" : "Add a block", h("div", { class: "stack" }, f.body, h("div", { class: "row end" }, f.go)), { focusSelector: "input" });
+  }) as HTMLInputElement;
+
+  const draw = () => {
+    const st = store.state;
+    const t = now();
+    const todayStr = fmtDate(t);
+    const tomorrowStr = fmtDate(addDays(t, 1));
+    const prevDate = fmtDate(addDays(parseLocal(`${date}T12:00`), -1));
+    const manual = isManualDay(st.rules, date);
+    dateInput.value = date;
+
+    const blocks = st.blocks
+      .filter((b) => !b.deleted_at && b.date === date && b.status !== "missed")
+      .sort((a, b) => a.start.localeCompare(b.start));
+    const wins = freeWindows(st, date, t);
+    const suggestions: ManualSuggestion[] = manualSuggestions(st, date, t);
+
+    const dayBar = h("div", { class: "mb-day-bar", role: "group", "aria-label": "Pick a day" },
+      h("button", {
+        type: "button",
+        class: `chip ${date === todayStr ? "on" : "off"}`,
+        "aria-pressed": String(date === todayStr),
+        onclick: () => { date = todayStr; draw(); },
+      }, "Today"),
+      h("button", {
+        type: "button",
+        class: `chip ${date === tomorrowStr ? "on" : "off"}`,
+        "aria-pressed": String(date === tomorrowStr),
+        onclick: () => { date = tomorrowStr; draw(); },
+      }, "Tomorrow"),
+      dateInput);
+
+    const statusBar = h("div", { class: "mb-status" },
+      h("div", { class: "mb-status-meta" },
+        h("span", { class: `pill ${manual ? "manual-pill" : ""}` }, manual ? "Manual · auto-plan paused" : "Auto-planned"),
+        h("span", { class: "muted small" }, describeDayCapacity(dayCapacity(st, date, t)))),
+      h("div", { class: "row wrap", style: "gap:6px" },
+        btn("btn primary sm", () => openAddBlock({ date, auto: false }), "+ Add block"),
+        btn("btn ghost sm", () => clearDayWithConfirm(date), "Clear day"),
+        btn("btn ghost sm", () => {
+          const res = engine.copyDayBlocks(prevDate, date);
+          if (res.error) { toast(res.error, "warn"); return; }
+          editToast(`Copied ${res.copied} block${res.copied === 1 ? "" : "s"}${res.skipped ? ` (${res.skipped} skipped)` : ""} from ${dayShortLabel(prevDate)}.`);
+        }, `Copy from ${dayShortLabel(prevDate)}`),
+        manual ? btn("btn ghost sm", () => {
+          engine.resumeAutoDay(date);
+          editToast(`Auto-plan resumed for ${dayShortLabel(date)}.`);
+        }, "Resume auto-plan") : null));
+
+    const blocksSection = h("div", { class: "slot-section" },
+      h("div", { class: "slot-section-head" },
+        h("span", { class: "slot-section-title" }, `Your blocks on ${dayShortLabel(date)}`),
+        h("span", { class: "muted small" }, blocks.length ? `${blocks.length} block${blocks.length === 1 ? "" : "s"}` : "Empty")),
+      blocks.length
+        ? h("ul", { class: "mb-blocks" }, blocks.map((b) => {
+          const statusLabel = b.status === "done" ? "Done" : b.locked ? "Pinned" : "Auto";
+          return h("li", { class: `mb-block-row ${color(b)} ${b.status === "done" ? "done" : ""}` },
+            h("div", { class: "mb-block-time" },
+              h("span", null, `${hm12(b.start)}–${hm12(b.end)}`),
+              h("small", { class: "muted" }, fmtDurCompact(mins(b)))),
+            h("div", { class: "mb-block-main" },
+              h("i", { class: "goal-dot", "aria-hidden": "true" }),
+              h("b", null, shortTitle(b)),
+              h("span", { class: `mb-state-pill ${b.status === "done" ? "done" : b.locked ? "pinned" : "auto"}` }, statusLabel)),
+            h("div", { class: "mb-block-actions" },
+              btn("btn ghost sm", () => openBlock(b), "Edit"),
+              b.status === "planned"
+                ? btn("btn ghost sm", () => {
+                  const err = engine.editBlock(b.id, { pinned: !b.locked });
+                  if (err) toast(err, "warn");
+                  else editToast(b.locked ? "Unpinned." : "Pinned.");
+                }, b.locked ? "Unpin" : "Pin")
+                : null,
+              btn("btn ghost sm danger", () => {
+                engine.deleteBlock(b.id);
+                editToast("Removed.");
+              }, "Remove")));
+        }))
+        : h("p", { class: "muted small mb-empty" }, "No blocks yet — tap an open free window or a quick-add suggestion below."));
+
+    const freeSection = h("div", { class: "slot-section" },
+      h("div", { class: "slot-section-head" },
+        h("span", { class: "slot-section-title" }, "Open free windows"),
+        h("span", { class: "muted small" }, "Tap to add a block")),
+      wins.length
+        ? h("div", { class: "mb-free-row" }, wins.map((w) => {
+          const dur = Math.min(45, Math.max(w.minutes >= 15 ? 15 : 5, Math.floor(w.minutes / 5) * 5));
+          return h("button", {
+            type: "button",
+            class: "chip off mb-free-chip",
+            onclick: () => openAddBlock({ date, start: w.start, durationMin: dur, auto: false }),
+          }, `${hm12(`2026-01-01T${w.start}`)}–${hm12(`2026-01-01T${w.end}`)} · ${fmtDurCompact(w.minutes)}`);
+        }))
+        : h("p", { class: "muted small" }, "No open windows left on this day."));
+
+    const openSugCustom = (sug: ManualSuggestion) => {
+      openAddBlock({
+        kind: "study",
+        goal: sug.goal,
+        taskId: sug.taskId,
+        title: sug.kind === "task" ? "" : sug.title,
+        date,
+        durationMin: sug.minutes,
+        auto: false,
+      });
+    };
+
+    const sugSection = h("div", { class: "slot-section" },
+      h("div", { class: "slot-section-head" },
+        h("span", { class: "slot-section-title" }, "Quick-add suggestions"),
+        h("span", { class: "muted small" }, "Local rules · $0")),
+      suggestions.length
+        ? h("ul", { class: "mb-suggestions" }, suggestions.map((sug) => {
+          const c = sug.goal ? (COLORS[sug.goal] ?? "teal") : "teal";
+          return h("li", { class: `mb-sug-row ${c}` },
+            h("div", { class: "mb-sug-main" },
+              h("div", { class: "mb-sug-title-line" },
+                h("i", { class: "goal-dot", "aria-hidden": "true" }),
+                h("b", null, sug.title),
+                sug.urgent ? h("span", { class: "pill warm mb-urgent" }, "Urgent") : null),
+              h("small", { class: "muted" }, sug.subtitle)),
+            h("div", { class: "mb-sug-actions" },
+              h("span", { class: "mb-dur-tag" }, fmtDurCompact(sug.minutes)),
+              btn("btn primary sm", () => {
+                const err = engine.addAutoBlock({
+                  kind: "study",
+                  goal: sug.goal,
+                  taskId: sug.taskId,
+                  title: sug.kind === "task" ? "" : sug.title,
+                  dates: [date],
+                  durationMin: sug.minutes,
+                });
+                if (err) {
+                  toast(err, "warn");
+                  openSugCustom(sug);
+                  return;
+                }
+                editToast(`Slotted ${sug.title} (${fmtDurCompact(sug.minutes)}).`);
+              }, "+ Slot"),
+              h("button", {
+                type: "button",
+                class: "btn ghost sm mb-sug-more",
+                title: `Customize time for ${sug.title}`,
+                "aria-label": `Customize time for ${sug.title}`,
+                onclick: () => openSugCustom(sug),
+              }, "…")));
+        }))
+        : h("p", { class: "muted small" }, "Everything due or behind target is already covered. Use + Add block for anything else."));
+
+    body.replaceChildren(
+      h("div", { class: "mb-intro" },
+        h("span", { class: "zero-cost-pill" }, "No AI used · $0"),
+        h("span", { class: "muted small" }, "Build your day with local scheduling rules only.")),
+      dayBar,
+      statusBar,
+      blocksSection,
+      freeSection,
+      sugSection);
+  };
+
+  draw();
+  manualBuilderRefresh = draw;
+  sheet("Manual day builder", body, {
+    wide: true,
+    onClose: () => { if (manualBuilderRefresh === draw) manualBuilderRefresh = null; },
+  });
 }
 
 const addBlockButton = (cls = "btn sm", at?: Partial<SlotForm>) =>
@@ -1651,20 +2252,33 @@ function Week(s: State) {
       kind: `${color(b)} ${b.status}`, block: b })),
   ].sort((a, b) => a.start.getTime() - b.start.getTime());
   const hours = Array.from({ length: (DAY_END - DAY_START) / 60 + 1 }, (_, i) => DAY_START / 60 + i);
+  const selectedIsManual = isManualDay(s.rules, selectedWeekDay);
+  const selectedClearLabel = `Clear ${selectedWeekDay === dayKeys[0] ? "today" : dname(dayKeys.indexOf(selectedWeekDay))}`;
   return [
     h("div", { class: "card-head pad" },
       h("h1", null, "Next 7 days"),
       h("div", { class: "row", style: "gap:8px;align-items:center;flex-wrap:wrap" },
         h("span", { class: "muted", style: "flex:1 1 240px" }, balance || "Move a block to change the plan"),
         addBlockButton("btn sm", { date: selectedWeekDay === dayKeys[0] ? undefined : selectedWeekDay }),
+        btn("btn ghost sm", () => openManualDayBuilder(selectedWeekDay), "Build manually"),
+        btn("btn ghost sm", () => clearDayWithConfirm(selectedWeekDay), selectedClearLabel),
         btn("btn ghost sm", openProtectedBlocks, "Protected blocks"))),
     h("p", { class: "muted small" }, `${describeDayCapacity(dayCapacity(s, selectedWeekDay, t))} · ${scheduleQuality(s, s.blocks, t).summary}`),
+    selectedIsManual ? h("div", { class: "manual-banner compact", role: "status" },
+      h("span", { class: "manual-banner-text" },
+        h("span", { class: "manual-pill" }, "Manual day"),
+        ` ${dayShortLabel(selectedWeekDay)} · auto-plan paused so your blocks stay put.`),
+      btn("btn ghost sm", () => {
+        engine.resumeAutoDay(selectedWeekDay);
+        editToast(`Auto-plan resumed for ${dayShortLabel(selectedWeekDay)}.`);
+      }, "Resume auto")) : null,
     h("section", { class: "week-mobile card", "aria-label": "Daily schedule" },
       h("div", { class: "week-day-picker", role: "tablist", "aria-label": "Choose a day" },
         ...days.map((d, i) => {
           const key = fmtDate(d);
           const active = key === selectedWeekDay;
-          return h("button", { class: `week-day-choice ${active ? "on" : ""}`, type: "button", role: "tab",
+          const isMan = isManualDay(s.rules, key);
+          return h("button", { class: `week-day-choice ${active ? "on" : ""} ${isMan ? "manual" : ""}`, type: "button", role: "tab",
             id: `week-day-${key}`, "aria-controls": "week-day-panel", "aria-selected": String(active),
             tabindex: active ? "0" : "-1", onclick: () => selectDay(i),
             onkeydown: (e: KeyboardEvent) => {
@@ -1675,6 +2289,7 @@ function Week(s: State) {
             } },
             h("small", null, d.toLocaleDateString("en-US", { weekday: "short" })),
             h("b", null, String(d.getDate())),
+            isMan ? h("span", { class: "manual-pill mini" }, "Manual") : null,
             h("span", { class: "load-bar", "aria-hidden": "true" }, h("i", { style: `--v:${Math.min(1, studyMin(key) / loadMax)}` })));
         })),
       h("div", { id: "week-day-panel", role: "tabpanel", tabindex: "0", "aria-labelledby": `week-day-${selectedWeekDay}` },
@@ -1695,7 +2310,10 @@ function Week(s: State) {
                 ? h("button", { class: "agenda-button", type: "button", onclick: item.open }, content)
                 : content);
           }))
-          : h("div", { class: "agenda-empty" }, h("b", null, "A clear day"), h("p", { class: "muted small" }, "No blocks planned. Keep the free time or add a task.")))),
+          : h("div", { class: "agenda-empty" },
+            h("b", null, selectedIsManual ? "Manual day" : "A clear day"),
+            h("p", { class: "muted small" }, selectedIsManual ? "Manual day — add blocks to build it your way." : "No blocks planned. Keep the free time or add a task."),
+            selectedIsManual ? addBlockButton("btn primary sm", { date: selectedWeekDay, auto: false }) : null))),
     h("div", { class: "week card", style: "--i:0" },
       h("div", { class: "hours" }, hours.map((x) => h("span", { style: `top:${(x * 60 - DAY_START) * PX}px` }, `${x % 12 || 12}${x < 12 ? "a" : "p"}`))),
       ...days.map((d, i) => {
@@ -1775,14 +2393,20 @@ function Week(s: State) {
         const nowLine = i === 0 && nowMin >= DAY_START && nowMin <= DAY_END
           ? h("div", { class: "now-line", style: `top:${(nowMin - DAY_START) * PX}px` }, h("i", { class: "now-dot" }))
           : null;
-        const col = h("div", { class: `day ${i === 0 ? "today" : ""}`, "data-date": key, style: `--i:${i}` },
+        const isManCol = isManualDay(s.rules, key);
+        const colHasStudy = s.blocks.some((b) => !b.deleted_at && b.date === key && b.status !== "missed");
+        const col = h("div", { class: `day ${i === 0 ? "today" : ""} ${isManCol ? "manual" : ""}`, "data-date": key, style: `--i:${i}` },
           h("div", { class: "day-head" },
             h("div", { class: "day-title" },
               h("span", { class: "day-dow" }, d.toLocaleDateString("en-US", { weekday: "short" })),
-              h("b", { class: "day-num" }, String(d.getDate()))),
-            h("small", null, daySummary(key) || allDayTitle(d) || ""),
+              h("b", { class: "day-num" }, String(d.getDate())),
+              isManCol ? h("span", { class: "manual-pill mini" }, "Manual") : null),
+            h("small", null, daySummary(key) || allDayTitle(d) || (isManCol ? "Manual day" : "")),
             ...allDaySpans),
-          h("div", { class: "day-body", style: `height:${(DAY_END - DAY_START) * PX}px;overflow:hidden` }, ...items.map((x) => x.el), nowLine));
+          h("div", { class: "day-body", style: `height:${(DAY_END - DAY_START) * PX}px;overflow:hidden` },
+            ...items.map((x) => x.el),
+            isManCol && !colHasStudy ? h("div", { class: "day-manual-hint" }, "Manual day — click to add blocks") : null,
+            nowLine));
         const bodyEl = col.querySelector(".day-body") as HTMLElement;
         pickTime(bodyEl, key);
         bodyEl.addEventListener("dragover", (e) => { e.preventDefault(); bodyEl.classList.add("over"); });
@@ -2192,7 +2816,7 @@ function TaskRow(t: Task, rank?: TaskRank, cw?: ClassworkEval) {
           const w = relayWorksheets().find((x) => x.id === t.worksheet_id);
           if (w) void worksheetDownload(w, "pdf");
           else if (t.worksheet_id) void worksheetDownloadById(t.worksheet_id, t.title, t.download_url);
-          else if (t.download_url) window.open(t.download_url, "_blank", "noopener");
+          else if (t.download_url) { const safe = safeHref(t.download_url); if (safe) window.open(safe, "_blank", "noopener"); }
         } }, svg(ICON.download)) : null),
     h("button", { class: "icon-btn sm done-btn", "aria-label": `Mark ${t.title} done`, title: "Done", onclick: () => { engine.markDone(t.id); confetti(); } }, svg(ICON.check)));
   if (isOpen) row.append(TaskDetail(t, est, desc));
@@ -2475,7 +3099,7 @@ function newTask(
   const lower = title.toLowerCase();
   const category = /\b(test|exam|midterm|final)\b/.test(lower) ? "test" : /\bquiz\b/.test(lower) ? "quiz" : /\blab\b/.test(lower) ? "lab"
     : /\b(project|essay|paper|presentation)\b/.test(lower) ? "project" : "homework";
-  return { id: `${source}-${uid()}`, source, course, title, category, task_type: TASK_TYPE[category], ...(workMode ? { work_mode: workMode } : {}), ...(doToday ? { do_today: true } : {}), ...(assignedBy ? { assigned_by: assignedBy } : {}), ...(priority ? { priority } : {}), due_at: due ?? undefined,
+  return { id: `${source}-${uid()}`, source, course, title, category, task_type: TASK_TYPE[category], ...(workMode ? { work_mode: workMode } : {}), ...(doToday ? { do_today: true, do_today_date: fmtDate(now()) } : {}), ...(assignedBy ? { assigned_by: assignedBy } : {}), ...(priority ? { priority } : {}), due_at: due ?? undefined,
     cognitive_load: 3, llm_minutes: 0, estimated_minutes: 0, human_minutes: minutes ?? null, confidence: 0, recommended_45m_blocks: [],
     est_source: minutes ? "human" : "heuristic", logged_minutes: 0, status: "open" };
 }
@@ -3611,11 +4235,16 @@ async function applyPairingHash(afterBoot: boolean): Promise<boolean> {
     if (store.status === "synced" && !isAuthErrorText(store.lastError)) {
       sessionCleared = false;
       tokenHintShown = false;
+      offlineAsked = false; // pairing into a fresh session re-arms the offline prompt
       localStorage.setItem("setup_done", "1");
       if (hasOpenSheet()) closeTopSheet();
       void loadIntegrations();
       render();
     } else {
+      // Transient (offline/timeout): the new token is stored and may be valid,
+      // so re-arm background polling — it resumes on its own when back online.
+      // sessionCleared stays true ONLY on a genuine auth rejection (above).
+      if (!isAuthErrorText(store.lastError)) sessionCleared = false;
       toast("That pairing link didn't verify against the relay. Check it and try again.", "warn");
     }
   } else {
@@ -3648,10 +4277,14 @@ function openLoginSheet(preferPairing = false) {
       if (isAuthErrorText(store.lastError) || store.status === "error") {
         // Genuinely rejected: restore any previously-working token.
         if (prevToken) localStorage.setItem("relay_token", prevToken); else localStorage.removeItem("relay_token");
+        // A restored working token re-arms polling; with none left, stay cleared.
+        sessionCleared = !prevToken;
         showErr("Sign-in didn't verify against the relay. Check your credentials and try again.");
       } else {
         // Transient (offline/timeout): keep the new token — it may be valid and a
         // retry will verify; discarding it would strand the device on a stale token.
+        // Re-arm polling so it resumes automatically when back online.
+        sessionCleared = false;
         showErr("Couldn't reach the relay to verify your sign-in. Check your connection and try again — your sign-in is saved on this device.");
       }
       return false;
@@ -3660,6 +4293,7 @@ function openLoginSheet(preferPairing = false) {
     await postSessionCookie("/api/session");
     sessionCleared = false; // signed in + load()ed: background polling may resume
     tokenHintShown = false; // next auth episode may auto-open the sheet again
+    offlineAsked = false; // a fresh sign-in must be able to raise the offline-choice sheet again
     store.lastError = "";
     localStorage.setItem("setup_done", "1");
     close();
@@ -4060,6 +4694,8 @@ function openSettings() {
           void postSessionCookie("/api/logout");
           localStorage.removeItem("relay_token");
           sessionCleared = true; // boot 5s poll/visibility pull must not resurrect the cleared copy
+          engine.clearUndo(); // undo history must not survive sign-out
+          llm.clearHistory(); // the next user must not inherit this chat history
           void store.clearLocalSession().catch(() => {});
           // #523 #7: mark shown BEFORE the explicit open so the queued rAF render()'s auth
           // branch never stacks a second identical login sheet on top of this one.
@@ -4136,7 +4772,7 @@ async function openConnections() {
       : savedLLMUrl.includes("api.openai.com") ? "openai" : "local";
   let currentProvider = initialProvider;
   const defaultModels: Record<string, string> = {
-    openrouter: "google/gemma-4-31b-it:free",
+    openrouter: "meta/muse-ember-1.1",
     openai: "gpt-6-luna",
     azure: "gpt-6-luna",
     local: "lfm2.5",
@@ -4168,6 +4804,7 @@ async function openConnections() {
   };
   const modelPresets: Record<string, { label: string; model: string; note: string }[]> = {
     openrouter: [
+      { label: "Muse Ember 1.1", model: "meta/muse-ember-1.1", note: "Paid · $0.07/$0.35 per 1M · tools + JSON" },
       { label: "OpenRouter Auto (Free)", model: "openrouter/free", note: "Automatically routes across free models" },
       { label: "Nemotron 3.5 Super VL", model: "nvidia/nemotron-3.5-super-vl:free", note: "Free · tools + JSON · 1M context" },
       { label: "Nemotron 3 Ultra 550B", model: "nvidia/nemotron-3-ultra-550b-a55b:free", note: "Free · 550B · tools + reasoning" },
@@ -4651,6 +5288,7 @@ let tokenHintShown = false;
 let sessionCleared = false;
 void applyPairingHash(false);
 store.subscribe(() => {
+  manualBuilderRefresh?.();
   if (lastRenderedRevision === store.revision) renderChrome();
   else render();
 });

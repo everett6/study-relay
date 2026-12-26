@@ -146,6 +146,9 @@ export function pianoBusySpans(r: Rules, events: CalEvent[], blocks: Block[], pi
   return out;
 }
 
+export const isManualDay = (r: Rules, date: string): boolean => (r.manual_days ?? []).includes(date);
+
+/** Holds created only by older remove/skip block actions — never allowed to swallow free time. */
 export const HIDDEN_HOLD_RE = /^((skipped|removed) block|late start)$/i;
 export function isHiddenHold(f: { kind: string; title: string }): boolean {
   return f.kind === "blackout" && HIDDEN_HOLD_RE.test(f.title.trim());
@@ -479,8 +482,12 @@ export function plan(state: State, now: Date,
   const focus = subjectFocus(state, now);
 
   const byDay = new Map<string, Interval[]>();
-  days.forEach((d, i) => byDay.set(dayKeys[i], freeIntervals(r, d, state.events,
-    (busy.get(dayKeys[i]) ?? []).concat(pianoBusySpans(r, state.events, state.blocks, pianoTaskIds, d)), now, { includePiano: true })));
+  days.forEach((d, i) => {
+    const key = dayKeys[i];
+    if (isManualDay(r, key)) { byDay.set(key, []); return; }
+    byDay.set(key, freeIntervals(r, d, state.events,
+      (busy.get(key) ?? []).concat(pianoBusySpans(r, state.events, state.blocks, pianoTaskIds, d)), now, { includePiano: true }));
+  });
   if (opts.pace) for (const ivs of byDay.values()) for (const iv of ivs) iv.pace = opts.pace(iv.s, "Goal", r.block_min, "__buckets__");
   const pool = new Pool(byDay, r.break_min, r.min_block_min);
   const out: Block[] = [];
@@ -492,6 +499,7 @@ export function plan(state: State, now: Date,
   // ---------------------------------------------------------------- Habits
   // one block on each of a routine's days, placed first so the rest of the plan works around it
   for (const [i, key] of dayKeys.entries()) {
+    if (isManualDay(r, key)) continue;
     const dow = isoDow(days[i]);
     for (const hb of r.habits ?? []) {
       const on = hb.days?.length ? hb.days.includes(dow) : !(r.rest_days ?? []).includes(dow);
@@ -694,7 +702,7 @@ export function plan(state: State, now: Date,
     while (chunks.length) { const c = chunks.shift()!; if (!put(c, window, deadline, !urgent)) unplaced += c; }
     // For "must do today" tasks that still have minutes unplaced, squeeze into today's soft buffers
     // (after-school decompress / event prep / quiet rules) without touching school, events, dinner or sleep.
-    if (mustToday && unplaced > 0 && !(isAimeHw && aimeDaysUsed.has(todayStr))) {
+    if (mustToday && unplaced > 0 && !isManualDay(r, todayStr) && !(isAimeHw && aimeDaysUsed.has(todayStr))) {
       const todayBusy = kept.concat(out)
         .filter((b) => b.date === todayStr && b.status !== "missed")
         .map((b) => {
@@ -791,7 +799,7 @@ export function plan(state: State, now: Date,
       let v = winCaps.get(key);
       if (v == null) {
         const d = parseLocal(`${k}T12:00:00`);
-        const ivs = d < today ? [] : byDay.has(k) ? byDay.get(k)!
+        const ivs = d < today || isManualDay(r, k) ? [] : byDay.has(k) ? byDay.get(k)!
           : freeIntervals(r, d, state.events, pianoBusySpans(r, state.events, state.blocks, pianoTaskIds, d), undefined, { includePiano: true });
         v = 0;
         for (const iv of ivs) for (const w of wins) {
@@ -806,7 +814,7 @@ export function plan(state: State, now: Date,
     };
     for (const d of all) {
       const k = fmtDate(d);
-      caps.set(k, d < today ? 0 : byDay.has(k) ? pool.capacity(k)
+      caps.set(k, d < today || isManualDay(r, k) ? 0 : byDay.has(k) ? pool.capacity(k)
         : freeIntervals(r, d, state.events, pianoBusySpans(r, state.events, state.blocks, pianoTaskIds, d), undefined, { includePiano: true }).reduce((a, iv) => a + minutesBetween(iv.s, iv.e), 0));
     }
     const queue = new Map<string, { b: (typeof buckets)[number]; c: number }[]>();

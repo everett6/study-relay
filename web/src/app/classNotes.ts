@@ -7,6 +7,7 @@ import { CONCEPT_RULES, matchConceptIds } from "../core/studyGraph";
 import { h, sheet, toast } from "./dom";
 import { speechSupported } from "./voice";
 import { pad } from "../core/time";
+import { safeHref } from "../core/urls";
 
 export type { CalEvent, ClassNoteNode, CourseContext, TeacherClassProfile, VoiceSignature };
 
@@ -2415,6 +2416,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     if (drainPromise) return drainPromise;
     drainPromise = (async () => {
       while (pending.length) {
+        if (sheetClosed) return;
         live.textContent = `Transcribing ${pending.length} piece${pending.length > 1 ? "s" : ""}…`;
         const head = pending[0];
         let lastErr: Error | null = null;
@@ -2425,6 +2427,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
           try {
             // Node-primed prompt (rebuilt per attempt, so retries benefit from fresher context).
             const txt = await transcribeAudioBlob(head.blob, whisperPrompt());
+            if (sheetClosed) return;
             add(txt);
             learnFromText(txt);
             recordedChunks.push(head.blob);
@@ -2437,6 +2440,8 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
             const backoff = Math.min(4000, 500 * 2 ** (head.attempts - 1));
             live.textContent = `Couldn't transcribe yet (${lastErr.message}); retrying…`;
             await new Promise((r) => setTimeout(r, backoff));
+            // The sheet may have closed during the backoff wait: stop touching the DOM.
+            if (sheetClosed) return;
           }
         }
         if (done) { pending.shift(); continue; }
@@ -2453,7 +2458,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     return drainPromise;
   };
   const recorder = relay
-    ? new ChunkRecorder((b) => { pending.push({ blob: b, attempts: 0 }); void drain(); }, stopped, DEFAULT_CHUNK_MS, (stream) => {
+    ? new ChunkRecorder((b) => { if (sheetClosed) return; pending.push({ blob: b, attempts: 0 }); void drain(); }, stopped, DEFAULT_CHUNK_MS, (stream) => {
         void levelMeter.attach(stream).then((ok) => {
           if (ok) levelMeter.start((lvl) => { meterFill.style.width = `${Math.round(Math.min(1, lvl) * 100)}%`; });
         });
@@ -2480,6 +2485,9 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     // Resume must continue from there (only a successful send resets the clock).
     startBtn.disabled = true;
     try { await dict.start(); } finally { startBtn.disabled = false; }
+    // The sheet may have closed while start() awaited (permission prompt, mic handshake):
+    // never touch the timer/live UI afterwards.
+    if (sheetClosed) return;
     if (dict.listening) {
       startBtn.textContent = "Pause";
       startBtn.classList.remove("primary");
@@ -2502,6 +2510,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     live.textContent = "Transcribing uploaded audio…";
     try {
       const txt = await transcribeAudioBlob(file, whisperPrompt());
+      if (sheetClosed) return;
       add(txt);
       learnFromText(txt);
       recordedChunks.push(file); // only after successful transcribe
@@ -2529,8 +2538,9 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   const renderHistory = (items: ClassNoteHistoryItem[]) => {
     historyList.replaceChildren(...items.slice(0, 10).map((it) => {
       const label = [it.className, it.name].filter(Boolean).join(" — ");
-      const link = it.url
-        ? h("a", { href: it.url, target: "_blank", rel: "noopener", class: "class-notes-history-link" }, label)
+      const safeUrl = it.url ? safeHref(it.url) : null;
+      const link = safeUrl
+        ? h("a", { href: safeUrl, target: "_blank", rel: "noopener", class: "class-notes-history-link" }, label)
         : h("span", { class: "class-notes-history-name" }, label);
       return h("li", { class: "class-notes-history-item" }, link,
         it.createdAt ? h("span", { class: "muted small class-notes-history-date" }, ` ${it.createdAt}`) : null);
@@ -2599,6 +2609,9 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       const result = deps?.onDistillTranscript
         ? await deps.onDistillTranscript(text.value, { model: modelSelect.value, className: cls.value.trim() })
         : await distillTranscriptWithModel(text.value, modelSelect.value, cls.value.trim(), apiFn);
+      // The sheet may have closed during the (slow) distill round-trip: never
+      // touch distilled.value / sessionNodes / persistNodes() afterwards.
+      if (sheetClosed) return;
       const md = typeof result === "string" ? result : result.markdown;
       distilled.value = md;
       // Fold distilled concepts into persistent nodes (structured concepts first, Markdown bullets as fallback).
@@ -2631,6 +2644,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
   };
 
   saveBtn.onclick = async () => {
+    if (sheetClosed) return;
     if (sending || finishing) { toast("A send is already in progress — wait for it to finish.", "warn"); return; }
     sending = true;
     autoSuppressed = true;
@@ -2638,6 +2652,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     // (and then transcribed by drain) before we snapshot the transcript.
     try { await (dict as ChunkRecorder).stopAndFlush?.(); } catch { /* Dictation has its own */ }
     try { await (dict as Dictation).stopAndFlush?.(); } catch { /* best-effort */ }
+    if (sheetClosed) return;
     try {
     if (pending.length) {
       await drain(MAX_CHUNK_ATTEMPTS);
@@ -2652,6 +2667,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       }
     }
     if (!text.value.trim()) { toast("Nothing to save yet.", "warn"); return; }
+    if (sheetClosed) return;
     saveBtn.disabled = true; saveBtn.textContent = "Saving…";
     try {
       if (typeof localStorage !== "undefined") localStorage.setItem(LAST_CLASS, cls.value.trim());
@@ -2681,12 +2697,18 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       elapsedBaseMs = 0;
       finishDoneForText = "";
       finishClientId = "";
+      // Clear the draft/transcript even when the sheet closed while the save was
+      // in flight: the note is already on Drive, so leaving DRAFT behind would
+      // re-post it on the next open. Only the UI updates below need the guard.
       if (typeof localStorage !== "undefined") localStorage.removeItem(DRAFT);
       text.value = "";
+      if (sheetClosed) return;
       toast(`Saved to Drive: ${r.name}${audioMsg}`, "ok");
-      if (r.url) live.replaceChildren(h("a", { href: r.url, target: "_blank", rel: "noopener" }, "Open it in Drive"));
+      const safeRUrl = r.url ? safeHref(r.url) : null;
+      if (safeRUrl) live.replaceChildren(h("a", { href: safeRUrl, target: "_blank", rel: "noopener" }, "Open it in Drive"));
       void refreshHistory();
     } catch (e) {
+      if (sheetClosed) return;
       // Queue for one-click retry (same PENDING_SEND_KEY path as finishClass)
       // so a failed Save is never lost — the transcript draft also survives.
       try {
@@ -2759,10 +2781,12 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       // Flush recorder/dictation FIRST so the final chunk/result lands before draining.
       try { await (dict as ChunkRecorder).stopAndFlush?.(); } catch { /* best-effort */ }
       try { await (dict as Dictation).stopAndFlush?.(); } catch { /* best-effort */ }
+      if (sheetClosed) return;
       // Await the in-flight drain to completion (drain() returns the running
       // promise) so the tail chunk's text lands BEFORE the payload snapshot;
       // only then force-drop anything still stuck after 3 attempts.
       await drain(MAX_CHUNK_ATTEMPTS);
+      if (sheetClosed) return;
       if (pending.length) {
         const dropped = pending.length;
         // Preserve force-dropped pieces for the audio backup when enabled (#524 #3).
@@ -2815,6 +2839,7 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
         onProfilesChanged: (p) => { sessionProfiles = p; try { deps?.onProfilesChanged?.(p); } catch { /* best-effort */ } },
         onNodesChanged: (n) => { sessionNodes = n; persistNodes(); },
       });
+      if (sheetClosed) return;
       sessionProfiles = result.profiles;
       sessionNodes = result.nodes;
       persistNodes();

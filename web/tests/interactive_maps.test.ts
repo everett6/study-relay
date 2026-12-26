@@ -162,6 +162,8 @@ describe("imp-web-ui audit fixes (#523 #17,#19 matrix)", () => {
     expect(ext).toContain("loadSeq");
     expect(ext).toContain("formDirty");
     expect(ext).toContain("refreshBtn.disabled = true");
+    // Save invalidates any in-flight load so a stale GET can't clobber saved rules.
+    expect(ext).toContain("loadSeq++;");
     const wv = readFileSync(new URL("../src/app/worksheetsView.ts", import.meta.url), "utf8");
     expect(wv).toContain("if (worksheetId || downloadUrl)");
     expect(wv).toContain("querySelectorAll('[role=\"alert\"]')");
@@ -172,9 +174,19 @@ describe("imp-web-ui audit fixes (#523 #17,#19 matrix)", () => {
     const linked = readFileSync(new URL("../src/app/linkedAccountsView.ts", import.meta.url), "utf8");
     expect(linked).toContain("clearInvite()");
     expect(linked).toContain("linked-account-retry-btn");
+    // refresh() is sequence-guarded against out-of-order responses.
+    expect(linked).toContain("refreshSeq");
+    expect(linked).toContain("if (seq !== refreshSeq) return;");
     const sg = readFileSync(new URL("../src/app/studyGraphView.ts", import.meta.url), "utf8");
     expect(sg).toContain("State | (() => State)");
     expect(sg).not.toContain("deps.state.tasks");
+    // KPI/bridges/clusters live in hosts re-rendered by refreshAll() (no stale snapshot).
+    expect(sg).toContain("kpiHost.replaceChildren(renderKpiStrip(graph))");
+    expect(sg).toContain("renderLiveSections?.()");
+    expect(sg).toContain("renderBridgesSection");
+    expect(sg).toContain("renderClustersSection");
+    expect(sg).not.toContain("bridgesSection,");
+    expect(sg).not.toContain("clustersSection,");
   });
 
   it("source guards: worksheets search re-renders only the list host (input never recreated)", async () => {
@@ -215,5 +227,36 @@ describe("imp-web-ui audit fixes (#523 #17,#19 matrix)", () => {
     expect(sg).toContain("cards show local graph");
     expect(sg).toContain('kpiCard("Nodes (local)"');
     expect(sg).toContain('kpiCard("Edges (local)"');
+  });
+});
+
+describe("LLMClient chat history persistence (audit round 5)", () => {
+  it("saveHistory persists pruned history to sessionStorage and clearHistory removes it", () => {
+    const store = new Map<string, string>();
+    const g = globalThis as unknown as { sessionStorage?: Storage };
+    const fake: Storage = {
+      get length() { return store.size; },
+      clear: () => store.clear(),
+      getItem: (k: string) => store.get(k) ?? null,
+      key: (i: number) => [...store.keys()][i] ?? null,
+      removeItem: (k: string) => { store.delete(k); },
+      setItem: (k: string, v: string) => { store.set(k, v); },
+    };
+    const prev = g.sessionStorage;
+    g.sessionStorage = fake;
+    try {
+      const llm = new LLMClient(() => {});
+      llm.chatHistory.push({ role: "user", content: "hello" }, { role: "assistant", content: "hi there" });
+      (llm as unknown as { saveHistory: () => void }).saveHistory();
+      const saved = JSON.parse(store.get("studyflow_chat_history") ?? "[]") as unknown[];
+      expect(saved).toHaveLength(2);
+      expect(saved[0]).toMatchObject({ role: "user", content: "hello" });
+
+      llm.clearHistory();
+      expect(llm.chatHistory).toEqual([]);
+      expect(store.has("studyflow_chat_history")).toBe(false);
+    } finally {
+      g.sessionStorage = prev;
+    }
   });
 });

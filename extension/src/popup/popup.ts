@@ -415,19 +415,25 @@ function buildShortcutsStrip(state: PopupStateResponse): HTMLElement {
           type: "button",
           class: "btn btn-sm shortcut-btn",
           disabled: busy,
-          title: `Classify ${domain} as blocked or allowed`,
+          title: `Add ${domain} to blocklist`,
           onClick: () => {
-            const next = window.confirm(
-              `Block ${domain}? OK = Block site, Cancel = Allow site.`
-            );
-            void runAction({
-              type: "QUICK_DOMAIN_ACTION",
-              domain,
-              action: next ? "block" : "allow",
-            });
+            void runAction({ type: "QUICK_DOMAIN_ACTION", domain, action: "block" });
           },
         },
-        "Add to Blocklist / Allowlist"
+        "Block site"
+      ),
+      el(
+        "button",
+        {
+          type: "button",
+          class: "btn btn-sm shortcut-btn",
+          disabled: busy,
+          title: `Add ${domain} to allowlist`,
+          onClick: () => {
+            void runAction({ type: "QUICK_DOMAIN_ACTION", domain, action: "allow" });
+          },
+        },
+        "Allow site"
       )
     );
   }

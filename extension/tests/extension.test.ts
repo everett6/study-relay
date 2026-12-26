@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { registerBackgroundListeners } from "../src/background/index";
+import {
+  isOwnExtensionUrl,
+  registerBackgroundListeners,
+  validateMutatingSender,
+} from "../src/background/index";
 import {
   buildDnrRules,
   computeBadgeState,
@@ -1737,9 +1741,15 @@ describe("dom timer helpers", () => {
       relayToken: "tok",
       mode: "always",
     });
+    const fmtDay = (offsetDays: number) => {
+      const dt = new Date(Date.now() + offsetDays * 86_400_000);
+      return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+    };
+    const d1 = fmtDay(-1);
+    const d2 = fmtDay(0);
     harness.store.set("sf_pending_deltas", {
-      "2026-12-05": mkDelta("2026-12-05"),
-      "2026-12-06": mkDelta("2026-12-06"),
+      [d1]: mkDelta(d1),
+      [d2]: mkDelta(d2),
     });
     harness.store.set("sf_pending_sync_idempotency_key", "batch-1");
 
@@ -1750,8 +1760,8 @@ describe("dom timer helpers", () => {
     await harness.dispatchMessage({ type: "SYNC_NOW" }); // retry succeeds
 
     // Retry reuses the SAME per-date keys (persisted batch key + date suffix).
-    expect(firstKeys).toEqual(["batch-1:2026-12-05"]);
-    expect(seenKeys).toEqual(["batch-1:2026-12-05", "batch-1:2026-12-06"]);
+    expect(firstKeys).toEqual([`batch-1:${d1}`]);
+    expect(seenKeys).toEqual([`batch-1:${d1}`, `batch-1:${d2}`]);
     expect(new Set(seenKeys).size).toBe(2);
   });
 
@@ -1773,5 +1783,114 @@ describe("dom timer helpers", () => {
       { id: "other-ext", url: "chrome-extension://other-ext/popup/popup.html" }
     );
     expect(mut.response.ok).toBe(false);
+  });
+
+  it("accepts Firefox own pages when gecko.id != getURL('') UUID host (#637)", async () => {
+    const GECKO_ID = "study-flow-focus@studyflow.local";
+    const UUID_HOST = "1234abcd-5678-90ef-abcd-1234567890ab";
+    const harness = createMockExtensionHarness([
+      { id: 97, active: true, url: "https://example.com/", incognito: false },
+    ]);
+    // Firefox: runtime.id/sender.id is the gecko id, while getURL("") pages
+    // live under moz-extension://<per-install-UUID>/.
+    (harness.api.runtime as { id?: string }).id = GECKO_ID;
+    (harness.api.runtime as { getURL: (p: string) => string }).getURL = (path: string) =>
+      `moz-extension://${UUID_HOST}/${path.replace(/^\//, "")}`;
+
+    const ownPopup = {
+      id: GECKO_ID,
+      url: `moz-extension://${UUID_HOST}/popup/popup.html`,
+    };
+    // URL helper must resolve the getURL("") UUID host, not the gecko id.
+    expect(isOwnExtensionUrl(harness.api, ownPopup.url)).toBe(true);
+    expect(isOwnExtensionUrl(harness.api, `moz-extension://${GECKO_ID}/popup/popup.html`)).toBe(false);
+    expect(isOwnExtensionUrl(harness.api, `chrome-extension://${UUID_HOST}/popup/popup.html`)).toBe(false);
+
+    // Mutating messages from the own Firefox popup are accepted.
+    for (const verdictType of ["SYNC_NOW", "UPDATE_SETTINGS", "SET_MODE"] as const) {
+      const verdict = await validateMutatingSender(harness.api, verdictType, ownPopup);
+      expect(verdict.ok, verdictType).toBe(true);
+    }
+    harness.store.set("sf_settings", {
+      relayUrl: "http://127.0.0.1:8787",
+      relayToken: "tok",
+      syncEnabled: false,
+    });
+    const updated = await harness.dispatchMessage<{ ok: boolean }>(
+      { type: "UPDATE_SETTINGS", patch: { relayToken: "ff-token" } },
+      ownPopup
+    );
+    expect(updated.response.ok).toBe(true);
+    expect((harness.store.get("sf_settings") as { relayToken?: string }).relayToken).toBe("ff-token");
+
+    // GET_STATE (token-bearing, non-mutating) also works from the own popup.
+    const state = await harness.dispatchMessage<{ ok: boolean; settings?: ExtensionSettings }>(
+      { type: "GET_STATE", includeToken: true },
+      ownPopup
+    );
+    expect(state.response.ok).toBe(true);
+    expect(state.response.settings?.relayToken).toBe("ff-token");
+  });
+
+  it("rejects foreign moz-extension UUIDs and web origins in Firefox (#637)", async () => {
+    const GECKO_ID = "study-flow-focus@studyflow.local";
+    const UUID_HOST = "1234abcd-5678-90ef-abcd-1234567890ab";
+    const FOREIGN_UUID = "ffffffff-1111-2222-3333-444444444444";
+    const harness = createMockExtensionHarness([
+      { id: 98, active: true, url: "https://example.com/", incognito: false },
+    ]);
+    (harness.api.runtime as { id?: string }).id = GECKO_ID;
+    (harness.api.runtime as { getURL: (p: string) => string }).getURL = (path: string) =>
+      `moz-extension://${UUID_HOST}/${path.replace(/^\//, "")}`;
+
+    // Foreign extension: right gecko id spoofed, wrong page host -> reject.
+    const foreignPage = await harness.dispatchMessage<{ ok: boolean }>(
+      { type: "UPDATE_SETTINGS", patch: { relayToken: "pwned" } },
+      { id: GECKO_ID, url: `moz-extension://${FOREIGN_UUID}/popup/popup.html` }
+    );
+    expect(foreignPage.response.ok).toBe(false);
+    // Foreign extension id with our own page host -> reject (id half).
+    const foreignId = await harness.dispatchMessage<{ ok: boolean }>(
+      { type: "UPDATE_SETTINGS", patch: { relayToken: "pwned" } },
+      { id: "other-ext@elsewhere", url: `moz-extension://${UUID_HOST}/popup/popup.html` }
+    );
+    expect(foreignId.response.ok).toBe(false);
+    // Web origin (content-script style) -> reject.
+    const webOrigin = await harness.dispatchMessage<{ ok: boolean }>(
+      { type: "UPDATE_SETTINGS", patch: { relayToken: "pwned" } },
+      { id: GECKO_ID, url: "https://evil.example/popup.html" }
+    );
+    expect(webOrigin.response.ok).toBe(false);
+    expect(isOwnExtensionUrl(harness.api, `moz-extension://${FOREIGN_UUID}/popup/popup.html`)).toBe(false);
+    expect(isOwnExtensionUrl(harness.api, "https://evil.example/popup.html")).toBe(false);
+  });
+
+  it("detects incognito Firefox popup senders via senderIsIncognito (#637)", async () => {
+    const GECKO_ID = "study-flow-focus@studyflow.local";
+    const UUID_HOST = "1234abcd-5678-90ef-abcd-1234567890ab";
+    const harness = createMockExtensionHarness([
+      { id: 99, active: true, url: "https://example.com/", incognito: true },
+    ]);
+    (harness.api.runtime as { id?: string }).id = GECKO_ID;
+    (harness.api.runtime as { getURL: (p: string) => string }).getURL = (path: string) =>
+      `moz-extension://${UUID_HOST}/${path.replace(/^\//, "")}`;
+
+    // Popup sender (no tab) over an incognito focused tab: senderIsIncognito
+    // must recognise the own moz-extension page and deny the mutation.
+    // (Before the fix isOwnExtensionUrl compared the UUID host to the gecko
+    // id, so this fell through to `return false` = "not incognito".)
+    const verdict = await validateMutatingSender(harness.api, "UPDATE_SETTINGS", {
+      id: GECKO_ID,
+      url: `moz-extension://${UUID_HOST}/popup/popup.html`,
+    });
+    expect(verdict.ok).toBe(false);
+    if (!verdict.ok) expect(verdict.error).toContain("private windows");
+
+    const denied = await harness.dispatchMessage<{ ok: boolean; error?: string }>(
+      { type: "UPDATE_SETTINGS", patch: { relayToken: "pwned" } },
+      { id: GECKO_ID, url: `moz-extension://${UUID_HOST}/popup/popup.html` }
+    );
+    expect(denied.response.ok).toBe(false);
+    expect(denied.response.error).toContain("private windows");
   });
 });

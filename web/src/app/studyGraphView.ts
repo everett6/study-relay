@@ -363,6 +363,7 @@ function renderBridgeCard(
   deps: StudyGraphSheetDeps,
   closeSheet: () => void,
   onSelectQuery: (q: string) => void,
+  onChanged?: () => void,
 ): HTMLElement {
   const color = subjectColor(bridge.subject);
   const trailNodes: (HTMLElement | string)[] = [];
@@ -418,7 +419,12 @@ function renderBridgeCard(
         {
           type: "button",
           class: "btn ghost sm",
-          onclick: () => void deps.onPlanTask?.(taskId),
+          onclick: async () => {
+            await deps.onPlanTask?.(taskId);
+            // Planning changed the state (task scheduled): re-render the live
+            // sections so KPI/Bridges/Clusters/Bottlenecks reflect it.
+            onChanged?.();
+          },
         },
         "Plan It",
       ),
@@ -742,10 +748,6 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
           class: "btn ghost sm",
           onclick: () => {
             deps.onMarkTaskDone?.(taskRawId);
-            rebuildGraph();
-            hoveredNodeId = null;
-            if (selectedNodeId && !nodeMap.has(selectedNodeId)) selectedNodeId = graph.nodes[0]?.id ?? null;
-            renderBottlenecksSection();
             refreshAll();
           },
         }, svg(ICON.check), "Mark Done"),
@@ -1211,12 +1213,22 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     resultsHost.append(nodesBlock, edgesBlock, linesBlock);
   };
 
+  // Live hosts: KPI strip, bridges, and clusters re-render inside refreshAll()
+  // so marking a task Done (or any graph rebuild) updates them immediately
+  // instead of showing the initially-built snapshot forever.
+  const kpiHost = h("div", { class: "sg-host" });
+  const bridgesHost = h("div", { class: "sg-host" });
+  const clustersHost = h("div", { class: "sg-host" });
+  let renderLiveSections: (() => void) | null = null;
+
   const refreshAll = () => {
     rebuildGraph();
     if (selectedNodeId && !nodeMap.has(selectedNodeId)) selectedNodeId = graph.nodes[0]?.id ?? null;
     updateFiltersUI();
     renderPathBanner();
     renderQueryResults(searchInput.value);
+    kpiHost.replaceChildren(renderKpiStrip(graph));
+    renderLiveSections?.();
   };
 
   const setQuery = (next: string, scrollIntoView = false) => {
@@ -1230,7 +1242,6 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
   };
 
   searchInput.addEventListener("input", () => refreshAll());
-  refreshAll();
 
   const bottlenecksHost = h("div", { class: "sg-host" });
   const renderBottlenecksSection = () => {
@@ -1277,9 +1288,9 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
         ),
       ));
   };
-  renderBottlenecksSection();
 
-  const bridgesSection = h(
+  const renderBridgesSection = () => {
+    bridgesHost.replaceChildren(h(
     "section",
     { class: "sg-card" },
     h(
@@ -1292,12 +1303,14 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
       ? h(
           "div",
           { class: "sg-bridges" },
-          graph.bridges.slice(0, 12).map((b) => renderBridgeCard(b, deps, () => closeSheet(), (q) => setQuery(q, true))),
+          graph.bridges.slice(0, 12).map((b) => renderBridgeCard(b, deps, () => closeSheet(), (q) => setQuery(q, true), refreshAll)),
         )
       : h("div", { class: "sg-empty-inline muted small" }, "No weakness-to-practice bridges detected yet — slipping grades, missing flags, low-accuracy problem logs, or ≥12m review splits will surface linked worksheets and tasks here."),
-  );
+    ));
+  };
 
-  const clustersSection = h(
+  const renderClustersSection = () => {
+    clustersHost.replaceChildren(h(
     "section",
     { class: "sg-card" },
     h(
@@ -1346,7 +1359,13 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
           ),
         )
       : h("p", { class: "muted small" }, "No subject clusters indexed yet."),
-  );
+    ));
+  };
+  renderLiveSections = () => { renderBridgesSection(); renderClustersSection(); renderBottlenecksSection(); };
+  // Initial render happens only after every live section renderer (incl.
+  // bottlenecks) is wired into renderLiveSections, so the first refreshAll()
+  // paints KPI + Bridges + Clusters + Bottlenecks from the same graph state.
+  refreshAll();
 
   const mapControls = h(
     "div",
@@ -1383,11 +1402,11 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     "div",
     { class: "sg-sheet stack" },
     h("div", { class: "sg-topbar" }, h("p", { class: "muted small" }, "Interactive multi-hop Study Map: drag nodes, pan/zoom, trace prereq paths, isolate bottlenecks & launch practice."), syncBadge),
-    renderKpiStrip(graph),
+    kpiHost,
     querySection,
     bottlenecksHost,
-    bridgesSection,
-    clustersSection,
+    bridgesHost,
+    clustersHost,
   );
 
   closeSheet = deps.sheet("Study Knowledge Graph", body, {

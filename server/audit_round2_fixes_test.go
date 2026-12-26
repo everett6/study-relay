@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -873,7 +874,7 @@ func TestAudit527MCPBatchRecurringQuietAndBriefing(t *testing.T) {
 	st2 := DefaultState()
 	now := time.Date(2026, 11, 19, 15, 0, 0, 0, la)
 	ids := 0
-	nid := func() string { ids++; return string(rune('a'+ids)) }
+	nid := func() string { ids++; return string(rune('a' + ids)) }
 	if err := applyRecurringRule(st2, now, nid, "recurring_class", []int{4}, "18:00", "19:00", "Class"); err != nil {
 		t.Fatal(err)
 	}
@@ -1149,5 +1150,342 @@ func TestSessionCookieLoginSessionLogoutAndCSRF(t *testing.T) {
 		if err := json.Unmarshal(recBad.Body.Bytes(), &obj); err != nil {
 			t.Fatalf("malformed %s body is not one JSON object: %v %q", tc.path, err, recBad.Body.String())
 		}
+	}
+}
+
+// --- Round-2 audit follow-ups: logout CSRF, postSync URL sanitization,
+// --- sliding sf_session renewal on GET /api/sync ---
+
+func TestAuditLogoutCSRFRejected(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	wantVal := sessionCookieValue("relay-secret")
+	doLogout := func(mut func(*http.Request)) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/api/logout", nil)
+		r.AddCookie(&http.Cookie{Name: "sf_session", Value: wantVal})
+		if mut != nil {
+			mut(r)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec
+	}
+	// Cross-origin cookie-only logout must be rejected and must NOT clear.
+	rec := doLogout(func(r *http.Request) { r.Header.Set("Origin", "https://evil.example") })
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin logout = %d, want 403 (%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=-1") {
+		t.Fatal("rejected logout must not clear sf_session")
+	}
+	// Sec-Fetch-Site: cross-site cookie-only logout must be rejected too.
+	rec = doLogout(func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") })
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site-fetch logout = %d, want 403", rec.Code)
+	}
+	if strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=-1") {
+		t.Fatal("rejected logout must not clear sf_session")
+	}
+	// Same-origin cookie-only logout still works and clears the cookie.
+	rec = doLogout(func(r *http.Request) { r.Header.Set("Origin", "http://example.com") })
+	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=-1") {
+		t.Fatalf("same-origin logout = %d %q, want 200 + clear", rec.Code, rec.Header().Get("Set-Cookie"))
+	}
+	// A valid Bearer header bypasses the CSRF check (no ambient cookie
+	// authority), mirroring auth().
+	rec = doLogout(func(r *http.Request) {
+		r.Header.Set("Authorization", "Bearer relay-secret")
+		r.Header.Set("Origin", "https://evil.example")
+		r.Header.Set("Sec-Fetch-Site", "cross-site")
+	})
+	if rec.Code != 200 || !strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=-1") {
+		t.Fatalf("header-auth logout = %d %q, want 200 + clear", rec.Code, rec.Header().Get("Set-Cookie"))
+	}
+	// No cookie + no header: nothing to protect, logout stays a no-op 200
+	// (existing behavior relied on by the sign-out flow).
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/logout", nil))
+	if rec.Code != 200 {
+		t.Fatalf("bare logout = %d, want 200", rec.Code)
+	}
+}
+
+func TestAuditPostSyncStripsUnsafeURLs(t *testing.T) {
+	// Unit-level allowlist.
+	for raw, want := range map[string]string{
+		"": "",
+		"/api/worksheets/abc/download?format=pdf":                    "/api/worksheets/abc/download?format=pdf",
+		"https://drive.google.com/file/d/x/view":                     "https://drive.google.com/file/d/x/view",
+		"https://docs.google.com/document/d/x/edit":                  "https://docs.google.com/document/d/x/edit",
+		"javascript:alert(1)":                                        "",
+		"JaVaScRiPt:alert(1)":                                        "",
+		"java\tscript:alert(1)":                                      "",
+		"  javascript:alert(1)":                                      "",
+		"data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==": "",
+		"http://drive.google.com/file/d/x/view":                      "", // https only
+		"https://evil.example/file":                                  "",
+		"https://drive.google.com.evil.example/file":                 "",
+		"https://user@drive.google.com/file":                         "",
+		"//drive.google.com/file/d/x/view":                           "",
+		"/other/path":                                                "",
+		"vbscript:msgbox(1)":                                         "",
+	} {
+		if got := safeRelayContentURL(raw); got != want {
+			t.Errorf("safeRelayContentURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	v, st, err := s.store.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Tasks = append(st.Tasks, Task{ID: "evil-task", Title: "x", Status: "open", DownloadURL: "javascript:alert(1)"})
+	st.Tasks = append(st.Tasks, Task{ID: "ok-task", Title: "y", Status: "open", DownloadURL: "/api/worksheets/w1/download?format=pdf"})
+	st.Worksheets = append(st.Worksheets, Worksheet{ID: "w-evil", Title: "x", DownloadURL: "data:text/html,<script>alert(1)</script>"})
+	st.Worksheets = append(st.Worksheets, Worksheet{ID: "w-ok", Title: "y", DownloadURL: "https://drive.google.com/file/d/abc/view"})
+	st.ClassNotes = append(st.ClassNotes, ClassNoteRecord{ID: "cn-evil", URL: "  javascript:alert(1)"})
+	st.ClassNotes = append(st.ClassNotes, ClassNoteRecord{ID: "cn-ok", URL: "https://docs.google.com/document/d/abc/edit"})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/sync", bytes.NewReader(mustJSON(t, map[string]any{"base_version": v, "state": st})))
+	req.Header.Set("Authorization", "Bearer relay-secret")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("postSync: %d %s", rec.Code, rec.Body.String())
+	}
+	_, stored, err := s.store.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byTask := map[string]string{}
+	for _, tk := range stored.Tasks {
+		byTask[tk.ID] = tk.DownloadURL
+	}
+	if byTask["evil-task"] != "" {
+		t.Fatalf("task javascript: URL must be stripped, got %q", byTask["evil-task"])
+	}
+	if byTask["ok-task"] != "/api/worksheets/w1/download?format=pdf" {
+		t.Fatalf("legit /api task URL must survive, got %q", byTask["ok-task"])
+	}
+	byWS := map[string]string{}
+	for _, w := range stored.Worksheets {
+		byWS[w.ID] = w.DownloadURL
+	}
+	if byWS["w-evil"] != "" {
+		t.Fatalf("worksheet data: URL must be stripped, got %q", byWS["w-evil"])
+	}
+	if byWS["w-ok"] != "https://drive.google.com/file/d/abc/view" {
+		t.Fatalf("legit Drive worksheet URL must survive, got %q", byWS["w-ok"])
+	}
+	byCN := map[string]string{}
+	for _, cn := range stored.ClassNotes {
+		byCN[cn.ID] = cn.URL
+	}
+	if byCN["cn-evil"] != "" {
+		t.Fatalf("class-note javascript: URL must be stripped, got %q", byCN["cn-evil"])
+	}
+	if byCN["cn-ok"] != "https://docs.google.com/document/d/abc/edit" {
+		t.Fatalf("legit Docs class-note URL must survive, got %q", byCN["cn-ok"])
+	}
+}
+
+func TestAuditSlidingSessionRefreshOnGetSync(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	wantVal := sessionCookieValue("relay-secret")
+	// Cookie-only GET /api/sync re-emits sf_session (sliding renewal).
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("GET", "/api/sync", nil)
+	req.AddCookie(&http.Cookie{Name: "sf_session", Value: wantVal})
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("cookie GET /api/sync = %d (%s)", rec.Code, rec.Body.String())
+	}
+	c := sessionCookieOf(t, rec)
+	if c == nil {
+		t.Fatal("cookie-only GET /api/sync must re-emit sf_session (sliding renewal)")
+	}
+	if c.Value != wantVal || c.MaxAge != 2592000 || !c.HttpOnly {
+		t.Fatalf("renewed cookie = %+v, want value=%s MaxAge=2592000 HttpOnly", c, wantVal)
+	}
+	// The ?since= poll fast-path also renews (it is still a cookie-only read).
+	v, _, _ := s.store.Get()
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/api/sync?since="+strconv.FormatInt(v, 10), nil)
+	req.AddCookie(&http.Cookie{Name: "sf_session", Value: wantVal})
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 || sessionCookieOf(t, rec) == nil {
+		t.Fatalf("cookie poll = %d cookie=%v, want 200 + renewed cookie", rec.Code, sessionCookieOf(t, rec))
+	}
+	// Header-authenticated GET needs no renewal: no cookie emitted.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/api/sync", nil)
+	req.Header.Set("Authorization", "Bearer relay-secret")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("header GET /api/sync = %d", rec.Code)
+	}
+	if sessionCookieOf(t, rec) != nil {
+		t.Fatal("header-auth GET must not emit sf_session")
+	}
+	// Cookie-only GET on another path must not renew (only /api/sync does).
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/api/worksheets", nil)
+	req.AddCookie(&http.Cookie{Name: "sf_session", Value: wantVal})
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("cookie GET /api/worksheets = %d", rec.Code)
+	}
+	if sessionCookieOf(t, rec) != nil {
+		t.Fatal("cookie GET on non-sync path must not emit sf_session")
+	}
+}
+
+// --- Round-3 audit fixes: sanitizeURLsInState coverage, /api path
+// --- normalization (traversal fails closed), stricter cookie CSRF proof ---
+
+func TestAuditSanitizeURLsInStateNormalizesAndFiltersAllFields(t *testing.T) {
+	// Unit-level: traversal and obfuscation variants of /api paths fail
+	// closed; benign ones survive (normalized).
+	for raw, want := range map[string]string{
+		"/api/../admin":                   "",
+		"/api/..":                         "",
+		"/api/%2e%2e":                     "",
+		"/api/%2e%2e/admin":               "",
+		"/api/%252e%252e/admin":           "",
+		"/api/%25252e%25252e/admin":       "",
+		"/api/..%2fadmin":                 "",
+		"/api/..%5cadmin":                 "",
+		"/api/worksheets/..%2f..%2fadmin": "",
+		"///api/worksheets":               "",
+		"/\\/api/worksheets":              "",
+		"/other/path":                     "",
+		"/api":                            "/api",
+		"/api/worksheets/abc/download?format=pdf": "/api/worksheets/abc/download?format=pdf",
+		"/api/a/../worksheets/b":                  "/api/worksheets/b",
+		"https://drive.google.com/file/d/x/view":  "https://drive.google.com/file/d/x/view",
+		"javascript:alert(1)":                     "",
+	} {
+		if got := safeRelayContentURL(raw); got != want {
+			t.Errorf("safeRelayContentURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// End-to-end: postSync must sanitize every URL-bearing slice.
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	v, st, err := s.store.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Tasks = append(st.Tasks,
+		Task{ID: "t-dl-evil", Title: "x", DownloadURL: "javascript:alert(1)"},
+		Task{ID: "t-dv-evil", Title: "x", DriveURL: "data:text/html,x"},
+		Task{ID: "t-dv-trav", Title: "x", DriveURL: "/api/../admin"},
+		Task{ID: "t-ok", Title: "y", DownloadURL: "/api/worksheets/w1/download?format=pdf", DriveURL: "https://drive.google.com/file/d/abc/view"})
+	st.Worksheets = append(st.Worksheets,
+		Worksheet{ID: "w-dl-evil", Title: "x", DownloadURL: "vbscript:msgbox(1)"},
+		Worksheet{ID: "w-dv-evil", Title: "x", DriveURL: "https://evil.example/f"},
+		Worksheet{ID: "w-ok", Title: "y", DownloadURL: "/api/worksheets/w2/download", DriveURL: "https://docs.google.com/document/d/abc/edit"})
+	st.DriveFolders = append(st.DriveFolders,
+		DriveFolder{Key: "df-evil", Name: "x", DriveURL: "javascript:alert(1)"},
+		DriveFolder{Key: "df-ok", Name: "y", DriveURL: "https://drive.google.com/drive/folders/abc"})
+	st.ClassNotes = append(st.ClassNotes, ClassNoteRecord{ID: "cn-evil", URL: "  javascript:alert(1)"})
+	st.Inbox = append(st.Inbox,
+		InboxItem{ID: "in-evil", Source: "email", URL: "javascript:alert(1)"},
+		InboxItem{ID: "in-trav", Source: "email", URL: "/api/%2e%2e/admin"},
+		InboxItem{ID: "in-ok", Source: "email", URL: "/api/worksheets/w1/download"})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/sync", bytes.NewReader(mustJSON(t, map[string]any{"base_version": v, "state": st})))
+	req.Header.Set("Authorization", "Bearer relay-secret")
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("postSync: %d %s", rec.Code, rec.Body.String())
+	}
+	_, stored, err := s.store.Get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	type kv struct{ id, got, want string }
+	var checks []kv
+	for _, tk := range stored.Tasks {
+		checks = append(checks,
+			kv{"task:" + tk.ID, tk.DownloadURL, map[string]string{
+				"t-dl-evil": "", "t-ok": "/api/worksheets/w1/download?format=pdf"}[tk.ID]})
+		checks = append(checks, kv{"task-drive:" + tk.ID, tk.DriveURL, map[string]string{
+			"t-dv-evil": "", "t-dv-trav": "", "t-ok": "https://drive.google.com/file/d/abc/view"}[tk.ID]})
+	}
+	for _, wk := range stored.Worksheets {
+		checks = append(checks,
+			kv{"ws:" + wk.ID, wk.DownloadURL, map[string]string{
+				"w-dl-evil": "", "w-ok": "/api/worksheets/w2/download"}[wk.ID]})
+		checks = append(checks, kv{"ws-drive:" + wk.ID, wk.DriveURL, map[string]string{
+			"w-dv-evil": "", "w-ok": "https://docs.google.com/document/d/abc/edit"}[wk.ID]})
+	}
+	for _, df := range stored.DriveFolders {
+		checks = append(checks, kv{"folder:" + df.Key, df.DriveURL, map[string]string{
+			"df-evil": "", "df-ok": "https://drive.google.com/drive/folders/abc"}[df.Key]})
+	}
+	for _, cn := range stored.ClassNotes {
+		checks = append(checks, kv{"note:" + cn.ID, cn.URL, map[string]string{
+			"cn-evil": ""}[cn.ID]})
+	}
+	for _, in := range stored.Inbox {
+		checks = append(checks, kv{"inbox:" + in.ID, in.URL, map[string]string{
+			"in-evil": "", "in-trav": "", "in-ok": "/api/worksheets/w1/download"}[in.ID]})
+	}
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("%s URL = %q, want %q", c.id, c.got, c.want)
+		}
+	}
+}
+
+func TestAuditCookieCSRFOKRequiresSameOriginProof(t *testing.T) {
+	s, _, _ := newTestServer(t, Config{Token: "relay-secret"})
+	h := s.Routes()
+	wantVal := sessionCookieValue("relay-secret")
+	do := func(origin, fetchSite string) int {
+		r := httptest.NewRequest("POST", "/api/session", nil)
+		r.AddCookie(&http.Cookie{Name: "sf_session", Value: wantVal})
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		if fetchSite != "" {
+			r.Header.Set("Sec-Fetch-Site", fetchSite)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, r)
+		return rr.Code
+	}
+	// Cookie-only POST with no Origin and no Sec-Fetch-Site: no same-origin
+	// proof, must be rejected.
+	if code := do("", ""); code != http.StatusForbidden {
+		t.Fatalf("cookie POST without Origin/Sec-Fetch-Site = %d, want 403", code)
+	}
+	// An explicit Sec-Fetch-Site: same-origin marker alone is sufficient.
+	if code := do("", "same-origin"); code != 200 {
+		t.Fatalf("cookie POST Sec-Fetch-Site=same-origin = %d, want 200", code)
+	}
+	// Same-host Origin alone is still sufficient.
+	if code := do("http://example.com", ""); code != 200 {
+		t.Fatalf("cookie POST same-origin Origin = %d, want 200", code)
+	}
+	// A same-origin fetch-site marker cannot rescue a cross-site Origin.
+	if code := do("https://evil.example", "same-origin"); code != http.StatusForbidden {
+		t.Fatalf("cookie POST cross-origin Origin = %d, want 403", code)
+	}
+	// Cross-site fetch marker is rejected even with a same-origin Origin.
+	if code := do("http://example.com", "cross-site"); code != http.StatusForbidden {
+		t.Fatalf("cookie POST cross-site fetch = %d, want 403", code)
+	}
+	// Header auth bypasses the proof requirement entirely.
+	r := httptest.NewRequest("POST", "/api/session", nil)
+	r.Header.Set("Authorization", "Bearer relay-secret")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, r)
+	if rr.Code != 200 {
+		t.Fatalf("header POST = %d, want 200", rr.Code)
 	}
 }

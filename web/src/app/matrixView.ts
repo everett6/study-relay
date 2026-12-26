@@ -337,13 +337,15 @@ export function MatrixMapView(deps: MatrixViewDeps): HTMLElement {
       }
       return true;
     });
+    // Keyboard j/k must walk what is on screen: the filtered (visible) tasks,
+    // never the hidden ones the filter removed.
+    latestRankedIds = filtered.map((r) => r.task.id);
   };
   refilter();
 
   const courses = [...new Set(allRanked.map((r) => r.task.course || "Personal"))].sort();
 
   // v2: keep keyboard-nav state fresh for the document-level handler
-  latestRankedIds = allRanked.map((r) => r.task.id);
   latestTasksById = new Map(tasks.map((t) => [t.id, t]));
   const radarIds = simulateTomorrow ? tomorrowRadarIds(state, allRanked, now, { urgencyCutoff, importanceCutoff, weights }) : new Set<string>();
   const courseLoad = courseLoadBreakdown(allRanked);

@@ -103,3 +103,13 @@ describe("bug-check fixes", () => {
     expect(isCorrection("no u dumbass tomorrow")).toBe(true);
   });
 });
+
+describe("matrix keyboard nav over visible tasks (audit round 5)", () => {
+  it("j/k walk the filtered list, not the hidden full ranking", async () => {
+    const src = await (await import("node:fs/promises")).readFile("src/app/matrixView.ts", "utf8");
+    // latestRankedIds must be derived from `filtered` (updated inside refilter),
+    // never from the unfiltered allRanked.
+    expect(src).toContain("latestRankedIds = filtered.map((r) => r.task.id);");
+    expect(src).not.toContain("latestRankedIds = allRanked.map");
+  });
+});

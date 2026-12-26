@@ -329,6 +329,9 @@ type Rules struct {
 	GoalWindows map[string][]string `json:"goal_windows,omitempty"`
 	// NoSchoolDates are one-off YYYY-MM-DD days without school (breaks, sick days).
 	NoSchoolDates []string `json:"no_school_dates,omitempty"`
+	// ManualDays are YYYY-MM-DD dates where auto-planning of study and habit blocks is paused
+	// while real free windows stay open and pinned/done blocks remain.
+	ManualDays []string `json:"manual_days,omitempty"`
 	// DailyStudyMin and DayCaps are the student's own study budget (minutes per day).
 	// DailyStudyMin is a pointer so an explicit 0 (TS `??` semantics) is
 	// distinguishable from unset (nil -> 150 default in studyCapGo).

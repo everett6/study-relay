@@ -260,10 +260,13 @@ export function linkedAccountsSection(deps?: LinkedAccountsDeps): HTMLElement {
     deps?.onChanged?.(accounts);
   };
 
+  let refreshSeq = 0;
   const refresh = async (preserveInvite = false) => {
+    const seq = ++refreshSeq;
     if (!preserveInvite) clearInvite();
     retryBtn.hidden = true;
     const res = await fetchLinkedAccounts(apiFn);
+    if (seq !== refreshSeq) return; // a newer refresh superseded this one
     if (!res.supported) {
       if (!res.error) {
         status.textContent = "Linked contributor accounts aren't on this relay yet — the classic parent link below still works.";

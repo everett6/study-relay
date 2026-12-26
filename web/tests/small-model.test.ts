@@ -124,3 +124,14 @@ describe("the relay's model label", () => {
       .toBe("OpenRouter: baidu/x:free (home computer is off)");
   });
 });
+
+describe("bare-hour PM boundary (audit round 5)", () => {
+  it("treats a bare 7 as evening, matching heuristics parseTime parity", () => {
+    expect(pm("07:00")).toBe("19:00");
+    expect(pm("7:30")).toBe("19:30");
+    expect(pm("05:00")).toBe("17:00");
+    expect(pm("08:00")).toBe("08:00"); // 8+ stays AM outside a bedtime context
+    expect(pm("10:00", true)).toBe("22:00"); // bedtime keeps 8-11 PM
+    expect(pm("00:30")).toBe("00:30"); // midnight is midnight
+  });
+});

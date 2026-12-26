@@ -153,7 +153,6 @@ describe("main.ts shell regression guards (source scan)", () => {
     expect(src).toContain("let bootPending = true");
     expect(src).toContain("bootPending = false");
     expect(src).toContain("mx-search-input");
-    expect(src).toContain("data-preserve-focus");
     expect(src).toContain("setSelectionRange");
   });
   it("keeps overlays modal and connections free of nested buttons", () => {
@@ -243,5 +242,103 @@ describe("main.ts shell regression guards (source scan)", () => {
     expect(domSrc).toContain('xmlns="http://www.w3.org/2000/svg"');
     expect(domSrc).not.toContain("innerHTML");
     expect(domSrc).toContain("closeTopSheet");
+  });
+});
+
+describe("audit round-4 main.ts guards", () => {
+  const src = (() => {
+    const fs = require("fs") as typeof import("fs");
+    const path = require("path") as typeof import("path");
+    return fs.readFileSync(path.join(process.cwd(), "src/main.ts"), "utf8") as string;
+  })();
+  it("detaches the matrix keyboard when navigating away from Matrix/Tasks", () => {
+    expect(src).toContain("detachMatrixKeyboard");
+    expect(src).toContain('if (view !== "tasks" || tasksMode !== "matrix") detachMatrixKeyboard();');
+    expect(src).not.toContain("addEventListener(\"keydown\", onMatrixKeydown)");
+  });
+  it("sequence-guards refreshWorksheets against out-of-order responses", () => {
+    expect(src).toContain("wsRefreshSeq");
+    expect(src).toContain("if (seq !== wsRefreshSeq) return;");
+  });
+  it("re-arms polling after transient sign-in failure, keeps cleared only on auth rejection", () => {
+    expect(src).toContain("sessionCleared = !prevToken;");
+    expect(src).toContain("if (!isAuthErrorText(store.lastError)) sessionCleared = false;");
+    // Transient branch in finishSignIn clears the flag unconditionally.
+    const idx = src.indexOf("Transient (offline/timeout): keep the new token");
+    expect(idx).toBeGreaterThan(-1);
+    expect(src.slice(idx, idx + 600)).toContain("sessionCleared = false;");
+  });
+  it("clears undo history on sign-out (direct call, no optional cast)", () => {
+    expect(src).toContain("engine.clearUndo();");
+    expect(src).not.toContain("clearUndo?.()");
+  });
+  it("dates new do-today pins so they expire overnight", () => {
+    expect(src).toContain("do_today_date: fmtDate(now())");
+  });
+  it("validates download URLs before window.open", () => {
+    expect(src).toContain("safeHref(fallbackUrl)");
+    expect(src).toContain("safeHref(t.download_url)");
+    expect(src).not.toContain("window.open(t.download_url");
+    expect(src).not.toContain("window.open(fallbackUrl");
+  });
+  it("drops dead ws-search-input / data-preserve-focus focus checks", () => {
+    expect(src).not.toContain("ws-search-input");
+    expect(src).not.toContain("data-preserve-focus");
+  });
+});
+
+describe("audit round 5 regression guards (source scan)", () => {
+  const fs = require("fs") as typeof import("fs");
+  const path = require("path") as typeof import("path");
+  const read = (p: string) => fs.readFileSync(path.join(process.cwd(), p), "utf8") as string;
+
+  it("extensionView Save restores the Refresh button and clears the loading banner", () => {
+    const src = read("src/app/extensionView.ts");
+    // Save's finally must re-enable Refresh (a bumped loadSeq makes the in-flight
+    // GET's finally skip it) and never leave the "Loading…" banner stuck.
+    const finallyIdx = src.indexOf("saveBtn.textContent = \"Save Focus Rules\";");
+    expect(finallyIdx).toBeGreaterThan(-1);
+    const tail = src.slice(finallyIdx, finallyIdx + 700);
+    expect(tail).toContain("refreshBtn.disabled = false;");
+    expect(tail).toContain('statusBanner.textContent = "Domain-only privacy');
+  });
+
+  it("studyGraphView renders bottlenecks inside renderLiveSections", () => {
+    const src = read("src/app/studyGraphView.ts");
+    expect(src).toContain("renderLiveSections = () => { renderBridgesSection(); renderClustersSection(); renderBottlenecksSection(); };");
+    // the one-off initial renderBottlenecksSection() call before wiring is gone
+    expect(src).not.toMatch(/^\s*renderBottlenecksSection\(\);\s*$/m);
+  });
+
+  it("studyGraphView Plan It refreshes live sections after planning", () => {
+    const src = read("src/app/studyGraphView.ts");
+    expect(src).toContain("await deps.onPlanTask?.(taskId)");
+    expect(src).toContain("onChanged?.()");
+  });
+
+  it("classNotes clears the draft even when the sheet closed during save", () => {
+    const src = read("src/app/classNotes.ts");
+    // removeItem(DRAFT) + text.value = "" must run BEFORE the sheetClosed early return
+    const clearIdx = src.indexOf("localStorage.removeItem(DRAFT);\n      text.value = \"\";");
+    expect(clearIdx).toBeGreaterThan(-1);
+    const guardIdx = src.indexOf("if (sheetClosed) return;", clearIdx);
+    expect(guardIdx).toBeGreaterThan(clearIdx);
+  });
+
+  it("main.ts resets offlineAsked on sign-in and pairing", () => {
+    const src = read("src/main.ts");
+    expect(src).toContain("offlineAsked = false; // a fresh sign-in must be able to raise the offline-choice sheet again");
+    expect(src).toContain("offlineAsked = false; // pairing into a fresh session re-arms the offline prompt");
+  });
+
+  it("styles.css keeps the compact-focus media query out of the phone block", () => {
+    const css = read("src/styles.css");
+    const phoneIdx = css.indexOf("@media (max-width: 420px)");
+    const compactIdx = css.indexOf("@media (max-height: 860px)");
+    expect(phoneIdx).toBeGreaterThan(-1);
+    expect(compactIdx).toBeGreaterThan(phoneIdx);
+    // The phone block must close before the compact block opens (no nesting).
+    const between = css.slice(phoneIdx, compactIdx);
+    expect(between.split("}").length - 1).toBeGreaterThanOrEqual(1);
   });
 });

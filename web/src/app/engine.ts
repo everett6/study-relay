@@ -17,7 +17,7 @@ import { resolveWork, schedulePieces, type WorkItem, type WorkPlan } from "./pla
 import { parseWorkList } from "../ai/heuristics";
 import { betterTry, canTry, failed, inventedTimes, previewOf } from "./turn";
 import { undoInto } from "../core/undo";
-import { applyTimeEdit, checkRange, describeWork, findAutoSlot, findOnCalendar, LATE_START, minutesOf, shiftPlan, spanOf, type Found } from "./blocks";
+import { applyTimeEdit, checkRange, clearLegacyDayClearedEvents, describeWork, findAutoSlot, findOnCalendar, hmAdd, LATE_START, minutesOf, realDate, shiftPlan, spanOf, type Found } from "./blocks";
 
 export const SLASH_HELP = "Commands:\n" +
   "/calendar <work> [day] [morning|afternoon|evening] — puts each piece of work on your calendar at good times, e.g. “/calendar english hw, physics worksheet, AIME friday”\n" +
@@ -107,7 +107,7 @@ export const TRACE_ACTIONS: Record<ToolCall["tool"], string> = {
 export function planKey(st: State): string {
   const pianoTaskIds = new Set(st.tasks.filter(isPianoItem).map((t) => t.id));
   const parts = JSON.stringify([
-    st.tasks.filter((t) => !isPianoItem(t)).map((t) => [t.id, t.status, t.due_at, t.do_today, t.estimated_minutes, t.human_minutes, t.cognitive_load, t.preclear_by, t.course, t.work_mode, t.title, t.description, t.category, t.priority, t.points, t.logged_minutes, t.review_gap]),
+    st.tasks.filter((t) => !isPianoItem(t)).map((t) => [t.id, t.status, t.due_at, t.do_today, t.do_today_date ?? "", t.estimated_minutes, t.human_minutes, t.cognitive_load, t.preclear_by, t.course, t.work_mode, t.title, t.description, t.category, t.priority, t.points, t.logged_minutes, t.review_gap]),
     st.events.filter((e) => !isPianoItem(e)).map((e) => [e.id, e.kind, e.start, e.end, e.title]),
     st.buckets.map((b) => [b.key, b.target_hours, b.logged_minutes, b.load]),
     st.rules,
@@ -537,9 +537,12 @@ export class Engine {
   setTaskDoToday(taskId: string, doToday: boolean): void {
     const t = this.state.tasks.find((x) => x.id === taskId);
     if (!t) return;
+    const pinDate = fmtDate(this.clock());
     this.manual(`${doToday ? "Do today" : "Unpin from today"}: ${t.title}`, (st) => {
       const tk = st.tasks.find((x) => x.id === taskId);
-      if (tk) tk.do_today = doToday;
+      if (!tk) return;
+      tk.do_today = doToday;
+      if (doToday) tk.do_today_date = pinDate; else delete tk.do_today_date;
     });
   }
 
@@ -554,11 +557,13 @@ export class Engine {
       later: { priority: "low", doToday: false, label: "Later" },
     };
     const next = map[quadrant];
+    const pinDate = fmtDate(this.clock());
     this.manual(`Move to ${next.label}: ${t.title}`, (st) => {
       const tk = st.tasks.find((x) => x.id === taskId);
       if (!tk) return;
       tk.priority = next.priority;
       tk.do_today = next.doToday;
+      if (next.doToday) tk.do_today_date = pinDate; else delete tk.do_today_date;
     });
   }
 
@@ -575,7 +580,10 @@ export class Engine {
       for (const tk of st.tasks) {
         if (!idSet.has(tk.id) || tk.status !== "open") continue;
         if (patch.priority) tk.priority = patch.priority;
-        if (patch.do_today !== undefined) tk.do_today = patch.do_today;
+        if (patch.do_today !== undefined) {
+          tk.do_today = patch.do_today;
+          if (patch.do_today) tk.do_today_date = fmtDate(now); else delete tk.do_today_date;
+        }
         if (patch.done) {
           tk.status = "done";
           st.blocks = st.blocks.filter((b) => !(b.task_id === tk.id && b.status === "planned" && parseLocal(b.end) > now));
@@ -614,6 +622,7 @@ export class Engine {
         const quad = patch.quadrant && patch.quadrant in quadMap ? quadMap[patch.quadrant] : null;
         tk.priority = quad ? quad.priority : patch.priority;
         tk.do_today = quad ? quad.doToday : patch.do_today;
+        if (tk.do_today) tk.do_today_date = fmtDate(this.clock()); else delete tk.do_today_date;
         tk.cognitive_load = Math.max(1, Math.min(5, Math.round(patch.cognitive_load)));
         if (patch.est_minutes >= 5 && Number.isFinite(patch.est_minutes)) {
           const mins = Math.max(5, Math.min(480, Math.round(patch.est_minutes)));
@@ -711,6 +720,108 @@ export class Engine {
       st.blocks = st.blocks.filter((b) => !(b.task_id && cwIds.has(b.task_id) && b.status === "planned" && !b.locked && parseLocal(b.end) > now));
     });
     return { classwork: cwIds.size, homework: hwIds.size };
+  }
+
+  /** Clear a day so the student can build it manually.
+   * Removes planned non-piano blocks (never done or piano), adds date to manual_days,
+   * and clears legacy "Day cleared" blackout events. Undo works via this.manual(). */
+  clearDay(date: string, opts?: { includePinned?: boolean }): { cleared: number; keptPinned: number } {
+    if (!realDate(date)) return { cleared: 0, keptPinned: 0 };
+    const includePinned = !!opts?.includePinned;
+    let cleared = 0;
+    let keptPinned = 0;
+    this.manual(`Clear ${date}`, (st) => {
+      const blocksOnDate = st.blocks.filter((b) => !b.deleted_at && b.date === date && b.status === "planned" && !isPianoItem(b));
+      cleared = blocksOnDate.filter((b) => !b.locked || includePinned).length;
+      keptPinned = blocksOnDate.filter((b) => b.locked && !includePinned).length;
+      st.blocks = st.blocks.filter((b) => !(
+        !b.deleted_at &&
+        b.date === date &&
+        b.status === "planned" &&
+        (!b.locked || includePinned) &&
+        !isPianoItem(b)
+      ));
+      st.rules.manual_days = [...new Set([...(st.rules.manual_days ?? []), date])].sort();
+      st.events = clearLegacyDayClearedEvents(st.events, date);
+    });
+    return { cleared, keptPinned };
+  }
+
+  /** Remove a day from manual_days so auto-scheduling resumes (undoable via this.manual()). */
+  resumeAutoDay(date: string): void {
+    if (!realDate(date)) return;
+    this.manual(`Resume auto-plan ${date}`, (st) => {
+      const next = (st.rules.manual_days ?? []).filter((d) => d !== date);
+      if (next.length) st.rules.manual_days = next;
+      else delete st.rules.manual_days;
+      st.events = clearLegacyDayClearedEvents(st.events, date);
+    });
+  }
+
+  /** Copy non-deleted, non-piano study blocks from fromDate to toDate.
+   * Preserves order & duration. Falls back to findAutoSlot if same-clock-time is occupied.
+   * Marks toDate in rules.manual_days (single this.manual call so one Undo reverts the whole copy!). */
+  copyDayBlocks(fromDate: string, toDate: string): { copied: number; skipped: number; error?: string } {
+    if (!realDate(fromDate) || !realDate(toDate)) {
+      return { copied: 0, skipped: 0, error: "Pick valid source and destination dates." };
+    }
+    if (fromDate === toDate) {
+      return { copied: 0, skipped: 0, error: "Source and destination dates must be different." };
+    }
+    const pickFrom = (st: State) => st.blocks
+      .filter((b) => !b.deleted_at && b.date === fromDate && b.status !== "missed" && !isPianoItem(b))
+      .sort((a, b) => a.start.localeCompare(b.start));
+    if (!pickFrom(this.state).length) {
+      return { copied: 0, skipped: 0 };
+    }
+    const now = this.clock();
+    let copied = 0;
+    let skipped = 0;
+    this.manual(`Copy day ${fromDate} → ${toDate}`, (st) => {
+      const fromBlocks = pickFrom(st);
+      if (!fromBlocks.length) return;
+      st.events = clearLegacyDayClearedEvents(st.events, toDate);
+      st.rules.manual_days = [...new Set([...(st.rules.manual_days ?? []), toDate])].sort();
+      const pushCopy = (b: Block, startHM: string, endHM: string, quiet: boolean) => {
+        st.blocks.push({
+          id: uid(),
+          ...spanOf(toDate, startHM, endHM),
+          kind: b.kind,
+          ...(b.task_id ? { task_id: b.task_id } : {}),
+          bucket: b.bucket,
+          title: b.title,
+          load: b.load,
+          quiet,
+          ...(b.habit ? { habit: b.habit } : {}),
+          locked: true,
+          status: "planned",
+          updated_at: Date.now(),
+        });
+        copied++;
+      };
+      for (const b of fromBlocks) {
+        const dur = Math.max(5, minutesOf(b));
+        const startHM = b.start.slice(11);
+        const endHM = hmAdd(startHM, dur);
+        const check = endHM ? checkRange(st, toDate, startHM, endHM) : null;
+        if (endHM && parseLocal(`${toDate}T${startHM}`) >= now && parseLocal(`${toDate}T${endHM}`) > now && check && !check.error && !check.overlaps.length) {
+          pushCopy(b, startHM, endHM, b.quiet);
+          continue;
+        }
+        const slot = findAutoSlot(st, toDate, dur, {
+          goal: b.kind === "bucket" && b.bucket !== SCHOOL ? b.bucket : undefined,
+          taskId: b.task_id,
+          kind: "study",
+          now,
+        });
+        if ("error" in slot) {
+          skipped++;
+          continue;
+        }
+        pushCopy(b, slot.start, slot.end, slot.quiet);
+      }
+    });
+    return { copied, skipped };
   }
 
   markDone(taskId: string, done = true): void {
@@ -1502,7 +1613,9 @@ export class Engine {
       for (const raw of tasks) {
         if (ids.has(raw.id)) continue;
         const t = { ...raw };
-        if (!t.do_today && isDoTodayTask(t, now)) t.do_today = true;
+        if (!t.do_today && isDoTodayTask(t, now)) { t.do_today = true; t.do_today_date = fmtDate(now); }
+        else if (t.do_today && !t.do_today_date) t.do_today_date = fmtDate(now);
+        else if (!t.do_today) delete t.do_today_date;
         if (!t.estimated_minutes && t.human_minutes == null && !isPianoItem(t)) {
           applyEstimate(t, heuristicEstimate(t), st.rules.block_min, st.rules.min_block_min);
           autoEstIds.push(t.id);
@@ -1631,6 +1744,11 @@ export class Engine {
     return step.label;
   }
   undoLastAI(): string | null { return this.undoLast(); }
+
+  /** Drop every undo/redo step (sign-out: the next user must not undo into the previous user's edits). */
+  clearUndo(): void {
+    this.undoStack = [];
+  }
 
   get canUndoAI(): boolean { const top = this.undoStack[this.undoStack.length - 1]; return !!top && !top.manual; }
   /** The newest change made by hand (for the toast's Undo button), 0 if a chat change came after it. */
@@ -2643,10 +2761,10 @@ export class Engine {
       }
       case "clear_day": {
         const date = String(a.date);
-        const doomed = st.blocks.filter((b) => b.date === date && b.status === "planned" && !isPianoItem(b));
-        const pianoIds = new Set(st.blocks.filter((b) => b.date === date && b.status === "planned" && isPianoItem(b)).map((b) => b.id));
+        const doomed = st.blocks.filter((b) => !b.deleted_at && b.date === date && b.status === "planned" && !isPianoItem(b));
+        const pianoIds = new Set(st.blocks.filter((b) => !b.deleted_at && b.date === date && b.status === "planned" && isPianoItem(b)).map((b) => b.id));
         this.store.update((s) => {
-          s.blocks = s.blocks.filter((b) => !(b.date === date && b.status === "planned" && !pianoIds.has(b.id)));
+          s.blocks = s.blocks.filter((b) => !(!b.deleted_at && b.date === date && b.status === "planned" && !pianoIds.has(b.id)));
           // Always leave the blackout, even with 0 blocks, or the planner refills the day.
           if (!s.events.some((e) => !e.deleted_at && e.kind === "blackout" && e.title === "Day cleared" && e.start === `${date}T00:00`))
             s.events.push({ id: uid(), title: "Day cleared", kind: "blackout", start: `${date}T00:00`, end: `${date}T23:59` });

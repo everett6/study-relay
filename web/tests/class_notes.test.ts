@@ -22,6 +22,7 @@ import {
   reservoirAddFrame, reservoirVoiceSignature, MAX_VOICED_FRAMES, AudioLevelMeter, Dictation,
   type TeacherClassProfile, type VoiceSignature,
 } from "../src/app/classNotes";
+import { safeHref } from "../src/core/urls";
 import {
   normalizeLinkedAccount, normalizeLinkedAccounts, emptyDraft, draftToPayload,
   validateLinkedDraft, linkedInviteUrl, permissionSummary, formatLastUsed,
@@ -1149,5 +1150,51 @@ describe("audio backup parts (audit #524 #3)", () => {
     };
     await expect(uploadClassAudioParts(chunks, "AP Bio", "", upload)).rejects.toThrow(/drive down/);
     expect(calls).toEqual([0, 1]);
+  });
+});
+
+describe("safeHref URL allowlist (audit round 4)", () => {
+  it("allows Drive/Docs links and same-origin /api/ URLs", () => {
+    expect(safeHref("https://drive.google.com/file/d/abc/view")).toBe("https://drive.google.com/file/d/abc/view");
+    expect(safeHref("https://docs.google.com/document/d/abc/edit")).toBe("https://docs.google.com/document/d/abc/edit");
+    expect(safeHref("/api/worksheets/123/download")).toBe("/api/worksheets/123/download");
+  });
+
+  it("rejects javascript:/data:/arbitrary schemes and junk", () => {
+    expect(safeHref("javascript:alert(1)")).toBeNull();
+    expect(safeHref("data:text/html;base64,PHNjcmlwdD4=")).toBeNull();
+    expect(safeHref("http://drive.google.com/file/d/abc")).toBeNull();
+    expect(safeHref("https://evil.example.com/phish")).toBeNull();
+    expect(safeHref("https://drive.google.com.evil.example.com/x")).toBeNull();
+    expect(safeHref("")).toBeNull();
+    expect(safeHref("   ")).toBeNull();
+    expect(safeHref(undefined)).toBeNull();
+    expect(safeHref(42)).toBeNull();
+  });
+
+  it("trims whitespace and strips control chars before checking", () => {
+    expect(safeHref("  https://drive.google.com/file/d/abc  ")).toBe("https://drive.google.com/file/d/abc");
+    expect(safeHref("java\tscript:alert(1)")).toBeNull();
+  });
+});
+
+describe("class-notes sheet-close race guards (audit round 4)", () => {
+  it("drain, recorder callback, save and finish all bail out once the sheet closes", async () => {
+    const { readFileSync } = await import("node:fs");
+    const src = readFileSync(new URL("../src/app/classNotes.ts", import.meta.url), "utf8");
+    // ChunkRecorder.onstop must not queue work after close.
+    expect(src).toContain("new ChunkRecorder((b) => { if (sheetClosed) return; pending.push");
+    // drain() checks before transcribing and again after the await, before add()/learnFromText().
+    expect(src).toContain("while (pending.length) {\n        if (sheetClosed) return;");
+    expect(src).toContain("const txt = await transcribeAudioBlob(head.blob, whisperPrompt());\n            if (sheetClosed) return;");
+    // Save/finish handlers re-check after their awaits before touching DOM/localStorage.
+    expect(src).toContain("saveBtn.onclick = async () => {\n    if (sheetClosed) return;");
+    expect(src).toContain("if (sheetClosed) return;\n    saveBtn.disabled = true;");
+    expect(src).toContain("await drain(MAX_CHUNK_ATTEMPTS);\n      if (sheetClosed) return;");
+    // History + save-result links go through the allowlist, never raw it.url/r.url.
+    expect(src).toContain("const safeUrl = it.url ? safeHref(it.url) : null;");
+    expect(src).toContain("const safeRUrl = r.url ? safeHref(r.url) : null;");
+    expect(src).not.toContain("href: it.url");
+    expect(src).not.toContain("href: r.url");
   });
 });

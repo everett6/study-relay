@@ -44,6 +44,9 @@ function idb(): Promise<IDBDatabase | null> {
       };
       req.onsuccess = () => {
         const db = req.result;
+        // Open landed after the timeout already settled: close the leaked handle
+        // immediately so it never blocks DB upgrades in other tabs.
+        if (settled) { try { db.close(); } catch { /* best-effort */ } return; }
         // Another connection is upgrading the schema: close ours so the upgrade is not blocked.
         db.onversionchange = () => { db.close(); dbPromise = null; };
         settle(db);
@@ -372,6 +375,13 @@ export function normalize(s: Partial<State> | null | undefined): State {
   else delete extra.teacher_profiles;
   if (rawExtra.course_contexts != null) extra.course_contexts = normalizeCourseContexts(rawExtra.course_contexts);
   else delete extra.course_contexts;
+  if (Array.isArray(st.linked_accounts)) {
+    st.linked_accounts = st.linked_accounts.map((a) => {
+      if (!a || typeof a !== "object" || !("token_hash" in a)) return a;
+      const { token_hash: _drop, ...rest } = a as typeof a & { token_hash?: unknown };
+      return rest;
+    });
+  }
   return st;
 }
 
@@ -714,17 +724,32 @@ export class Store {
         // keep the local document (with its edits) as the base instead, and let flush()
         // push it: the offline snapshot above is how the student settles the conflict.
         if (this.restoredCount > 0) {
+          // Snapshot the restored offline document (including any live edits made
+          // since load) for the student's choice, and persist it so a reload still
+          // offers "Use offline changes" vs "Keep the relay's".
           this.offline = structuredClone(this.state);
           this.persistKv("unsent", this.offline);
-          // Park the restored placeholders: the student settles via settleOffline(), and
-          // until then pull() must not flush the local doc over the newer server copy.
-          // The doc itself stays in IDB ("doc") so a reload re-offers the same choice.
-          this.pending = [];
+          // Adopt the relay's document as the live state: settleOffline(false)
+          // (or closing the sheet) then leaves this.state cleanly at r.state, so
+          // a later edit can never silently overwrite the server's newer doc
+          // with the stale restored one. settleOffline(true) replaces it via
+          // replace(kept), which merges live browser_usage back in.
+          // Live mutations queued after the restored placeholders replay on top
+          // of the server doc (NOT the stale restored doc); the restored
+          // placeholders themselves are dropped (they have no replayable fn).
+          const live = this.pending.slice(this.restoredCount);
+          const next = normalize(r.state);
+          for (const fn of live) fn(next);
+          this.pending = live;
+          this.state = next;
+          this.revision++;
           this.restoredCount = 0;
+          this.putSent = 0; // stale PUT bookkeeping must never leak onto the relay's put_id
           this.unsent = false;
           this.version = r.version;
           this.syncedOnce = true;
           this.save();
+          this.emit();
           return;
         }
         this.unsent = false;

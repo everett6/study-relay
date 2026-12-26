@@ -913,6 +913,13 @@ const MUTATING_MESSAGE_TYPES = new Set<ExtMessage["type"]>([
 /**
  * This extension's own ID. `runtime.id` is not in the typed API surface, so
  * fall back to the host of `runtime.getURL("")` (e.g. `chrome-extension://<id>/`).
+ *
+ * Firefox caveat: `runtime.id`/`sender.id` is the manifest
+ * `browser_specific_settings.gecko.id` (e.g. `study-flow-focus@studyflow.local`),
+ * while `runtime.getURL("")` / `sender.url` use a per-install UUID host
+ * (`moz-extension://<uuid>/`). The two are NOT interchangeable: `sender.id`
+ * must be compared against `runtime.id`, and `sender.url` host against the
+ * `getURL("")` host. See `ownExtensionBase` below.
  */
 function ownExtensionId(api: ExtensionApi): string | null {
   const runtimeId = (api.runtime as { id?: unknown }).id;
@@ -933,6 +940,26 @@ const EXTENSION_URL_SCHEMES = new Set([
   "safari-extension:",
 ]);
 
+/**
+ * Scheme + host of this extension's own pages, resolved from
+ * `runtime.getURL("")` — e.g. `moz-extension://<uuid>/` in Firefox or
+ * `chrome-extension://<id>/` in Chrome. This is the ONLY value a
+ * `sender.url` host may be compared against; never compare it to
+ * `sender.id`/`runtime.id` (they differ in Firefox, see `ownExtensionId`).
+ * Returns null when `getURL("")` is unavailable/unparseable (fail closed).
+ */
+function ownExtensionBase(api: ExtensionApi): { protocol: string; host: string } | null {
+  try {
+    const base = api.runtime.getURL("");
+    if (!base) return null;
+    const parsed = new URL(base);
+    if (!parsed.host || !EXTENSION_URL_SCHEMES.has(parsed.protocol)) return null;
+    return { protocol: parsed.protocol, host: parsed.host };
+  } catch {
+    return null;
+  }
+}
+
 /** True when `url` is one of this extension's own pages (popup/options/blocked). */
 export function isOwnExtensionUrl(api: ExtensionApi, url: string | undefined): boolean {
   if (!url) return false;
@@ -943,9 +970,11 @@ export function isOwnExtensionUrl(api: ExtensionApi, url: string | undefined): b
     return false;
   }
   if (!EXTENSION_URL_SCHEMES.has(parsed.protocol)) return false;
-  const ownId = ownExtensionId(api);
-  // Fail closed: if our own ID cannot be resolved, accept no sender.
-  return !!ownId && parsed.host === ownId;
+  const ownBase = ownExtensionBase(api);
+  // Fail closed: if our own base URL cannot be resolved, accept no sender.
+  // Compare against the getURL("") host (Firefox per-install UUID), NOT
+  // runtime.id (Firefox gecko id) — and require the same scheme as getURL("").
+  return !!ownBase && parsed.protocol === ownBase.protocol && parsed.host === ownBase.host;
 }
 
 /**
@@ -1027,18 +1056,12 @@ export async function validateMutatingSender(
     return { ok: false, error: "Rejected message from unknown extension" };
   }
   // sender.id present but url not an own-extension page -> deny. This also
-  // rejects content-script senders (tab present, web-page url).
+  // rejects content-script senders (tab present, web-page url). This single
+  // check covers the host comparison too: it compares sender.url's host
+  // against getURL("")'s host, NOT sender.id — in Firefox sender.id is the
+  // gecko id while sender.url's host is the per-install UUID. Fail closed.
   if (!isOwnExtensionPage(api, sender)) {
     return { ok: false, error: "Rejected message from unknown sender" };
-  }
-  if (sender?.url) {
-    try {
-      if (new URL(sender.url).host !== senderId) {
-        return { ok: false, error: "Rejected message from unknown extension" };
-      }
-    } catch {
-      return { ok: false, error: "Rejected message from unknown sender" };
-    }
   }
 
   const fromIncognito = await senderIsIncognito(api, sender);
