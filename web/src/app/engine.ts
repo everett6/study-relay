@@ -3070,7 +3070,7 @@ export class Engine {
 
         if (Object.keys(cfgPayload).length > 0) {
           await api("/api/integrations/config", cfgPayload);
-          await (this.llm as unknown as { refreshNative?: () => Promise<void> }).refreshNative?.();
+          await this.llm.refreshNativeStatus();
         }
         return { tone: "ok", text: "Updated Relay AI configuration." };
       }

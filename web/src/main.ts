@@ -1796,6 +1796,7 @@ function openManualDayBuilder(initialDate: string = fmtDate(now())): void {
         btn("btn ghost sm", () => {
           const res = engine.copyDayBlocks(prevDate, date);
           if (res.error) { toast(res.error, "warn"); return; }
+          if (!res.copied && !res.skipped) { toast(`No blocks to copy from ${dayShortLabel(prevDate)}.`, "info"); return; }
           editToast(`Copied ${res.copied} block${res.copied === 1 ? "" : "s"}${res.skipped ? ` (${res.skipped} skipped)` : ""} from ${dayShortLabel(prevDate)}.`);
         }, `Copy from ${dayShortLabel(prevDate)}`),
         manual ? btn("btn ghost sm", () => {

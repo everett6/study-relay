@@ -682,6 +682,7 @@ func (s *Server) addDriveCopyLocked(f DriveFolder, rf drivesync.RemoteFile, data
 	} else if _, _, verr := v.WriteFile(id, ext, data); verr != nil {
 		return verr
 	}
+	added := false
 	_, _, err := s.store.Update(func(st *State) error {
 		// Dedupe on (DriveFileID, MD5): while a conflict persists this runs
 		// every sync pass (3 min) and would otherwise add a new "(Drive copy)"
@@ -713,8 +714,14 @@ func (s *Server) addDriveCopyLocked(f DriveFolder, rf drivesync.RemoteFile, data
 		setFormatFlags(&w, ext)
 		w.DownloadURL = "/api/worksheets/" + id + "/download?format=" + strings.TrimPrefix(ext, ".")
 		st.Worksheets = append(st.Worksheets, w)
+		added = true
 		return nil
 	})
+	if err != nil || !added {
+		if v, verr := s.worksheetVault(); verr == nil {
+			_ = v.DeleteAll(id)
+		}
+	}
 	return err
 }
 

@@ -10,6 +10,6 @@
     { "source": "/healthz", "destination": "https://studyflow.tail1bc539.ts.net/healthz" },
     { "source": "/.well-known/:path*", "destination": "https://studyflow.tail1bc539.ts.net/.well-known/:path*" },
     { "source": "/oauth/:path*", "destination": "https://studyflow.tail1bc539.ts.net/oauth/:path*" },
-    { "source": "/((?!assets/).*)", "destination": "/index.html" }
+    { "source": "/((?!assets/|extensions/).*)", "destination": "/index.html" }
   ]
 }

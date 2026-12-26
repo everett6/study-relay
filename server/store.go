@@ -118,20 +118,54 @@ func (s *Store) ListAudit(limit int) ([]AuditEntry, error) {
 func (s *Store) Reset() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// FERPA wipe: remove usage, secrets, and audit history too — a reset that
-	// leaves linked-account hashes or the audit trail behind is incomplete.
-	// correction_history is a table older versions filled.
-	if _, err := s.db.Exec("DELETE FROM llm_usage; DELETE FROM secrets; DELETE FROM audit_log; DROP TABLE IF EXISTS correction_history"); err != nil {
-		return err
-	}
-	// The plan is replaced, not deleted: the version keeps counting up, so a device that slept
-	// through the reset can't mistake its old copy for the current one and save it back.
-	v, _, err := s.getLocked()
+	// FERPA wipe: remove usage, secrets, audit history, and reset state atomically
+	// in a single SQLite transaction so a failure cannot leave a half-reset database.
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	_, _, err = s.putLocked(v, DefaultState())
-	return err
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		"DELETE FROM llm_usage",
+		"DELETE FROM secrets",
+		"DELETE FROM audit_log",
+		"DROP TABLE IF EXISTS correction_history",
+	} {
+		if _, err := tx.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	// The plan is replaced, not deleted: the version keeps counting up, so a device that slept
+	// through the reset can't mistake its old copy for the current one and save it back.
+	var v int64
+	if err := tx.QueryRow("SELECT version FROM state WHERE id = 1").Scan(&v); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	st := DefaultState()
+	st.fillDefaults()
+	doc, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if v == 0 {
+		res, err := tx.Exec("INSERT OR IGNORE INTO state (id, version, doc, updated_at) VALUES (1, 1, ?, ?)", string(doc), now)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrConflict
+		}
+	} else {
+		res, err := tx.Exec("UPDATE state SET version = ?, doc = ?, updated_at = ? WHERE id = 1 AND version = ?", v+1, string(doc), now, v)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return ErrConflict
+		}
+	}
+	return tx.Commit()
 }
 
 // Get returns the current version and document (version 0 + default state when empty).
