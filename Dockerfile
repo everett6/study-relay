@@ -1,9 +1,11 @@
 FROM node:22-alpine AS web
+RUN apk add --no-cache zip
 WORKDIR /app/web
 COPY web/package*.json ./
 RUN npm ci --no-audit --no-fund
 COPY web/ ./
-RUN mkdir -p /app/server/dist && npm run build
+COPY extension/ /app/extension/
+RUN cd /app/extension && node scripts/build.mjs && cd /app/web && mkdir -p /app/server/dist && npm run build
 
 FROM golang:1.26-alpine AS server
 WORKDIR /app/server

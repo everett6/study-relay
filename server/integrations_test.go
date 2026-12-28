@@ -440,3 +440,67 @@ func TestApproveAll(t *testing.T) {
 		t.Fatalf("approve_all sent mail: %+v %q", st.Drafts, sent())
 	}
 }
+
+func TestParseNextLink(t *testing.T) {
+	base := "https://canvas.example.edu"
+	cases := []struct {
+		name string
+		hdr  string
+		want string
+	}{
+		{"empty", "", ""},
+		{"no next rel", `<https://canvas.example.edu/api/v1/courses?page=1>; rel="current"`, ""},
+		{"same origin", `<https://canvas.example.edu/api/v1/courses?page=2&per_page=50>; rel="next", <https://canvas.example.edu/api/v1/courses?page=1>; rel="first"`, "/api/v1/courses?page=2&per_page=50"},
+		{"case insensitive rel", `<https://canvas.example.edu/api/v1/courses?page=3>; REL="NEXT"`, "/api/v1/courses?page=3"},
+		{"relative path", `</api/v1/courses?page=4>; rel="next"`, "/api/v1/courses?page=4"},
+		{"cross origin host", `<https://evil.example.com/api/v1/courses?page=2>; rel="next"`, ""},
+		{"cross origin scheme", `<http://canvas.example.edu/api/v1/courses?page=2>; rel="next"`, ""},
+		{"protocol relative cross origin", `<//evil.example.com/api/v1/courses?page=2>; rel="next"`, ""},
+		{"malformed no angle brackets", `https://canvas.example.edu/api/v1/courses?page=2; rel="next"`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseNextLink(tc.hdr, base); got != tc.want {
+				t.Fatalf("parseNextLink(%q) = %q, want %q", tc.hdr, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCanvasGetAllPagination(t *testing.T) {
+	var hits int
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get("page") == "2" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":2}]`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"p1"`)
+		w.Header().Set("Link", `<`+srv.URL+`/api/v1/items?page=2>; rel="next"`)
+		_, _ = w.Write([]byte(`[{"id":1}]`))
+	}))
+	defer srv.Close()
+
+	s, _, _ := newTestServer(t, Config{CanvasBase: srv.URL})
+	s.integ().CanvasToken = "tok"
+	type item struct {
+		ID int `json:"id"`
+	}
+	got, err := canvasGetAll[item](s, t.Context(), "/api/v1/items?page=1", 5)
+	if err != nil {
+		t.Fatalf("canvasGetAll failed: %v", err)
+	}
+	if len(got) != 2 || got[0].ID != 1 || got[1].ID != 2 {
+		t.Fatalf("unexpected items: %+v", got)
+	}
+	if hits != 2 {
+		t.Fatalf("expected 2 requests, got %d", hits)
+	}
+}

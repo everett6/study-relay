@@ -4,6 +4,7 @@
 import { addDays, fmtDate } from "../core/time";
 import type { State } from "../core/types";
 
+// Note: syllabus, class_notes, classes, school, and teachers are intercepted by inspectKnowledge in engine.ts.
 export const MY_TOPICS = ["grades", "assignments", "exams", "events", "study_time", "worksheets", "inbox", "goals"] as const;
 export type MyTopic = typeof MY_TOPICS[number];
 

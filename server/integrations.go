@@ -336,6 +336,7 @@ func cleanCourse(name string) string {
 type canvasETagEntry struct {
 	etag string
 	body []byte
+	next string
 }
 
 var (
@@ -343,17 +344,60 @@ var (
 	canvasETags  = map[string]canvasETagEntry{}
 )
 
-func (s *Server) canvasGet(ctx context.Context, path string, out any) error {
+// parseNextLink extracts a same-origin relative path for rel="next" from an HTTP Link header.
+func parseNextLink(linkHeader, baseURL string) string {
+	if linkHeader == "" {
+		return ""
+	}
+	base, err := url.Parse(baseURL)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return ""
+	}
+	for _, part := range strings.Split(linkHeader, ",") {
+		segs := strings.Split(strings.TrimSpace(part), ";")
+		if len(segs) < 2 {
+			continue
+		}
+		isNext := false
+		for _, p := range segs[1:] {
+			if strings.EqualFold(strings.TrimSpace(p), `rel="next"`) {
+				isNext = true
+				break
+			}
+		}
+		if !isNext {
+			continue
+		}
+		raw := strings.TrimSpace(segs[0])
+		if !strings.HasPrefix(raw, "<") || !strings.HasSuffix(raw, ">") {
+			continue
+		}
+		u, err := url.Parse(raw[1 : len(raw)-1])
+		if err != nil {
+			continue
+		}
+		// Never follow a cross-origin next link (would leak Authorization: Bearer).
+		if (u.Scheme != "" && !strings.EqualFold(u.Scheme, base.Scheme)) ||
+			(u.Host != "" && !strings.EqualFold(u.Host, base.Host)) {
+			return ""
+		}
+		return u.RequestURI()
+	}
+	return ""
+}
+
+func (s *Server) canvasGetPage(ctx context.Context, path string, out any) (string, error) {
 	if s.integ().CanvasToken == "" {
-		return fmt.Errorf("no server-side Canvas token: set CANVAS_API_TOKEN in the relay's .env")
+		return "", fmt.Errorf("no server-side Canvas token: set CANVAS_API_TOKEN in the relay's .env")
 	}
-	if err := checkPostableURL(s.canvasBase()); err != nil {
-		return fmt.Errorf("CANVAS_BASE_URL: %w", err)
+	base := strings.TrimRight(s.canvasBase(), "/")
+	if err := checkPostableURL(base); err != nil {
+		return "", fmt.Errorf("CANVAS_BASE_URL: %w", err)
 	}
-	fullURL := strings.TrimRight(s.canvasBase(), "/") + path
+	fullURL := base + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.integ().CanvasToken)
 	canvasETagMu.Lock()
@@ -364,28 +408,52 @@ func (s *Server) canvasGet(ctx context.Context, path string, out any) error {
 	}
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("canvas unreachable")
+		return "", fmt.Errorf("canvas unreachable")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotModified && hasCached {
-		return json.Unmarshal(cached.body, out)
+		return cached.next, json.Unmarshal(cached.body, out)
 	}
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("canvas returned %d for %s", resp.StatusCode, strings.SplitN(path, "?", 2)[0])
+		return "", fmt.Errorf("canvas returned %d for %s", resp.StatusCode, strings.SplitN(path, "?", 2)[0])
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return err
+		return "", err
 	}
+	next := parseNextLink(resp.Header.Get("Link"), base)
 	if etag := resp.Header.Get("ETag"); etag != "" {
 		canvasETagMu.Lock()
 		if len(canvasETags) > 64 {
 			canvasETags = map[string]canvasETagEntry{}
 		}
-		canvasETags[fullURL] = canvasETagEntry{etag: etag, body: body}
+		canvasETags[fullURL] = canvasETagEntry{etag: etag, body: body, next: next}
 		canvasETagMu.Unlock()
 	}
-	return json.Unmarshal(body, out)
+	return next, json.Unmarshal(body, out)
+}
+
+func (s *Server) canvasGet(ctx context.Context, path string, out any) error {
+	_, err := s.canvasGetPage(ctx, path, out)
+	return err
+}
+
+func canvasGetAll[T any](s *Server, ctx context.Context, path string, maxPages int) ([]T, error) {
+	if maxPages <= 0 {
+		maxPages = 10
+	}
+	var all []T
+	cur := path
+	for page := 0; page < maxPages && cur != ""; page++ {
+		var chunk []T
+		next, err := s.canvasGetPage(ctx, cur, &chunk)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, chunk...)
+		cur = next
+	}
+	return all, nil
 }
 
 type canvasCourse struct {
@@ -506,7 +574,9 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 		}
 	}
 	if courses == nil {
-		if err := s.canvasGet(ctx, "/api/v1/courses?enrollment_state=active&include[]=total_scores&per_page=50", &courses); err != nil {
+		var err error
+		courses, err = canvasGetAll[canvasCourse](s, ctx, "/api/v1/courses?enrollment_state=active&include[]=total_scores&per_page=50", 5)
+		if err != nil {
 			return nil, err
 		}
 		canvasCoursesCacheMu.Lock()
@@ -551,7 +621,7 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 		}
 	case "assignments":
 		list, err := fetchCoursesParallel(pick, func(course canvasCourse) ([]map[string]any, error) {
-			var as []struct {
+			as, err := canvasGetAll[struct {
 				Name       string   `json:"name"`
 				Desc       string   `json:"description"`
 				Due        *string  `json:"due_at"`
@@ -567,8 +637,8 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 						Comment string `json:"comment"`
 					} `json:"submission_comments"`
 				} `json:"submission"`
-			}
-			if err := s.canvasGet(ctx, "/api/v1/courses/"+course.ID.String()+"/assignments?include[]=submission&include[]=submission_comments&order_by=due_at&per_page=100", &as); err != nil {
+			}](s, ctx, "/api/v1/courses/"+course.ID.String()+"/assignments?include[]=submission&include[]=submission_comments&order_by=due_at&per_page=100", 10)
+			if err != nil {
 				return nil, err
 			}
 			var items []map[string]any
@@ -636,15 +706,15 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 			params.Add("context_codes[]", "course_"+c.ID.String())
 		}
 		params.Set("start_date", s.now().AddDate(0, 0, -30).Format(dateLayout))
-		params.Set("per_page", "30")
-		var anns []struct {
+		params.Set("per_page", "100")
+		anns, err := canvasGetAll[struct {
 			Title   string `json:"title"`
 			Message string `json:"message"`
 			Posted  string `json:"posted_at"`
 			Context string `json:"context_code"`
 			URL     string `json:"html_url"`
-		}
-		if err := s.canvasGet(ctx, "/api/v1/announcements?"+params.Encode(), &anns); err != nil {
+		}](s, ctx, "/api/v1/announcements?"+params.Encode(), 5)
+		if err != nil {
 			return nil, err
 		}
 		names := map[string]string{}
@@ -661,14 +731,14 @@ func (s *Server) canvasExplore(ctx context.Context, a exploreArgs) (map[string]a
 		out["announcements"] = list
 	case "modules":
 		list, err := fetchCoursesParallel(pick, func(c canvasCourse) ([]map[string]any, error) {
-			var mods []struct {
+			mods, err := canvasGetAll[struct {
 				Name  string `json:"name"`
 				Items []struct {
 					Title string `json:"title"`
 					Type  string `json:"type"`
 				} `json:"items"`
-			}
-			if err := s.canvasGet(ctx, "/api/v1/courses/"+c.ID.String()+"/modules?include[]=items&per_page=50", &mods); err != nil {
+			}](s, ctx, "/api/v1/courses/"+c.ID.String()+"/modules?include[]=items&per_page=50", 5)
+			if err != nil {
 				return nil, err
 			}
 			var itemsOut []map[string]any
