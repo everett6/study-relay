@@ -1893,4 +1893,40 @@ describe("dom timer helpers", () => {
     expect(denied.response.ok).toBe(false);
     expect(denied.response.error).toContain("private windows");
   });
+
+  it("removes null/undefined keys and strips nested undefined fields in storageSet (Safari fix)", async () => {
+    const setCalls: Record<string, unknown>[] = [];
+    const removeCalls: (string | string[])[] = [];
+    const fakeApi = {
+      storage: {
+        local: {
+          set: async (items: Record<string, unknown>) => {
+            setCalls.push(items);
+          },
+          remove: async (keys: string | string[]) => {
+            removeCalls.push(keys);
+          },
+        },
+      },
+    } as unknown as ExtensionApi;
+
+    const { storageSet } = await import("../src/shared/browserApi");
+    await storageSet(
+      {
+        sf_active_session: null,
+        sf_last_blocked_domain: undefined,
+        sf_settings: { relayUrl: "https://example.com", extra: undefined },
+        sf_idle_state: "active",
+      },
+      fakeApi
+    );
+
+    expect(removeCalls).toEqual([["sf_active_session", "sf_last_blocked_domain"]]);
+    expect(setCalls).toEqual([
+      {
+        sf_settings: { relayUrl: "https://example.com" },
+        sf_idle_state: "active",
+      },
+    ]);
+  });
 });

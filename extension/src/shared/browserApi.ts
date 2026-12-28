@@ -191,7 +191,24 @@ export async function storageSet(
   api: ExtensionApi | null = getExtensionApi()
 ): Promise<void> {
   if (!api?.storage?.local?.set) return;
-  await api.storage.local.set(items);
+  const toSet: Record<string, unknown> = {};
+  const toRemove: string[] = [];
+  for (const [k, v] of Object.entries(items)) {
+    if (v === null || v === undefined) {
+      toRemove.push(k);
+    } else if (typeof v === "object") {
+      // Strip nested undefined fields / non-plain wrappers for Safari WebExtensions.
+      toSet[k] = JSON.parse(JSON.stringify(v));
+    } else {
+      toSet[k] = v;
+    }
+  }
+  if (toRemove.length && api.storage.local.remove) {
+    await api.storage.local.remove(toRemove);
+  }
+  if (Object.keys(toSet).length) {
+    await api.storage.local.set(toSet);
+  }
 }
 
 export async function storageRemove(
