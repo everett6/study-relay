@@ -1052,7 +1052,14 @@ export async function validateMutatingSender(
   if (!senderId) {
     return { ok: false, error: "Rejected message from unknown sender" };
   }
-  if (senderId && ownId && senderId !== ownId) {
+  // On Safari Web Extensions, sender.id and runtime.id can differ in format
+  // (e.g. bundle identifier vs UUID). On Firefox/Chrome, always require an
+  // exact sender.id match. On Safari, still require the sender URL to be
+  // strictly under this extension's own safari-web-extension:// origin.
+  const ownPage = isOwnExtensionPage(api, sender);
+  const isSafariOwnPage =
+    ownPage && typeof sender?.url === "string" && sender.url.startsWith("safari-web-extension:");
+  if (senderId && ownId && senderId !== ownId && !isSafariOwnPage) {
     return { ok: false, error: "Rejected message from unknown extension" };
   }
   // sender.id present but url not an own-extension page -> deny. This also
@@ -1060,7 +1067,7 @@ export async function validateMutatingSender(
   // check covers the host comparison too: it compares sender.url's host
   // against getURL("")'s host, NOT sender.id — in Firefox sender.id is the
   // gecko id while sender.url's host is the per-install UUID. Fail closed.
-  if (!isOwnExtensionPage(api, sender)) {
+  if (!ownPage) {
     return { ok: false, error: "Rejected message from unknown sender" };
   }
 
