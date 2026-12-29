@@ -452,15 +452,21 @@ export async function fetchPopupState(
 }
 
 export async function getActiveTabId(): Promise<number | undefined> {
-  try {
-    const api = getExtensionApi();
-    if (!api?.tabs?.query) return undefined;
-    const tabs = await api.tabs.query({ active: true, currentWindow: true });
-    const first = Array.isArray(tabs) ? tabs[0] : undefined;
-    return typeof first?.id === "number" ? first.id : undefined;
-  } catch {
-    return undefined;
+  const api = getExtensionApi();
+  if (!api?.tabs?.query) return undefined;
+  for (const query of [
+    { active: true, currentWindow: true },
+    { active: true, lastFocusedWindow: true },
+  ]) {
+    try {
+      const tabs = await api.tabs.query(query);
+      const first = Array.isArray(tabs) ? tabs[0] : undefined;
+      if (typeof first?.id === "number") return first.id;
+    } catch {
+      // Try next query shape (e.g., Safari popover window mismatch).
+    }
   }
+  return undefined;
 }
 
 async function openResolvedUrl(
@@ -506,18 +512,22 @@ export async function openSafeRelayUrl(
 }
 
 export async function openOptionsPage(): Promise<void> {
-  try {
-    const api = getExtensionApi();
-    if (api?.runtime?.openOptionsPage) {
+  const api = getExtensionApi();
+  if (api?.runtime?.openOptionsPage) {
+    try {
       await api.runtime.openOptionsPage();
       return;
+    } catch {
+      // Fall through to tabs.create below (e.g., Safari restrictions).
     }
-    if (api?.runtime?.getURL && api?.tabs?.create) {
+  }
+  if (api?.runtime?.getURL && api?.tabs?.create) {
+    try {
       await api.tabs.create({ url: api.runtime.getURL("options/options.html") });
       return;
+    } catch {
+      // Fall back to relative navigation when called in standalone preview.
     }
-  } catch {
-    // Fall back to relative navigation when called in standalone preview.
   }
   window.open("../options/options.html", "_blank", "noopener,noreferrer");
 }

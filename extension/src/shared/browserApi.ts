@@ -163,6 +163,13 @@ export function detectBrowser(api: ExtensionApi | null = getExtensionApi()): Bro
 }
 
 /**
+ * Return true when running inside a Safari Web Extension runtime.
+ */
+export function isSafari(api: ExtensionApi | null = getExtensionApi()): boolean {
+  return detectBrowser(api) === "safari";
+}
+
+/**
  * Send a typed message to the background worker using async/await.
  */
 export async function sendMessage<T = unknown>(msg: ExtMessage): Promise<T> {
@@ -264,6 +271,7 @@ export async function getActiveFocusedTab(
 ): Promise<ExtensionTab | null> {
   if (!api?.tabs?.query) return null;
   const requireFocused = options.requireFocused ?? true;
+  const safari = isSafari(api);
   let focusConfirmed = false;
   let focusedWindowId: number | undefined;
   if (api.windows?.getLastFocused) {
@@ -275,17 +283,18 @@ export async function getActiveFocusedTab(
       if (win && win.focused === true) {
         focusConfirmed = true;
         focusedWindowId = win.id;
-      } else if (requireFocused) {
+      } else if (requireFocused && !safari) {
         // Focus unconfirmed (focused===false or unknown shape): do NOT fall
         // through to a currentWindow query, which could return a tab from an
         // unfocused window and be mistaken for the user's active tab.
+        // Safari popovers/iOS can report focused!==true while still active.
         return null;
       }
     } catch {
-      if (requireFocused) return null;
-      // Non-focused callers may still fall back to tabs.query below.
+      if (requireFocused && !safari) return null;
+      // Non-focused callers (and Safari) may still fall back to tabs.query below.
     }
-  } else if (requireFocused) {
+  } else if (requireFocused && !safari) {
     // No way to confirm focus at all.
     return null;
   }
@@ -293,7 +302,7 @@ export async function getActiveFocusedTab(
     const tabs = await api.tabs.query({ active: true, lastFocusedWindow: true });
     if (Array.isArray(tabs) && tabs.length > 0) {
       const tab = tabs[0] ?? null;
-      if (!requireFocused) return tab;
+      if (!requireFocused || (safari && !focusConfirmed)) return tab;
       // requireFocused: only accept when focus was confirmed above and the
       // tab belongs to that window (when window ids are known).
       if (!focusConfirmed) return null;
@@ -307,7 +316,11 @@ export async function getActiveFocusedTab(
       }
       return tab;
     }
-    if (requireFocused) return null;
+  } catch {
+    // Fall through to currentWindow query below if lastFocusedWindow is unsupported.
+  }
+  if (requireFocused && !safari) return null;
+  try {
     const fallback = await api.tabs.query({ active: true, currentWindow: true });
     return Array.isArray(fallback) && fallback.length > 0 ? (fallback[0] ?? null) : null;
   } catch {

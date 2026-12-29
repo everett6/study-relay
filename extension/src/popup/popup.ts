@@ -703,6 +703,15 @@ function findActiveBypass(
 
 function buildThisSiteCard(state: PopupStateResponse): HTMLElement {
   const domain = state.activeTabDomain;
+  const isPrivate = Boolean(state.incognitoTab);
+  const siteTitle = isPrivate
+    ? "Private Window"
+    : domain ?? "Browser / Internal Page";
+  const emptySiteCopy = isPrivate
+    ? "Private browsing tabs are never tracked or stored."
+    : state.browser === "safari"
+      ? 'Internal pages aren\'t tracked. If this is a regular website, enable "Always Allow" in Safari → Settings → Extensions.'
+      : "Internal browser pages are never tracked or blocked.";
   const isRelay = isRelayHost(domain, state.settings.relayUrl);
   const inBlocklist = Boolean(
     domain && state.settings.customBlocklist.includes(domain)
@@ -722,7 +731,7 @@ function buildThisSiteCard(state: PopupStateResponse): HTMLElement {
       el(
         "span",
         { class: categoryBadgeClass(state.activeTabCategory) },
-        categoryLabel(state.activeTabCategory)
+        isPrivate ? "Private" : categoryLabel(state.activeTabCategory)
       )
     ),
     el(
@@ -732,9 +741,9 @@ function buildThisSiteCard(state: PopupStateResponse): HTMLElement {
         "span",
         {
           class: "site-domain",
-          title: domain ?? "Browser / Internal Page",
+          title: siteTitle,
         },
-        domain ?? "Browser / Internal Page"
+        siteTitle
       ),
       activeBypass
         ? el(
@@ -777,7 +786,7 @@ function buildThisSiteCard(state: PopupStateResponse): HTMLElement {
       : el(
           "p",
           { class: "small muted" },
-          "Internal browser pages are never tracked or blocked."
+          emptySiteCopy
         )
   );
 }

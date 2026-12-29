@@ -450,6 +450,21 @@ async function refreshState(forceForms = false): Promise<PopupStateResponse> {
   return fresh;
 }
 
+function assertActionOk(res: unknown, fallback: string): void {
+  if (
+    res &&
+    typeof res === "object" &&
+    "ok" in res &&
+    (res as { ok?: unknown }).ok === false
+  ) {
+    const msg =
+      "error" in res && typeof (res as { error?: unknown }).error === "string"
+        ? (res as { error: string }).error
+        : fallback;
+    throw new Error(msg);
+  }
+}
+
 async function handleSaveAndSync(ev: Event): Promise<void> {
   ev.preventDefault();
   hideNotice(relayFeedbackEl);
@@ -471,7 +486,7 @@ async function handleSaveAndSync(ev: Event): Promise<void> {
   saveSyncBtn.textContent = "Saving & Syncing…";
 
   try {
-    await sendExtMessage({
+    const saveRes = await sendExtMessage<unknown>({
       type: "UPDATE_SETTINGS",
       patch: {
         relayUrl: normalizedUrl,
@@ -479,6 +494,7 @@ async function handleSaveAndSync(ev: Event): Promise<void> {
         syncEnabled: syncEnabledInput.checked,
       },
     });
+    assertActionOk(saveRes, "Failed to save relay settings.");
     resetRelayDirtyTracking(normalizedUrl, relayTokenInput.value.trim());
     const syncRes = await sendExtMessage<{
       ok?: boolean;
@@ -602,7 +618,7 @@ async function handleSaveRules(ev: Event): Promise<void> {
   saveRulesBtn.textContent = "Saving…";
 
   try {
-    await sendExtMessage({
+    const saveRes = await sendExtMessage<unknown>({
       type: "UPDATE_SETTINGS",
       patch: {
         mode: defaultModeSelect.value as FocusMode,
@@ -613,6 +629,7 @@ async function handleSaveRules(ev: Event): Promise<void> {
         ignoredDomains: ignoredParsed.domains,
       },
     });
+    assertActionOk(saveRes, "Could not save focus rules.");
     await refreshState(true);
     showNotice(rulesFeedbackEl, "ok", "Focus Guard settings and domain lists saved.");
   } catch (err) {
@@ -665,7 +682,8 @@ async function handleClearLocalData(): Promise<void> {
   clearConfirmArmed = false;
   hideNotice(analyticsFeedbackEl);
   try {
-    await sendExtMessage({ type: "CLEAR_LOCAL_DATA" });
+    const clearRes = await sendExtMessage<unknown>({ type: "CLEAR_LOCAL_DATA" });
+    assertActionOk(clearRes, "Failed to clear local analytics.");
     await refreshState(false);
     showNotice(
       analyticsFeedbackEl,

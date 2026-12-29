@@ -26,6 +26,7 @@
   "permissions": [
     "storage",
     "tabs",
+    "activeTab",
     "alarms",
     "declarativeNetRequest"
   ],

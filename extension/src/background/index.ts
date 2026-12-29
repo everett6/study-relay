@@ -1010,13 +1010,32 @@ export function isOwnExtensionPage(
  */
 async function senderIsIncognito(
   api: ExtensionApi,
-  sender: ExtensionMessageSender | undefined
+  sender: ExtensionMessageSender | undefined,
+  tabId?: number
 ): Promise<boolean> {
   if (sender?.tab?.incognito) return true;
   if (!sender?.tab && isOwnExtensionUrl(api, sender?.url)) {
+    if (typeof tabId === "number" && api.tabs.get) {
+      try {
+        const targetTab = await api.tabs.get(tabId);
+        if (targetTab) return Boolean(targetTab.incognito);
+      } catch {
+        // Fall through to active focused tab lookup.
+      }
+    }
     try {
       const tab = await getActiveFocusedTab(api, { requireFocused: true });
-      return !tab || Boolean(tab.incognito);
+      if (tab) return Boolean(tab.incognito);
+      // On Safari, opening the toolbar popover can cause windows.getLastFocused()
+      // to report focused=false (or omit focused), making requireFocused return null.
+      // Fall back to requireFocused=false so normal Safari windows are not
+      // misclassified as private windows; real private windows/tabs still report
+      // incognito=true.
+      if (detectBrowser(api) === "safari") {
+        const fallbackTab = await getActiveFocusedTab(api, { requireFocused: false });
+        if (fallbackTab) return Boolean(fallbackTab.incognito);
+      }
+      return true;
     } catch {
       return true;
     }
@@ -1129,7 +1148,8 @@ async function handleMessage(
     if (!isOwnExtensionPage(api, sender)) {
       return { ok: false, error: "Rejected message from unknown sender" };
     }
-    fromIncognito = await senderIsIncognito(api, sender);
+    const tabId = msg.type === "GET_STATE" ? msg.tabId : undefined;
+    fromIncognito = await senderIsIncognito(api, sender, tabId);
   }
 
   if (msg.type === "GET_ACTIVE_TAB") {
