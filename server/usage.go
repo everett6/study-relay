@@ -46,9 +46,9 @@ type UsageTotal struct {
 	Cost             float64 `json:"cost"`
 }
 
-// smallPaidModel is true for the two paid models the app offers (they share request quirks).
+// smallPaidModel is true for the small paid models the app offers (they share request quirks).
 func smallPaidModel(model string) bool {
-	return strings.Contains(model, "claude-haiku-5") || strings.Contains(model, "gpt-6-luna")
+	return strings.Contains(model, "muse-ember") || strings.Contains(model, "claude-haiku-5") || strings.Contains(model, "gpt-6-luna")
 }
 
 // paymentRefused is a refusal because the account or key has no money for this model.

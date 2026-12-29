@@ -59,9 +59,10 @@ export const MODELS: ModelInfo[] = [
   { id: "Phi-3.5-mini-instruct-q4f16_1-MLC", label: "Phi-3.5 mini 3.8B", size: "≈2.4 GB", backend: "webllm", vram: 3670, group: "Bigger & smarter" },
   { id: "Qwen2.5-7B-Instruct-q4f16_1-MLC", label: "Qwen2.5 7B", size: "≈4.7 GB", backend: "webllm", vram: 5110, group: "Bigger & smarter", note: "needs a 6 GB+ GPU" },
   { id: "native", label: "Relay AI (your relay's default)", size: "no download", backend: "native", vram: 0, group: "Through your relay", note: "set it up in Settings → Connections" },
-  { id: "relay:auto", label: "Auto (Luna, Haiku, device fallback)", size: "paid", backend: "native", vram: 0, group: "Through your relay",
-    note: "Every chat goes to OpenRouter first: GPT-6 Luna for quick requests, Claude Haiku 5.5 for planning. Local rules/LFM3 are used only if the relay request fails.",
-    relayModel: "openai/gpt-6-luna", planModel: "anthropic/claude-haiku-5.5", deviceModel: "onnx-community/LFM3-1.7B-ONNX" },
+  { id: "relay:auto", label: "Auto (Muse Ember 1.1, device fallback)", size: "paid", backend: "native", vram: 0, group: "Through your relay",
+    note: "Every chat goes to OpenRouter first using Meta Muse Ember 1.1 ($0.07/$0.35 per 1M). Local rules/LFM3 are used only if the relay request fails.",
+    relayModel: "meta/muse-ember-1.1", planModel: "meta/muse-ember-1.1", deviceModel: "onnx-community/LFM3-1.7B-ONNX" },
+  { id: "relay:muse", label: "Meta Muse Ember 1.1", size: "paid", backend: "native", vram: 0, group: "Through your relay", note: "needs OpenRouter credit · $0.07/$0.35 per 1M", relayModel: "meta/muse-ember-1.1" },
   { id: "relay:haiku", label: "Claude Haiku 5.5", size: "paid", backend: "native", vram: 0, group: "Through your relay", note: "needs OpenRouter credit", relayModel: "anthropic/claude-haiku-5.5" },
   { id: "relay:luna", label: "GPT-6 Luna", size: "paid", backend: "native", vram: 0, group: "Through your relay", note: "needs OpenRouter credit", relayModel: "openai/gpt-6-luna" },
 ];
@@ -991,7 +992,7 @@ export class LLMClient {
     this.setDevice({ state: "loading", text: "On-device model: starting…" });
     const gpu = await checkWebGPU();
     if (generation !== this.loadGeneration) return;
-    if (!gpu.ok) return this.setDevice({ state: "unavailable", text: `On-device model off, Luna takes simple changes. ${gpu.text}` });
+    if (!gpu.ok) return this.setDevice({ state: "unavailable", text: `On-device model off, Muse Ember 1.1 takes simple changes. ${gpu.text}` });
     const info = MODELS.find((m) => m.id === id)!;
     const worker = workerEngine(info.backend, (p) => {
       if (generation === this.loadGeneration) this.setDevice({ state: "loading", text: `On-device model: ${p.text}` });
@@ -1007,7 +1008,7 @@ export class LLMClient {
       worker.terminate();
       if (generation !== this.loadGeneration) return;
       this.deviceWorker = null;
-      this.setDevice({ state: "unavailable", text: `On-device model couldn't load, Luna takes simple changes: ${String(e).slice(0, 120)}` });
+      this.setDevice({ state: "unavailable", text: `On-device model couldn't load, Muse Ember 1.1 takes simple changes: ${String(e).slice(0, 120)}` });
     }
   }
 
@@ -1220,7 +1221,7 @@ export class LLMClient {
       if (auto) {
         const used = (this.lastUsage as Usage | null)?.model ?? "";
         const name = MODELS.find((m) => m.relayModel && !m.planModel && used.startsWith(m.relayModel))?.label ?? used;
-        this.lastBy = `${name}${escalated ? " (Luna's answer didn't work)" : complex ? " (several requests at once)" : ""}`;
+        this.lastBy = `${name}${escalated ? " (previous answer didn't work)" : complex ? " (several requests at once)" : ""}`;
       }
       const j = res.value as { calls?: unknown; reply?: unknown } | null;
       const proposed = Array.isArray(j?.calls) ? j.calls.length : 0;

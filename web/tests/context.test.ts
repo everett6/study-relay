@@ -75,15 +75,16 @@ describe("saved goals", () => {
 });
 
 describe("paid relay models", () => {
-  it("offers Haiku, Luna, and both by task", () => {
+  it("offers Muse Ember 1.1, Haiku, Luna, and auto by task", () => {
     const by = Object.fromEntries(MODELS.filter((m) => m.relayModel).map((m) => [m.id, [m.relayModel, m.planModel]]));
     expect(by).toEqual({
-      "relay:auto": ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"],
+      "relay:auto": ["meta/muse-ember-1.1", "meta/muse-ember-1.1"],
+      "relay:muse": ["meta/muse-ember-1.1", undefined],
       "relay:haiku": ["anthropic/claude-haiku-5.5", undefined],
       "relay:luna": ["openai/gpt-6-luna", undefined],
     });
   });
-  it("sends planning to Haiku and quick changes to Luna, and records what was used", async () => {
+  it("sends planning and quick changes to Muse Ember 1.1, and records what was used", async () => {
     const sent: { model?: string; purpose?: string }[] = [];
     const real = globalThis.fetch;
     globalThis.fetch = (async (url: string, init?: RequestInit) => {
@@ -98,7 +99,7 @@ describe("paid relay models", () => {
       await llm.command("how am i doing on my goals?", full(), NOW);
       expect(llm.lastContext?.depth).toBe("long");
       await llm.command("what is on tonight?", full(), NOW);
-      expect(sent.map((b) => [b.model, b.purpose])).toEqual([["anthropic/claude-haiku-5.5", "plan"], ["openai/gpt-6-luna", "quick"]]);
+      expect(sent.map((b) => [b.model, b.purpose])).toEqual([["meta/muse-ember-1.1", "plan"], ["meta/muse-ember-1.1", "quick"]]);
       expect(llm.lastUsage?.prompt_tokens).toBe(4000);
     } finally { globalThis.fetch = real; }
   });

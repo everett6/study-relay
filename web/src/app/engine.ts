@@ -2677,18 +2677,29 @@ export class Engine {
         const date = typeof a.date === "string" ? a.date : null;
         // a clock time, or a name of the student's own, picks out one exact block (or event)
         const pronoun = /^\s*(it|that|this)\s*$/i.test(String(a.target));
-        const exact = this.lookUp(String(a.target), date, typeof a.at === "string" ? a.at : null, now)[0];
+        const matches = this.lookUp(String(a.target), date, typeof a.at === "string" ? a.at : null, now);
+        const exact = matches[0];
         if (exact && (pronoun || typeof a.at === "string" || exact.type === "event" || customTitle(exact.run[0], st.buckets) !== null || (!key && !task))) {
-          const gone = exact.type === "event" ? [exact.event] : exact.run;
+          // When removing by name on a date without a specific clock time or pronoun,
+          // remove every matching block run (e.g. "remove English 1A" removes all English blocks, not just [0]).
+          const blockMatches = (!pronoun && typeof a.at !== "string" && exact.type !== "event")
+            ? matches.filter((m): m is Extract<typeof m, { type: "block" }> => m.type === "block")
+            : [];
+          const useAllBlocks = blockMatches.length > 1 && (date !== null || (!key && !task));
+          const goneRuns = useAllBlocks ? blockMatches.map((m) => m.run) : (exact.type === "event" ? [] : [exact.run]);
+          const gone = exact.type === "event" ? [exact.event] : goneRuns.flat();
           const ids = new Set(gone.map((x) => x.id));
           this.store.update((s) => {
             if (exact.type === "event") s.events = s.events.filter((e) => !ids.has(e.id));
             else {
               s.blocks = s.blocks.filter((b) => !ids.has(b.id));
-              keepOff(s, exact.run, fmtDate(now));
+              for (const r of goneRuns) keepOff(s, r, fmtDate(now));
             }
             this.replanInto(s, now);
           });
+          if (useAllBlocks) {
+            return { tone: "ok", text: `Removed ${goneRuns.length} matching blocks for “${a.target}”${date ? ` on ${dayLabel(date)}` : ""}. The rest re-planned around them.` };
+          }
           return { tone: "ok", text: `Removed ${gone[0].title} at ${hm12(gone[0].start)} on ${dayLabel(gone[0].start.slice(0, 10))}. The rest re-planned around it.` };
         }
         if (!key && !task) return { tone: "warn", text: `I couldn't match “${a.target}” to anything on your calendar, so nothing was removed.` };

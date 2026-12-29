@@ -38,65 +38,66 @@ describe("auto mode", () => {
     const a = await auto(picks("question", {}));
     const r = await a.say("no studying after 8 tonight");
     expect(r.calls).toEqual([]);
-    expect(a.sent).toEqual(["openai/gpt-6-luna"]);
+    expect(a.sent).toEqual(["meta/muse-ember-1.1"]);
     expect(a.asked).toEqual([]);
   });
   it("passes on an assignment the rules can't find", async () => {
     const a = await auto(picks("question", {}));
     await a.say("im done w the bio study guide");
-    expect(a.sent).toEqual(["openai/gpt-6-luna"]);
+    expect(a.sent).toEqual(["meta/muse-ember-1.1"]);
   });
   it("does not let the on-device model intercept a change before OpenRouter", async () => {
     const a = await auto(picks("goal_days", { goal: "AIME", days: ["friday"] }));
     const r = await a.say("AIME is a fridays thing for me");
     expect(r.calls).toEqual([]);
     expect(a.asked).toEqual([]);
-    expect(a.sent).toEqual(["openai/gpt-6-luna"]);
+    expect(a.sent).toEqual(["meta/muse-ember-1.1"]);
   });
   it("uses the relay response instead of querying the on-device model", async () => {
     const a = await auto(picks("goal_days", { goal: "nonsense", days: [] }));
     await a.say("AIME is a fridays thing for me");
     expect(a.asked).toEqual([]);
-    expect(a.sent).toEqual(["openai/gpt-6-luna"]);
-    expect(a.client.lastBy).toBe("GPT-6 Luna");
+    expect(a.sent).toEqual(["meta/muse-ember-1.1"]);
+    expect(a.client.lastBy).toBe("Meta Muse Ember 1.1");
   });
   it("uses the on-device model only after OpenRouter fails", async () => {
     const a = await auto(picks("goal_days", { goal: "AIME", days: ["friday"] }), undefined, true);
     const r = await a.say("AIME is a fridays thing for me");
-    expect(a.sent).toEqual(["openai/gpt-6-luna"]);
+    expect(a.sent).toEqual(["meta/muse-ember-1.1"]);
     expect(a.asked.length).toBeGreaterThan(0);
     expect(r.calls).toEqual([{ tool: "set_goal_days", args: { bucket: "AIME", days: [5] } }]);
     expect(a.client.lastOnDevice).toBe(true);
     expect(a.client.lastError).toBe("relay unavailable");
   });
-  it("sends planning to Haiku and questions to Luna, skipping the device", async () => {
+  it("sends planning and questions to Muse Ember 1.1, skipping the device", async () => {
     const a = await auto(picks("clear_day", { day: "friday" }));
     await a.say("help me plan for AIME this semester");
-    expect(a.client.lastBy).toBe("Claude Haiku 5.5");
+    expect(a.client.lastBy).toBe("Meta Muse Ember 1.1");
     await a.say("when is my bio work due?");
-    expect(a.sent).toEqual(["anthropic/claude-haiku-5.5", "openai/gpt-6-luna"]);
+    expect(a.sent).toEqual(["meta/muse-ember-1.1", "meta/muse-ember-1.1"]);
     expect(a.asked).toEqual([]);
   });
   it("sends simple changes to the relay even when the device model is off", async () => {
     const a = await auto();
     await a.say("no studying after 8 tonight");
-    expect(a.sent).toEqual(["openai/gpt-6-luna"]);
+    expect(a.sent).toEqual(["meta/muse-ember-1.1"]);
     expect(a.client.device.state).toBe("off");
     await a.say("AIME is a fridays thing for me");
-    expect(a.sent).toEqual(["openai/gpt-6-luna", "openai/gpt-6-luna"]);
+    expect(a.sent).toEqual(["meta/muse-ember-1.1", "meta/muse-ember-1.1"]);
   });
-  it("gives Haiku one try when Luna's answer can't be used", async () => {
-    const a = await auto(undefined, (m) => (m.includes("luna") ? "I think the student wants" : JSON.stringify({ calls: [{ tool: "set_goal_days", args: { bucket: "AIME", days: [5] } }], reply: "" })));
+  it("retries Muse Ember 1.1 with plan depth when the first answer can't be used", async () => {
+    let calls = 0;
+    const a = await auto(undefined, () => (++calls <= 2 ? "I think the student wants" : JSON.stringify({ calls: [{ tool: "set_goal_days", args: { bucket: "AIME", days: [5] } }], reply: "" })));
     const r = await a.say("AIME is a fridays thing for me");
-    expect(a.sent).toEqual(["openai/gpt-6-luna", "openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]);
+    expect(a.sent).toEqual(["meta/muse-ember-1.1", "meta/muse-ember-1.1", "meta/muse-ember-1.1"]);
     expect(r.calls).toHaveLength(1);
-    expect(a.client.lastBy).toBe("Claude Haiku 5.5 (Luna's answer didn't work)");
+    expect(a.client.lastBy).toBe("Meta Muse Ember 1.1 (previous answer didn't work)");
   });
-  it("sends several requests at once to Haiku", async () => {
+  it("sends several requests at once to Muse Ember 1.1", async () => {
     const a = await auto();
     await a.say("AIME on fridays, more ACT this week, and push chess to sunday morning");
-    expect(a.sent).toEqual(["anthropic/claude-haiku-5.5"]);
-    expect(a.client.lastBy).toBe("Claude Haiku 5.5 (several requests at once)");
+    expect(a.sent).toEqual(["meta/muse-ember-1.1"]);
+    expect(a.client.lastBy).toBe("Meta Muse Ember 1.1 (several requests at once)");
   });
   it("spells out the answer's shape for runtimes without schema support", () => {
     const fields = ACTIONS.move.fields({ now: NOW, state: defaultState(), goals: ["AIME"], tasks: ["Bio: lab"] });
@@ -130,7 +131,7 @@ describe("auto mode memory", () => {
     expect(client.paidPausedUntil).toBeGreaterThan(Date.now());
     expect(client.lastNotice).toMatch(/Auto uses the free model until/);
     await client.command("help me plan for AIME this semester", defaultState(), NOW);
-    expect(sent).toEqual(["openai/gpt-6-luna", "openrouter/free"]);
+    expect(sent).toEqual(["meta/muse-ember-1.1", "openrouter/free"]);
     expect(client.lastNotice).toMatch(/tries them again after/);
   });
   it("does not distrust an on-device answer when the relay answered first", async () => {
@@ -141,7 +142,7 @@ describe("auto mode memory", () => {
     store.state = defaultState();
     const engine = new Engine(store, a.client, () => NOW);
     await engine.run("AIME is a fridays thing for me");
-    expect(a.sent).toEqual(["openai/gpt-6-luna"]);
+    expect(a.sent).toEqual(["meta/muse-ember-1.1"]);
     expect(a.client.lastOnDevice).toBe(false);
     a.client.resetDeviceTrust();
     expect(a.client.distrusted).toEqual([]);
