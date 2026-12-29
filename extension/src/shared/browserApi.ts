@@ -271,7 +271,6 @@ export async function getActiveFocusedTab(
 ): Promise<ExtensionTab | null> {
   if (!api?.tabs?.query) return null;
   const requireFocused = options.requireFocused ?? true;
-  const safari = isSafari(api);
   let focusConfirmed = false;
   let focusedWindowId: number | undefined;
   if (api.windows?.getLastFocused) {
@@ -283,18 +282,17 @@ export async function getActiveFocusedTab(
       if (win && win.focused === true) {
         focusConfirmed = true;
         focusedWindowId = win.id;
-      } else if (requireFocused && !safari) {
+      } else if (requireFocused) {
         // Focus unconfirmed (focused===false or unknown shape): do NOT fall
         // through to a currentWindow query, which could return a tab from an
         // unfocused window and be mistaken for the user's active tab.
-        // Safari popovers/iOS can report focused!==true while still active.
         return null;
       }
     } catch {
-      if (requireFocused && !safari) return null;
-      // Non-focused callers (and Safari) may still fall back to tabs.query below.
+      if (requireFocused) return null;
+      // Non-focused callers may still fall back to tabs.query below.
     }
-  } else if (requireFocused && !safari) {
+  } else if (requireFocused) {
     // No way to confirm focus at all.
     return null;
   }
@@ -302,7 +300,7 @@ export async function getActiveFocusedTab(
     const tabs = await api.tabs.query({ active: true, lastFocusedWindow: true });
     if (Array.isArray(tabs) && tabs.length > 0) {
       const tab = tabs[0] ?? null;
-      if (!requireFocused || (safari && !focusConfirmed)) return tab;
+      if (!requireFocused) return tab;
       // requireFocused: only accept when focus was confirmed above and the
       // tab belongs to that window (when window ids are known).
       if (!focusConfirmed) return null;
@@ -317,9 +315,9 @@ export async function getActiveFocusedTab(
       return tab;
     }
   } catch {
-    // Fall through to currentWindow query below if lastFocusedWindow is unsupported.
+    // Fall through to currentWindow query below for non-focused callers.
   }
-  if (requireFocused && !safari) return null;
+  if (requireFocused) return null;
   try {
     const fallback = await api.tabs.query({ active: true, currentWindow: true });
     return Array.isArray(fallback) && fallback.length > 0 ? (fallback[0] ?? null) : null;

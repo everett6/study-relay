@@ -987,18 +987,7 @@ export function isOwnExtensionPage(
   api: ExtensionApi,
   sender: ExtensionMessageSender | undefined
 ): boolean {
-  const url = sender?.url;
-  if (!url) return false;
-  let base: string;
-  try {
-    base = api.runtime.getURL("");
-  } catch {
-    return false;
-  }
-  if (base && url.startsWith(base)) return true;
-  // Fallback for runtimes whose getURL("") lacks a trailing slash etc.:
-  // scheme + host must still be exactly this extension.
-  return isOwnExtensionUrl(api, url);
+  return isOwnExtensionUrl(api, sender?.url);
 }
 
 /**
@@ -1010,30 +999,24 @@ export function isOwnExtensionPage(
  */
 async function senderIsIncognito(
   api: ExtensionApi,
-  sender: ExtensionMessageSender | undefined,
-  tabId?: number
+  sender: ExtensionMessageSender | undefined
 ): Promise<boolean> {
   if (sender?.tab?.incognito) return true;
   if (!sender?.tab && isOwnExtensionUrl(api, sender?.url)) {
-    if (typeof tabId === "number" && api.tabs.get) {
-      try {
-        const targetTab = await api.tabs.get(tabId);
-        if (targetTab) return Boolean(targetTab.incognito);
-      } catch {
-        // Fall through to active focused tab lookup.
-      }
-    }
     try {
       const tab = await getActiveFocusedTab(api, { requireFocused: true });
       if (tab) return Boolean(tab.incognito);
       // On Safari, opening the toolbar popover can cause windows.getLastFocused()
-      // to report focused=false (or omit focused), making requireFocused return null.
-      // Fall back to requireFocused=false so normal Safari windows are not
-      // misclassified as private windows; real private windows/tabs still report
-      // incognito=true.
-      if (detectBrowser(api) === "safari") {
-        const fallbackTab = await getActiveFocusedTab(api, { requireFocused: false });
-        if (fallbackTab) return Boolean(fallbackTab.incognito);
+      // to report focused !== true while still representing a normal window.
+      // Only relax requireFocused when getLastFocused() succeeds and explicitly
+      // confirms incognito === false; fail closed if it throws, is missing, or
+      // omits incognito.
+      if (detectBrowser(api) === "safari" && api.windows?.getLastFocused) {
+        const win = await api.windows.getLastFocused();
+        if (win && win.incognito === false) {
+          const fallbackTab = await getActiveFocusedTab(api, { requireFocused: false });
+          if (fallbackTab) return Boolean(fallbackTab.incognito);
+        }
       }
       return true;
     } catch {
@@ -1148,8 +1131,7 @@ async function handleMessage(
     if (!isOwnExtensionPage(api, sender)) {
       return { ok: false, error: "Rejected message from unknown sender" };
     }
-    const tabId = msg.type === "GET_STATE" ? msg.tabId : undefined;
-    fromIncognito = await senderIsIncognito(api, sender, tabId);
+    fromIncognito = await senderIsIncognito(api, sender);
   }
 
   if (msg.type === "GET_ACTIVE_TAB") {
