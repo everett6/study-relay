@@ -453,13 +453,45 @@ export function extractChatText(raw: unknown): string {
   return "";
 }
 
+export function isChineseClass(className = ""): boolean {
+  return /\b(chinese|mandarin|cantonese|ap chinese)\b|中文|汉语|漢語|华语|華語/i.test(className);
+}
+
+/** Detect an ISO-639-1 / BCP-47 language hint from a class name ("" = auto). */
+export function detectClassLanguage(className = ""): { whisper: string; speech: string } {
+  const c = className.trim();
+  if (!c) return { whisper: "", speech: "" };
+  if (isChineseClass(c)) return { whisper: "zh", speech: "zh-CN" };
+  if (/\b(spanish|español)\b/i.test(c)) return { whisper: "es", speech: "es-ES" };
+  if (/\b(french|français)\b/i.test(c)) return { whisper: "fr", speech: "fr-FR" };
+  if (/\b(japanese|nihongo)\b|日本語/i.test(c)) return { whisper: "ja", speech: "ja-JP" };
+  if (/\b(korean|hangul)\b|한국어/i.test(c)) return { whisper: "ko", speech: "ko-KR" };
+  return { whisper: "", speech: "" };
+}
+
 export function buildDistillPrompt(transcript: string, className = ""): string {
+  const chinese = isChineseClass(className);
+  const sections = chinese
+    ? [
+        "# Summary",
+        "## Vocabulary & Grammar",
+        "## Key Concepts",
+        "## Action Items / Homework",
+      ]
+    : [
+        "# Summary",
+        "## Key Concepts",
+        "## Action Items / Homework",
+      ];
   return [
     `Distill this${className ? ` ${className}` : ""} lecture transcript into study notes.`,
     "Reply in Markdown with exactly these sections:",
-    "# Summary",
-    "## Key Concepts",
-    "## Action Items / Homework",
+    ...sections,
+    ...(chinese
+      ? [
+          "Keep Chinese characters (汉字) verbatim — do not drop or translate them away. Under Vocabulary & Grammar, list each key word/phrase as `- 汉字 (pīnyīn) — English meaning`, and list grammar patterns with a short example sentence (with pinyin and English).",
+        ]
+      : []),
     "Under Action Items / Homework, list every assignment, reading, problem set, quiz or deadline mentioned as a Markdown bullet list. If a due date is mentioned, write it as (due YYYY-MM-DD). Do not invent work that is not in the transcript.",
     "",
     "Transcript:",
@@ -1846,7 +1878,12 @@ export class Dictation {
   private stoppedTimer: ReturnType<typeof setTimeout> | null = null;
   /** Bumped on every start/stop cycle; stale recognizer callbacks check it. */
   private generation = 0;
-  constructor(private onFinal: (t: string) => void, private onInterim: (t: string) => void, private onStop: (err?: string) => void) {}
+  constructor(
+    private onFinal: (t: string) => void,
+    private onInterim: (t: string) => void,
+    private onStop: (err?: string) => void,
+    private getLang: () => string = () => "",
+  ) {}
 
   private notifyStop(err?: string): void {
     if (this.stopNotified) return;
@@ -1872,7 +1909,7 @@ export class Dictation {
     this.on = true;
     const makeRec = (): Rec => {
       const rec = new Ctor();
-      rec.lang = navigator.language || "en-US";
+      rec.lang = this.getLang() || navigator.language || "en-US";
       rec.continuous = true;
       rec.interimResults = true;
       rec.onresult = (e) => {
@@ -2153,11 +2190,12 @@ async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 90_0
   }
 }
 
-export async function transcribeAudioBlob(b: Blob, prompt: string): Promise<string> {
+export async function transcribeAudioBlob(b: Blob, prompt: string, language = ""): Promise<string> {
   const fd = new FormData();
   const name = audioBlobFilename(b, "chunk");
   fd.append("file", b, name);
   fd.append("prompt", prompt);
+  if (language) fd.append("language", language);
   const t = typeof localStorage !== "undefined" ? localStorage.getItem("relay_token") : null;
   const r = await fetchWithTimeout("/api/class-notes/transcribe", { method: "POST", credentials: "same-origin", body: fd, headers: t ? { "X-Relay-Token": t } : {} });
   const j = await r.json().catch(() => ({})) as { text?: string; error?: string };
@@ -2266,8 +2304,12 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
     try { deps?.onNodesChanged?.(sessionNodes); } catch { /* persistence is best-effort here; Save also sends nodes */ }
     renderNodes();
   };
-  const whisperPrompt = () =>
-    buildWhisperPrompt({ nodes: nodesForClass(sessionNodes, cls.value.trim()), className: cls.value.trim(), transcript: text.value });
+  const whisperPrompt = () => {
+    const base = buildWhisperPrompt({ nodes: nodesForClass(sessionNodes, cls.value.trim()), className: cls.value.trim(), transcript: text.value });
+    if (!isChineseClass(cls.value.trim())) return base;
+    const hint = "中文/English mixed lecture; keep 汉字 in simplified Chinese and English in English.";
+    return base ? `${hint} ${base}`.slice(0, WHISPER_PROMPT_MAX) : hint;
+  };
   const learnFromText = (chunkText: string) => {
     if (!chunkText.trim()) return;
     sessionNodes = extractNodesFromText(chunkText, sessionNodes, cls.value.trim());
@@ -2426,7 +2468,11 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
         while (head.attempts < maxAttempts) {
           try {
             // Node-primed prompt (rebuilt per attempt, so retries benefit from fresher context).
-            const txt = await transcribeAudioBlob(head.blob, whisperPrompt());
+            // For Chinese classes, keep Whisper in auto-detect with the bilingual 中文/English prompt
+            // so English explanations aren't forced into Chinese script.
+            const classVal = cls.value.trim();
+            const whisperLang = isChineseClass(classVal) ? "" : detectClassLanguage(classVal).whisper;
+            const txt = await transcribeAudioBlob(head.blob, whisperPrompt(), whisperLang);
             if (sheetClosed) return;
             add(txt);
             learnFromText(txt);
@@ -2465,7 +2511,11 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       })
     : null;
   const dict: ChunkRecorder | Dictation = recorder ?? new Dictation(
-    add, (t) => { live.textContent = t ? `… ${t}` : ""; }, stopped);
+    add,
+    (t) => { live.textContent = t ? `… ${t}` : ""; },
+    stopped,
+    () => detectClassLanguage(cls.value.trim()).speech,
+  );
   chunkSelect.onchange = () => { recorder?.setChunkMs(normalizeChunkMs(chunkSelect.value)); };
 
   startBtn.onclick = async () => {

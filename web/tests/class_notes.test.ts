@@ -1186,7 +1186,7 @@ describe("class-notes sheet-close race guards (audit round 4)", () => {
     expect(src).toContain("new ChunkRecorder((b) => { if (sheetClosed) return; pending.push");
     // drain() checks before transcribing and again after the await, before add()/learnFromText().
     expect(src).toContain("while (pending.length) {\n        if (sheetClosed) return;");
-    expect(src).toContain("const txt = await transcribeAudioBlob(head.blob, whisperPrompt());\n            if (sheetClosed) return;");
+    expect(src).toContain("const txt = await transcribeAudioBlob(head.blob, whisperPrompt(), whisperLang);\n            if (sheetClosed) return;");
     // Save/finish handlers re-check after their awaits before touching DOM/localStorage.
     expect(src).toContain("saveBtn.onclick = async () => {\n    if (sheetClosed) return;");
     expect(src).toContain("if (sheetClosed) return;\n    saveBtn.disabled = true;");

@@ -2002,9 +2002,13 @@ func (s *Server) classNotesTranscribeHTTP(w http.ResponseWriter, r *http.Request
 	if rs := []rune(prompt); len(rs) > 400 {
 		prompt = string(rs[len(rs)-400:])
 	}
+	lang := strings.ToLower(strings.TrimSpace(r.FormValue("language")))
+	if lang != "" && !validWhisperLang(lang) {
+		lang = ""
+	}
 	var errs []string
 	for _, b := range backends {
-		text, secs, cost, err := s.transcribeWith(r.Context(), b, name, audio, prompt)
+		text, secs, cost, err := s.transcribeWith(r.Context(), b, name, audio, prompt, lang)
 		if err != nil {
 			errs = append(errs, b.name+": "+err.Error())
 			continue
@@ -2016,7 +2020,20 @@ func (s *Server) classNotesTranscribeHTTP(w http.ResponseWriter, r *http.Request
 	httpError(w, http.StatusBadGateway, "transcriber failed: "+strings.Join(errs, "; "))
 }
 
-func (s *Server) transcribeWith(ctx context.Context, b sttBackend, name string, audio []byte, prompt string) (string, float64, float64, error) {
+// validWhisperLang allows short ISO-639-1 codes like "zh", "en", "es", "fr", "ja", "ko".
+func validWhisperLang(s string) bool {
+	if len(s) < 2 || len(s) > 3 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 'a' || s[i] > 'z' {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) transcribeWith(ctx context.Context, b sttBackend, name string, audio []byte, prompt, lang string) (string, float64, float64, error) {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("model", b.model)
@@ -2024,6 +2041,9 @@ func (s *Server) transcribeWith(ctx context.Context, b sttBackend, name string, 
 		_ = mw.WriteField("response_format", "verbose_json")
 	}
 	_ = mw.WriteField("temperature", "0")
+	if lang != "" {
+		_ = mw.WriteField("language", lang)
+	}
 	if prompt != "" {
 		_ = mw.WriteField("prompt", prompt)
 	}
