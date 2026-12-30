@@ -383,7 +383,7 @@ function renderBridgeCard(
         {
           type: "button",
           class: `sg-hop ${roleCls}`,
-          title: `Explore "${hop}" in GraphRAG`,
+          title: `Explore "${hop}" on the map`,
           onclick: () => onSelectQuery(hop),
         },
         hop,
@@ -500,7 +500,7 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
   const searchInput = h("input", {
     type: "search",
     class: "sg-search-input",
-    placeholder: "Query GraphRAG (e.g. modular arithmetic, momentum, AIME, slow splits…)",
+    placeholder: "Search topics (e.g. modular arithmetic, momentum)",
     "aria-label": "Query Study Knowledge Graph",
   }) as HTMLInputElement;
   const clearBtn = h("button", { type: "button", class: "btn ghost sm", hidden: true, onclick: () => setQuery("") }, "Clear") as HTMLButtonElement;
@@ -1127,7 +1127,7 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     lastVisibleNodes = visibleNodes;
     lastVisibleEdges = filteredEdges;
 
-    queryMeta.textContent = `${res.tokensUsed} / 450 tokens · ${visibleNodes.length} node${visibleNodes.length === 1 ? "" : "s"} · ${filteredEdges.length} edge${filteredEdges.length === 1 ? "" : "s"}`;
+    queryMeta.textContent = `${visibleNodes.length} topic${visibleNodes.length === 1 ? "" : "s"} · ${filteredEdges.length} link${filteredEdges.length === 1 ? "" : "s"}`;
 
     renderSvgCanvas(canvasNodes, canvasEdges, anchorIds);
     renderInspector();
@@ -1206,7 +1206,7 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
     const linesBlock = h(
       "div",
       { class: "sg-subblock" },
-      h("h4", null, `GraphRAG context summary (${res.lines.length} line${res.lines.length === 1 ? "" : "s"})`),
+      h("h4", null, `Summary for the AI (${res.lines.length} line${res.lines.length === 1 ? "" : "s"})`),
       res.lines.length ? h("ul", { class: "sg-lines-list" }, res.lines.map(renderContextLine)) : h("p", { class: "muted small" }, "No summary lines generated for this query."),
     );
 
@@ -1387,7 +1387,7 @@ export function openStudyGraphSheet(deps: StudyGraphSheetDeps): void {
   const querySection = h(
     "section",
     { class: "sg-card sg-query-card" },
-    h("div", { class: "sg-section-head" }, h("h3", null, "Interactive Knowledge Graph Map & GraphRAG Explorer"), queryMeta),
+    h("div", { class: "sg-section-head" }, h("h3", null, "Map of your topics"), queryMeta),
     h("div", { class: "sg-search-row" }, searchInput, clearBtn),
     h("div", { class: "chips sg-topic-chips" }, chipButtons),
     clusterFilterRow,
