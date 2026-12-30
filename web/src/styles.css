@@ -888,6 +888,8 @@ body.dropping .ask { outline: 2px dashed var(--accent); outline-offset: 3px; }
   background: color-mix(in srgb, var(--accent) calc(55% + var(--v) * 45%), var(--danger) calc(var(--v) * 30%)); }
 .trow-main:has(.qpill) { gap: 8px; }
 .qpills { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+/* phones: the title gets its own line so the labels cannot squeeze it to "U…" */
+@media (max-width: 560px) { .trow-main { flex-wrap: wrap; row-gap: 4px; } .trow-main .trow-text { flex-basis: 100%; } .trow-text b { white-space: normal; } }
 .cw-bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); }
 .cw-bar input[type="range"] { flex: 1; min-width: 110px; accent-color: var(--teal); }
 .cw-pill { background: color-mix(in srgb, var(--teal) 16%, transparent); color: color-mix(in srgb, var(--teal) 80%, var(--ink)); }
@@ -1348,7 +1350,7 @@ small.late, .late { color: var(--danger); font-weight: 700; }
   .dock { bottom: calc(10px + env(safe-area-inset-bottom)); width: calc(100% - 24px); }
   .ask-prompts { gap: 6px; padding-bottom: 6px; }
   .ask-prompt { min-height: 34px; padding: 5px 10px; font-size: 0.74rem; }
-  #toasts { top: auto; bottom: max(76px, calc(64px + env(safe-area-inset-bottom))); right: 12px; left: auto; transform: none; width: min(380px, calc(100% - 24px)); }
+  #toasts { top: max(12px, env(safe-area-inset-top)); bottom: auto; right: 12px; left: auto; transform: none; width: min(380px, calc(100% - 24px)); }
   .status { flex-wrap: wrap; } .status .mood { width: 100%; justify-content: space-between; }
   .timeline::before { left: 56px; } .timeline { --tcol: 48px; --tgap: 16px; }
   .blk b { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
