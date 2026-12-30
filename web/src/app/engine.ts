@@ -17,7 +17,7 @@ import { resolveWork, schedulePieces, type WorkItem, type WorkPlan } from "./pla
 import { parseWorkList } from "../ai/heuristics";
 import { betterTry, canTry, failed, inventedTimes, previewOf } from "./turn";
 import { undoInto } from "../core/undo";
-import { applyTimeEdit, checkRange, clearLegacyDayClearedEvents, describeWork, findAutoSlot, findOnCalendar, hmAdd, LATE_START, minutesOf, realDate, shiftPlan, spanOf, type Found } from "./blocks";
+import { applyTimeEdit, checkRange, clearLegacyDayClearedEvents, describeWork, findAutoSlot, findOnCalendar, GENERIC, hmAdd, LATE_START, minutesOf, realDate, shiftPlan, spanOf, type Found } from "./blocks";
 
 export const SLASH_HELP = "Commands:\n" +
   "/calendar <work> [day] [morning|afternoon|evening] — puts each piece of work on your calendar at good times, e.g. “/calendar english hw, physics worksheet, AIME friday”\n" +
@@ -2685,7 +2685,11 @@ export class Engine {
           const blockMatches = (!pronoun && typeof a.at !== "string" && exact.type !== "event")
             ? matches.filter((m): m is Extract<typeof m, { type: "block" }> => m.type === "block")
             : [];
-          const useAllBlocks = blockMatches.length > 1 && (date !== null || (!key && !task));
+          const several = blockMatches.length > 1 && (date !== null || (!key && !task));
+          // "the block" or "study" names nothing: only an explicit "all"/"blocks" may remove several
+          if (several && GENERIC.test(String(a.target).toLowerCase().trim()) && !/\b(all|both|every|everything|blocks|sessions)\b/i.test(original))
+            return { tone: "warn", text: `Which one? ${blockMatches.slice(0, 4).map((m) => `${m.run[0].title} at ${hm12(m.run[0].start)}`).join("; ")}. Nothing was removed; say the name or time, or “remove all blocks”.` };
+          const useAllBlocks = several;
           const goneRuns = useAllBlocks ? blockMatches.map((m) => m.run) : (exact.type === "event" ? [] : [exact.run]);
           const gone = exact.type === "event" ? [exact.event] : goneRuns.flat();
           const ids = new Set(gone.map((x) => x.id));

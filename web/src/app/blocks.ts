@@ -78,7 +78,7 @@ const cap = (s: string) => s.replace(/^\w/, (c) => c.toUpperCase());
 
 export type Found = { type: "block"; run: Block[] } | { type: "event"; event: CalEvent };
 
-const GENERIC = /^(it|that|this|the|my|next|current|one|study|block|blocks|session|thing|time|slot|calendar|\s)*$/;
+export const GENERIC = /^(it|that|this|the|my|next|current|one|study|block|blocks|session|thing|time|slot|calendar|\s)*$/;
 const words = (s: string) => (s.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length > 1 && !/^(my|the|an?|block|blocks|session|event|on|at|in|for|of|to)$/.test(w));
 
 /** Blocks back to back on the same subject (only breaks between) starting at `first`. */

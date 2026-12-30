@@ -2296,8 +2296,8 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
         n.detail ? h("span", { class: "muted" }, ` — ${n.detail}`) : null,
         (n.seen_count ?? 1) > 1 ? h("span", { class: "muted small" }, ` ×${n.seen_count}`) : null)));
     nodesMeta.textContent = sessionNodes.length
-      ? `${sessionNodes.length} concept node${sessionNodes.length > 1 ? "s" : ""} tracking this class — they prime transcription and save with the notes.`
-      : "No concept nodes yet — they build automatically as the lecture is transcribed.";
+      ? `${sessionNodes.length} topic${sessionNodes.length > 1 ? "s" : ""} saved for this class. They help the transcript get the words right.`
+      : "No topics yet — they build automatically as the lecture is transcribed.";
   };
   const persistNodes = () => {
     try { if (typeof localStorage !== "undefined") localStorage.setItem(NODES_DRAFT, JSON.stringify(sessionNodes)); } catch { /* quota */ }
@@ -2946,13 +2946,13 @@ export async function openClassNotes(classes: string[], deps?: ClassNotesDeps): 
       timerEl, meter),
     text, live,
     h("div", { class: "stack tight class-notes-nodes" },
-      h("h3", null, "Concept nodes"),
+      h("h3", null, "Topics from this class"),
       nodesMeta, nodesList),
     h("div", { class: "row wrap end class-notes-actions" }, uploadLabel, distillBtn, addHwBtn, saveBtn),
     h("div", { class: "row wrap end class-notes-finish-actions" },
       h("label", { class: "class-notes-auto-send-label" }, autoSendBox, " Auto-summarize & send to cloud after each class"),
       finishBtn, retryBtn, discardBtn),
-    h("label", { class: "class-notes-model-label" }, "Distillation model ", modelSelect),
+    h("label", { class: "class-notes-model-label" }, "Summary model ", modelSelect),
     distilled,
     h("div", { class: "stack tight class-notes-drive" },
       h("h3", null, "Google Drive"),

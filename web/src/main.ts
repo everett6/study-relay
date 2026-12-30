@@ -2521,7 +2521,7 @@ function ClassworkMatrix(evals: ClassworkEval[]) {
   const pct = Math.round(classworkThreshold * 100);
   const above = evals.filter((e) => e.prob >= classworkThreshold);
   const confirmedCW = evals.filter((e) => e.task.work_mode === "classwork").length;
-  const pctLabel = h("b", null, `Probability cutoff: ≥${pct}%`);
+  const pctLabel = h("b", null, `Count as classwork from ≥${pct}%`);
   const aboveLabel = h("span", { class: "muted small" },
     `${above.length} of ${evals.length} above cutoff · ${confirmedCW} confirmed classwork`);
   const slider = h("input", {
@@ -2530,7 +2530,7 @@ function ClassworkMatrix(evals: ClassworkEval[]) {
     // live label updates while dragging: a full render() is skipped while the slider keeps focus
     oninput: (e: Event) => {
       classworkThreshold = Number((e.target as HTMLInputElement).value) / 100;
-      pctLabel.textContent = `Probability cutoff: ≥${Math.round(classworkThreshold * 100)}%`;
+      pctLabel.textContent = `Count as classwork from ≥${Math.round(classworkThreshold * 100)}%`;
       aboveLabel.textContent = `${evals.filter((x) => x.prob >= classworkThreshold).length} of ${evals.length} above cutoff · ${confirmedCW} confirmed classwork`;
     },
     onchange: () => render(),
@@ -2564,9 +2564,9 @@ function ClassworkMatrix(evals: ClassworkEval[]) {
             const res = engine.applyClassworkThreshold(classworkThreshold, false);
             editToast(`Marked ${res.classwork} task${res.classwork === 1 ? "" : "s"} ≥${pct}% as classwork.`);
           },
-        }, `Mark ≥${pct}% CW`))),
+        }, `Mark ≥${pct}% as classwork`))),
     h("div", { class: "matrix-axes" },
-      h("span", { class: "axis-y" }, "Classwork P ↑"),
+      h("span", { class: "axis-y" }, "Chance it's classwork ↑"),
       h("div", { class: "matrix-grid cw-grid" }, ...CW_QUAD_ORDER.map((q) => {
         const list = evals.filter((e) => e.quad === q);
         return h("div", { class: `quad cw-${q}` },
@@ -2734,7 +2734,7 @@ function Tasks(s: State) {
         btn("btn ghost sm", openStudyGraph, svg(ICON.spark), "Study Graph"),
         btn("btn ghost sm", () => openAddTask(), svg(ICON.plus), "Add"))),
     staleSync && open.some((t) => t.source === "canvas") ? h("section", { class: "card risk", style: "--i:0" },
-      h("b", null, "Canvas sync is stale: "),
+      h("b", null, canvasTokenBad ? "Canvas token expired or rejected: " : "Canvas sync is stale: "),
       h("span", null, lastSync ? `last synced ${ago(lastSync)}. ` : "not synced recently. "),
       h("button", { class: "link", onclick: () => void doCanvasSync() }, "Sync now")) : null,
     AttentionCard(s),
@@ -2937,6 +2937,7 @@ async function refreshGrades(force = false) {
 }
 
 let canvasSyncing = false;
+let canvasTokenBad = false;
 /** quiet: the 2-minute auto sync, which only speaks up when something new arrives. */
 async function doCanvasSync(btn?: HTMLButtonElement, quiet = false) {
   if (canvasSyncing) return;
@@ -2950,7 +2951,7 @@ async function doCanvasSync(btn?: HTMLButtonElement, quiet = false) {
     let fetchedCourses: string[] | undefined;
     let flagNote = "";
     try {
-      const r = await syncCanvas(proxyFetcher(), t); incoming = r.tasks; submitted = r.submitted; fetchedCourses = r.fetchedCourses; engine.updateGrades(r.grades, t);
+      const r = await syncCanvas(proxyFetcher(), t); canvasTokenBad = false; incoming = r.tasks; submitted = r.submitted; fetchedCourses = r.fetchedCourses; engine.updateGrades(r.grades, t);
       const courseContexts = (r as { courseContexts?: State["course_contexts"] }).courseContexts;
       if (courseContexts?.length) {
         // Merge by course: a per-course 403 must not wipe a good syllabus already saved.
@@ -2977,6 +2978,11 @@ async function doCanvasSync(btn?: HTMLButtonElement, quiet = false) {
       if (r.flags) { const f = engine.updateFlags(r.flags, t); if (f.added) flagNote = ` Found ${f.added} zero/missing item${f.added > 1 ? "s" : ""}${f.planned ? `, planned make-up time for ${f.planned}` : ""}.`; }
     }
     catch (e) {
+      if (/rejected the token/.test((e as Error).message)) {
+        // said once even by the quiet auto sync: nothing updates until the student replaces the token
+        if (!canvasTokenBad) toast("Canvas no longer accepts your token. Make a new one in Canvas (Account → Settings → New access token) and save it in Settings → Connections.", "warn");
+        canvasTokenBad = true;
+      }
       if (!ics) throw e;
       incoming = await syncICS(proxyFetcher(), ics, t);
       // Avoid duplicate ics-* tasks when Canvas API tasks for the same title/course already exist.
@@ -4499,7 +4505,7 @@ function buildProtectedSection() {
         ? [{ label: "After-school break", detail: `${cr.after_school_min} min${cr.commute_min ? ` + ${cr.commute_min} min commute` : ""}`, kind: "recommendation" }]
         : []),
       ...(cr.dinner_min > 0
-        ? [{ label: "Dinner", detail: `${clockLabel(cr.dinner_start)} (${cr.dinner_min} min daily, overridable)`, kind: "recommendation" }]
+        ? [{ label: "Dinner", detail: `${clockLabel(cr.dinner_start)} (${cr.dinner_min} min daily, only you can move it)`, kind: "recommendation" }]
         : []),
       { label: "Sleep cutoff", detail: `${clockLabel(cr.sleep_cutoff)} daily`, kind: "rule" },
       ...upcoming.map((ev) => {
@@ -4666,7 +4672,7 @@ function openSettings() {
       h("button", { type: "button", class: "btn", onclick: () => { close(); openGoals(); } }, "Your goals and what the AI sees…"),
       h("button", { type: "button", class: "btn", onclick: () => { close(); openStudyGraph(); } }, svg(ICON.spark), "Study Graph")),
     linkedAccountsSection({ apiFn: api }),
-    h("h3", null, "Mom's account (legacy)"),
+    h("h3", null, "Parent view"),
     parentLinkSection(),
     h("h3", null, "Connections"),
     h("div", { class: "row wrap" },
@@ -4706,7 +4712,7 @@ function openSettings() {
           openLoginSheet();
         }, "Sign out"),
         h("button", { type: "button", class: "btn ghost sm danger", onclick: async () => {
-          if (!(await confirmSheet("Reset all data?", "Clears all tasks, blocks, sessions and AI usage to start fresh. The activity log and the daily backups (7 days) stay on the relay.", "Reset everything"))) return;
+          if (!(await confirmSheet("Reset all data?", "Clears all tasks, blocks, sessions, AI usage and the activity log, and turns off parent and family links. Daily backups (7 days) stay on the relay.", "Reset everything"))) return;
           try {
             await api("/api/account/reset", {});
             location.reload();

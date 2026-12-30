@@ -226,3 +226,19 @@ describe("words", () => {
     expect(p("move aime tonight to 8")![0].args).toMatchObject({ start: "20:00", date: THU });
   });
 });
+
+describe("removing by vague words", () => {
+  it("asks instead of clearing the day, unless told all", async () => {
+    const { store, engine } = make();
+    const day = store.state.blocks.filter((b) => b.status === "planned").map((b) => b.date).sort().at(-1)!;
+    const count = () => store.state.blocks.filter((b) => b.date === day && b.status === "planned").length;
+    const before = count();
+    const r = await engine.apply({ tool: "remove_block", args: { target: "the block", date: day } }, "remove the block", NOW);
+    expect(r.text).toContain("Which one?");
+    expect(count()).toBe(before);
+    const ids = store.state.blocks.filter((b) => b.date === day && b.status === "planned").map((b) => b.id);
+    const all = await engine.apply({ tool: "remove_block", args: { target: "study", date: day } }, "remove all study blocks", NOW);
+    expect(all.text).toContain("Removed");
+    expect(store.state.blocks.filter((b) => ids.includes(b.id))).toEqual([]); // the re-plan may add new ones
+  });
+});
