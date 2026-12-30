@@ -15,6 +15,9 @@ import { isQuestion, isSmallModel, shapeHint, smallPlan } from "./smallModel";
 import { aheadLines, browserFocusLines, BUDGETS, classNotesLines, DAY_NAMES, decisionLines, estimateTokens, openTasks, patternLines, fitContext, fitHistory, goalLines, isPlanningRequest, progressDigest, schoolClassLines, studyGraphLines, trendLines, vectorScore, type Depth, type Fitted, type Section } from "./context";
 import { BREAKDOWN_SCHEMA, checkSteps, templateSteps, type WorkStep } from "./breakdown";
 import { heuristicEstimate, intendedTools, workSignals, matchTasks, ruleParse, TOOL_SPECS, validateCalls, splitClauses, type Estimate, type ToolCall, type ToolName } from "./heuristics";
+import { buildStrictTools, stripNullArgs } from "./toolSchemas";
+
+const isMuseModel = (id: string | undefined): boolean => (id ?? "").toLowerCase().includes("muse-ember");
 
 /** Last 16 usable chat turns, each clipped — the shape every history restore path converges on. */
 const pruneHistory = (msgs: unknown[]): AIMemoryMessage[] => (msgs as AIMemoryMessage[])
@@ -84,7 +87,12 @@ export interface DeviceStatus { state: "off" | "loading" | "ready" | "unavailabl
 /** Token budget for prompts; also sizes the WebLLM KV cache. */
 export const CONTEXT_TOKENS = 2048;
 
-type Engine = { chat(request: Record<string, unknown>): Promise<string> };
+type RawToolCall = { id?: string; type?: string; function?: { name?: string; arguments?: string } };
+type RawChatResult = { content: string; reasoning: string; tool_calls?: RawToolCall[]; model?: string };
+type Engine = {
+  chat(request: Record<string, unknown>): Promise<string>;
+  chatRaw?(request: Record<string, unknown>): Promise<RawChatResult>;
+};
 
 /** "Thu 2026-11-19 (today), Fri 2026-11-20, …" so the model never has to do date math. */
 export function weekLine(now: Date): string {
@@ -350,70 +358,74 @@ export function contextSections(state: State, text: string, now: Date, planning:
   const ends = Object.entries(state.rules.school_end_by_day ?? {}).map(([d, t]) => `${DAY_NAMES[+d]} ${t}`).join(", ");
   const goalDays = Object.entries(state.rules.goal_days ?? {}).map(([k, ds]) => `${k} ${ds.map((d) => DAY_NAMES[d]).join("/")}`).join("; ");
   const offDays = (state.rules.no_school_dates ?? []).filter((d) => d >= fmtDate(now)).join(", ");
-  const rulesSummary = `${offDays ? `no school on ${offDays}; ` : ""}school ${state.rules.school_days.map((d) => DAY_NAMES[d]).join("/")} ${state.rules.school_start}-${state.rules.school_end}${ends ? ` (out ${ends})` : ""}, ` +
-    `${state.rules.block_min}m blocks, ${state.rules.break_min}m breaks, dinner ${state.rules.dinner_start} (${state.rules.dinner_min}m), sleep ${state.rules.sleep_cutoff}` +
-    `${state.rules.rest_days?.length ? `, rest days ${state.rules.rest_days.map((d) => DAY_NAMES[d]).join("/")}` : ""}${goalDays ? `, goal days: ${goalDays}` : ""}`;
-  const goals = goalLines(state, planning ? 12 : 6, now);
-  const decisions = decisionLines(state, planning ? 8 : 4);
+  const rulesSummary = [
+    offDays ? `No school: ${offDays}` : "",
+    `School days: ${state.rules.school_days.map((d) => DAY_NAMES[d]).join("/")} (${state.rules.school_start}-${state.rules.school_end}${ends ? `; early/late out: ${ends}` : ""})`,
+    `Study blocks: ${state.rules.block_min}m work, ${state.rules.break_min}m break`,
+    `Dinner: ${state.rules.dinner_start} (${state.rules.dinner_min}m) · Sleep cutoff: ${state.rules.sleep_cutoff}`,
+    state.rules.rest_days?.length ? `Rest days: ${state.rules.rest_days.map((d) => DAY_NAMES[d]).join("/")}` : "",
+    goalDays ? `Goal days: ${goalDays}` : "",
+  ].filter(Boolean).join("\n- ");
+  const goals = goalLines(state, planning ? 16 : 8, now);
+  const decisions = decisionLines(state, planning ? 10 : 5);
   const patterns = patternLines(state, now);
   const trend = planning ? trendLines(state, now) : "";
   const bf = browserFocusLines(state, now);
-  const sg = studyGraphLines(state, text, now, planning ? 280 : 180);
-  const tasks = (n: number) => `Open tasks:\n${relevantTasks(state, text, now, n) || "(none)"}`;
-  const plan = (full?: Set<string>) => `Plan (same next 7 days shown in the Week calendar; [study left, open = free study time still unused and exactly when]):\n${planLines(state, now, 7, full)}`;
+  const sg = studyGraphLines(state, text, now, planning ? 420 : 260);
+  const tasks = (n: number) => `### Open tasks:\n${relevantTasks(state, text, now, n) || "(none)"}`;
+  const plan = (full?: Set<string>) => `### Plan (next 7 days; [study left, open = unused free gaps]):\n${planLines(state, now, 7, full)}`;
   // when space is short: today, tomorrow and the days this message is about stay in full
   const about = new Set([0, 1].map((i) => fmtDate(addDays(now, i))));
   for (let i = 2; i < 7; i++) {
     const d = addDays(now, i);
     if (text.includes(fmtDate(d)) || new RegExp(`\\b${dayName(d)}(day|s|nesday|r|rs|rsday|urday)?s?\\b`, "i").test(text)) about.add(fmtDate(d));
   }
-  const milestones = (n: number) => { const m = longRangeMilestones(state, now, n); return m ? `Saved long-range milestones:\n${m}` : ""; };
-  const ahead = (n: number) => { const a = planning ? aheadLines(state, now, n) : ""; return a ? `Further ahead (after this week):\n${a}` : ""; };
+  const milestones = (n: number) => { const m = longRangeMilestones(state, now, n); return m ? `### Saved long-range milestones:\n${m}` : ""; };
+  const ahead = (n: number) => { const a = planning ? aheadLines(state, now, n) : ""; return a ? `### Further ahead (after this week):\n${a}` : ""; };
   const open = (state.flags ?? []).filter((f) => f.status !== "dismissed" && !/\bpiano\b/i.test(`${f.course} ${f.title}`));
   const inbox = (state.inbox ?? []).filter((x) => x.status === "new");
   const drafts = (state.drafts ?? []).filter((d) => d.status === "draft");
-  const schoolClasses = schoolClassLines(state, now, planning ? 10 : 6, text);
-  const classNotes = classNotesLines(state, now, planning ? 6 : 4, text);
+  const schoolClasses = schoolClassLines(state, now, planning ? 12 : 8, text);
+  const classNotes = classNotesLines(state, now, planning ? 8 : 5, text);
   const schoolShort = () => {
     const s = schoolClassLines(state, now, 4, text);
-    return s ? `School, classes & syllabus:\n${s}` : "";
+    return s ? `### School, classes & syllabus:\n${s}` : "";
   };
   const notesShort = () => {
     const s = classNotesLines(state, now, 3, text);
-    return s ? `Recent class notes & learned concepts:\n${s}` : "";
+    return s ? `### Recent class notes & learned concepts:\n${s}` : "";
   };
   return [
-    { name: "Date, rules and weekly hours", keep: 99, text: `Now: ${now.toLocaleDateString("en-US", { weekday: "short" })} ${fmtDate(now)} ${now.toTimeString().slice(0, 5)}\n` +
-      `Dates: ${weekLine(now)}\nRules: ${rulesSummary}${bucketSummary ? `\nBuckets: ${bucketSummary}` : ""}` },
+    { name: "Date, rules and weekly hours", keep: 99, text: `### Current Time & Rules\n- Now: ${now.toLocaleDateString("en-US", { weekday: "short" })} ${fmtDate(now)} ${now.toTimeString().slice(0, 5)}\n- Dates: ${weekLine(now)}\n- ${rulesSummary}${bucketSummary ? `\n- Weekly buckets (logged/target): ${bucketSummary}` : ""}` },
     { name: "What you've learned", keep: 98, text: memoryText(state.ai_notes, now) },
     { name: "School, classes & syllabus", keep: planning ? 9.5 : 9.4,
-      text: schoolClasses ? `School, classes & syllabus (bell schedule, teachers, periods, current units/modules):\n${schoolClasses}` : "",
+      text: schoolClasses ? `### School, classes & syllabus (bell schedule, teachers, periods, current units/modules):\n${schoolClasses}` : "",
       short: schoolShort },
     { name: "Recent class notes & learned concepts", keep: planning ? 9.2 : 9.1,
-      text: classNotes ? `Recent class notes & learned concepts (what we covered in each class):\n${classNotes}` : "",
+      text: classNotes ? `### Recent class notes & learned concepts (what was covered in each class):\n${classNotes}` : "",
       short: notesShort },
-    { name: "Your goals", keep: 97, text: goals ? `Student's goals and preferences (work toward these):\n${goals}` : "" },
+    { name: "Your goals", keep: 97, text: goals ? `### Student's goals and preferences:\n${goals}` : "" },
     { name: "Today so far", keep: 8.9, text: todaySoFar(state, now) },
     { name: "Next 7 days", keep: 8, text: plan(), short: () => plan(about) },
-    { name: "Open assignments", keep: 9, text: tasks(planning ? 16 : 6), short: () => tasks(4) },
-    { name: "Milestones", keep: planning ? 7 : 4, text: milestones(planning ? 10 : 4), short: () => milestones(3) },
-    { name: "Further ahead", keep: 6, text: ahead(12), short: () => ahead(6) },
-    { name: "Decisions you made", keep: planning ? 8.5 : 6, text: decisions ? `Lasting changes the student asked for (keep respecting these unless they change their mind):\n${decisions}` : "",
-      short: () => `Lasting changes the student asked for:\n${decisionLines(state, 4)}` },
-    { name: "Last 4 weeks", keep: 5, text: planning ? `Last 4 weeks:\n${progressDigest(state, now)}` : "" },
-    { name: "How you work", keep: 4.9, text: patterns ? `From the student's own sessions (use for suggestions and lengths):\n${patterns}` : "" },
-    { name: "12-week trend", keep: 4.8, text: trend ? `Hours logged per week, last 12 weeks (oldest first):\n${trend}` : "" },
-    { name: "Browser focus & habits", keep: 4.7, text: bf ? `Browser focus & website usage (last 7 days; use to spot distraction triggers and coach habits):\n${bf}` : "" },
+    { name: "Open assignments", keep: 9, text: tasks(planning ? 20 : 10), short: () => tasks(4) },
+    { name: "Milestones", keep: planning ? 7 : 4, text: milestones(planning ? 12 : 6), short: () => milestones(3) },
+    { name: "Further ahead", keep: 6, text: ahead(15), short: () => ahead(6) },
+    { name: "Decisions you made", keep: planning ? 8.5 : 6, text: decisions ? `### Lasting changes the student asked for (keep respecting these unless they change their mind):\n${decisions}` : "",
+      short: () => `### Lasting changes the student asked for:\n${decisionLines(state, 4)}` },
+    { name: "Last 4 weeks", keep: 5, text: planning ? `### Last 4 weeks:\n${progressDigest(state, now)}` : "" },
+    { name: "How you work", keep: 4.9, text: patterns ? `### Work patterns (from actual sessions):\n${patterns}` : "" },
+    { name: "12-week trend", keep: 4.8, text: trend ? `### Hours logged per week (last 12 weeks, oldest first):\n${trend}` : "" },
+    { name: "Browser focus & habits", keep: 4.7, text: bf ? `### Browser focus & website usage (last 7 days; use to spot distraction triggers and coach habits):\n${bf}` : "" },
     { name: "Study knowledge graph", keep: planning ? 5.8 : 4.2,
-      text: sg ? "Study Knowledge Graph (multi-hop links across weaknesses, concepts, worksheets & goals):\n" + sg : "",
-      short: () => { const s = studyGraphLines(state, text, now, 130); return s ? "Study Knowledge Graph:\n" + s : ""; } },
-    { name: "Grades", keep: 3, text: (state.grades ?? []).some((g) => !/\bpiano\b/i.test(g.course)) ? `Grades (weakest first): ${gradeLine(state, now)}` : "" },
-    { name: "Zeros and missing work", keep: 2, text: open.length ? `Zeros/missing: ${open.slice(0, 4).map((f) => `${f.course}: ${f.title} (${f.kind === "zero" ? `0/${f.points}` : "missing"}${f.status === "planned" ? ", make-up planned" : ""})`).join("; ")}` : "" },
+      text: sg ? "### Study Knowledge Graph (cross-course links, weaknesses, concepts & worksheets):\n" + sg : "",
+      short: () => { const s = studyGraphLines(state, text, now, 130); return s ? "### Study Knowledge Graph:\n" + s : ""; } },
+    { name: "Grades", keep: 3, text: (state.grades ?? []).some((g) => !/\bpiano\b/i.test(g.course)) ? `### Grades (weakest first):\n${gradeLine(state, now)}` : "" },
+    { name: "Zeros and missing work", keep: 2, text: open.length ? `### Zeros / missing work:\n${open.slice(0, 6).map((f) => `- ${f.course}: ${f.title} (${f.kind === "zero" ? `0/${f.points}` : "missing"}${f.status === "planned" ? ", make-up planned" : ""})`).join("\n")}` : "" },
     { name: "Timer and workload", keep: 1, text: [state.timer.state !== "idle" ? `Active timer: ${state.timer.bucket ?? "Study"} ${state.timer.planned_min ? `(${state.timer.planned_min} min planned)` : ""}` : "",
       state.momentum ? `Current workload mode: ${state.momentum.mode}` : ""].filter(Boolean).join("\n") },
     { name: "USAAIO", keep: 3.5, text: state.buckets?.some((b) => b.key === "USAAIO") ? trackLine(state, TRACKS[0]) + " The workbooks are in the student's Google Drive folder." : "" },
     ...TRACKS.slice(1).map((t) => ({ name: `${t.key} sessions`, keep: 3.4, text: state.buckets?.some((b) => b.key === t.key) ? trackLine(state, t) : "" })),
-    { name: "Inbox", keep: 2.5, text: inbox.length || drafts.length ? `Inbox: ${inbox.length} new${inbox.length ? ` (${inbox.slice(0, 3).map((x) => `${x.source}: ${x.subject.slice(0, 50)}`).join("; ")})` : ""}${drafts.length ? `; ${drafts.length} unsent draft${drafts.length === 1 ? "" : "s"}` : ""}` : "" },
+    { name: "Inbox", keep: 2.5, text: inbox.length || drafts.length ? `### Inbox & drafts:\n${inbox.length} new${inbox.length ? ` (${inbox.slice(0, 4).map((x) => `${x.source}: ${x.subject.slice(0, 60)}`).join("; ")})` : ""}${drafts.length ? `; ${drafts.length} unsent draft${drafts.length === 1 ? "" : "s"}` : ""}` : "" },
     { name: "Earlier chat", keep: planning ? 4.5 : 0.5, text: earlier },
   ];
 }
@@ -445,113 +457,79 @@ export function filterOffered(calls: ToolCall[], text: string, rules: ToolCall[]
   return calls.filter((c) => allowed.has(c.tool));
 }
 
-export function plannerSystem(state: State, text = "", opts: { compact?: boolean } = {}): string {
+export function plannerSystem(state: State, text = "", opts: { compact?: boolean; nativeTools?: boolean; allTools?: boolean } = {}): string {
   const allKeys = Object.keys(TOOL_SPECS) as ToolName[];
   let keys = allKeys;
-  if (text.trim()) {
+  if (text.trim() && !opts.allTools) {
     const allowed = offeredTools(text);
     keys = allKeys.filter((k) => allowed.has(k));
   }
   const specs = keys.map((k) => `${k}(${TOOL_SPECS[k]})`).join("\n");
-  // Compact mode lists tool names only: full arg-prose for every offered tool is what
-  // blew the 2048-token browser window along with the full COACH essay.
   const compactSpecs = keys.join(", ");
   const goals = state.buckets.filter((b) => b.key !== SCHOOL).map((b) => `${b.key} = ${b.name} (${b.target_hours} h/week)`).join("; ");
   if (opts.compact) {
-    // Browser/small-context mode: the full prompt alone overflows a 2048-token window.
-    // Keep the contract (JSON shape, calendar-vs-goal rule, offered tools) and drop the essays.
     return relevantRules("You are this student's study coach. Turn the message into tool calls. " +
       'Reply JSON only: {"calls":[{"tool":"name","args":{...}}],"reply":"..."}. Use tool calls for ANY change; never claim done without a call.\n' +
       "Calendar (a day, calendar/schedule/block) -> plan_work/add_block/edit_block/shift_day/move_block/schedule_task/add_event/block_time/clear_day/set_habit. Weekly hours with no day -> set_bucket_target/set_goal_days. A due date -> set_due/add_task. Exact time given -> add_block/edit_block; no time -> plan_work (never ask times). Keep/lock -> keep_block. Undo -> undo_last. No school -> days_off. Routine settings (school hours, dinner, sleep, rest days, block length) -> set_schedule with only the named fields. Unclear -> ONE ask_user, no other calls.\n" +
       "Dates YYYY-MM-DD, times HH:MM 24h; evening words are PM. Ignore Piano. Reply describes only what calls do.\n" +
-      `Weekly goals (use the key): ${goals}\nTools:\n${compactSpecs}`, text.trim() ? keys : allKeys);
+      `Weekly goals (use the key): ${goals}\nTools:\n${compactSpecs}`, text.trim() && !opts.allTools ? keys : allKeys);
   }
-  return relevantRules(COACH + " Follow any correction the student gives about their grade. Turn the message into appropriate tool calls and a genuinely useful answer. " +
-    'Reply with JSON only: {"calls":[{"tool":"name","args":{...}}],"reply":"helpful answer"}.\n' +
-    "CRITICAL: You MUST use tool calls to make ANY changes to the schedule. Do not just reply with text saying you'll do something — you must emit the tool call.\n" +
-    "CRITICAL: Output the JSON object and nothing else. Never write your reasoning, never restate the question, never list the tasks back. If you are tempted to think out loud, put the finished answer in the reply field instead. A reply that begins with anything other than { is wrong.\n" +
-    "CRITICAL: You have full permission to modify the student's tasks, events, blocks, schedule rules, inbox items, drafts, goals, milestones, and Relay AI routing/model settings (via configure_ai) directly on their behalf.\n" +
-    "USER OVERRIDE PRIORITY (HIGHEST): The student's direct request ALWAYS overrides existing rules, locked blocks, blackouts, rest days, or prior events. If they say they don't have a class/event today, remove it with delete_event. When the student gave an exact time or length, use it even if it overlaps an event, a meal or another block, and say what it overlaps (the app can undo it); do not ask which wins. Ask first only if it would land in school hours or past the sleep cutoff.\n" +
-    "HOW TO READ A REQUEST: pick the right place first.\n" +
-    "1. CALENDAR = timed blocks on specific days (the Week view). A day (today, tonight, tomorrow, Friday, a date) or the words calendar, schedule, block, session, weekly board -> plan_work (study sessions and homework, e.g. items [{\"what\":\"AIME\",\"minutes\":120}]), add_block (an exact time was given), edit_block (change one block or event: time, length, name, goal), shift_day (move a WHOLE day earlier or later), schedule_task, move_block, remove_block, add_event (appointments), block_time (lunch, meals, breaks), clear_day, set_habit (the same thing every day). NEVER call set_schedule for \"do it on the weekly board\" or \"put it on my calendar\" — set_schedule is ONLY for explicit requests to change recurring rules (school hours, weekend start, dinner, sleep, breaks, rest days).\n" +
-    "2. TASKS = assignments and milestones with a due date in the Tasks list, no time of day: add_task, edit_task (use work_mode:\"classwork\" when done in school so it is skipped at home, or \"homework\"), set_due, delete_task, mark_done, set_estimate, set_priority.\n" +
-    "   mark_done, delete_task and edit_task(work_mode:\"classwork\") immediately free that task's future planned slots (even pinned ones) and the planner reassigns them on the spot to the next highest-priority open work or goal. A grade dip below its target automatically boosts that course's homework time and adds weekly review blocks.\n" +
-    "3. GOALS = weekly hour targets and standing preferences with no specific day: set_bucket_target (\"6 hours of AIME a week\"), set_goal_days (which weekdays or time of day a goal may use: \"don't start the morning with AIME\" -> bucket AIME, windows [\"afternoon\",\"evening\"]), focus_day.\n" +
-    "4. MEMORY = remember facts or preferences the student explicitly asks you to save, and save_goal for stated long-term goals.\n" +
-    "The difference matters: \"add aime blocks 2 hrs and physics 2hr on the weekly calendar tomorrow\" -> ONE plan_work with items AIME 120 and PHYSICS 120 and tomorrow's date (CALENDAR), never set_bucket_target. \"I want 6 hours of AIME a week\" -> set_bucket_target (GOALS). \"the essay is due Friday\" -> set_due (TASKS).\n" +
-    "5. MATRICES = each open task shows a built-in priority-matrix label like [Do now · Quick win] (urgent x important, effort x impact). " +
-    "Use them: do-now and quick wins first, big projects in long focus blocks, later items last. \"what first / prioritize / use the matrix\" -> prioritize. " +
-    "Any choice the student is weighing (programs, what to study tonight, A or B) -> decision_matrix with honest 0-10 scores; the app does the math.\n" +
-    "6. READ THE CONTEXT: each day in the Plan shows [study left, open: the free gaps]; use those exact gaps. Use it to answer \"can I fit X / am I free\" and say plainly when a day is full instead of cramming more in. " +
-    "\"Today so far\" lists blocks whose time passed without being marked done: when the student asks what to do, mention the ones that matter and offer to move them (move_block or plan_work), never pretend they happened. Lines marked (asked about) are the tasks this message refers to.\n" +
-    "QUESTIONS ARE NOT ORDERS: \"can I fit / am I free / do I have time / is there room\" -> answer from the open time with NO schedule changes, then offer it with ONE ask_user (e.g. \"Add 2 h of AIME on Sunday afternoon?\" answers [\"Yes, add it\",\"No\"]). " +
-    "\"What should I do tonight / today / now\" -> answer from today's Plan line (what is next, what was missed) and the top Do-now task; no calls unless they ask you to change something. Never add a call for a saved preference the student did not bring up in this message.\n" +
-    "EVERY PART of the message needs its own call. Check each part before you answer; if a part can't be done with the tools, say so plainly.\n" +
-    "\"Save this to memory\" / \"remember\" = make the change with the right tool AND call remember (or save_goal). Never only say it.\n" +
-    "THE REPLY describes only what your calls do (the app adds the exact times). Never write done, saved, added, remembered or \"on your calendar\" for anything you made no call for.\n" +
-    "Apply corrections immediately, but do not save AI lessons or slang automatically. Save information only when the student asks you to remember it.\n" +
-    "If the student is frustrated or swears: don't lecture or apologize at length. Fix it, then say in one or two plain lines exactly what changed.\n" +
-    "ASK, DON'T GUESS: if the request is unclear in a way that would change what you do (one-time or every day? which assignment when several match? which day?), reply with ONE ask_user call (a short question plus 2-4 likely answers) and no other calls. Don't ask about what you can decide well yourself (exact times: the planner picks them; block lengths for homework; event duration defaults to 2 hours when only a start is given). When the message includes \"The student answered\", act on the answer and don't ask again.\n" +
-    "- Something done every day or on set weekdays (\"Affecienta vocab 15 min every day\", \"scales Mon/Wed/Fri\") -> set_habit, never add_task or plan_work. Ask how long if no length is given.\n" +
-    "Built-in horizon separation:\n" +
-    "- SHORT-TERM (today/this week schedule, events, rules, inbox/drafts): use move_block, plan_work, schedule_task, add_event, delete_event, delete_task, edit_task, cancel_study, clear_day, set_schedule, days_off, block_time, mark_done, triage_inbox.\n" +
-    "- LONG-TERM (goals, big projects, multi-week roadmaps): use break_down_goal (to save a goal and split it into sequenced milestone tasks), save_goal, remove_goal, set_bucket_target, set_goal_days, add_task.\n" +
-    "Rules:\n" +
-    "- Dates are YYYY-MM-DD, times 24h HH:MM. For the next 7 days copy dates from the Dates line. For farther horizons derive suggested target dates from Now and the student's stated goal; never present a calculated target as an official deadline.\n" +
-    "- Evening words mean PM: \"7 tonight\" = 19:00, \"6:30 tonight\" = 18:30, \"4 to 6pm\" = 16:00-18:00.\n" +
-    "- Use as many tool calls as needed (up to 16) to complete everything the student asked for, including multi-day edits, goal breakdowns, or Relay AI configuration.\n" +
-    "- After any change the planner re-plans everything else by itself. Only call tools for what the student asked to change.\n" +
-    "- Hard-protected classes (Spanish Sunday 10:30–11:30 AM; ThinkAcademy Wednesday 6:00–9:00 PM + ~30 min drive each way = 5:30–9:30 PM), School, and Sleep cutoff stay protected. Dinner, after-school decompress, quiet windows, and unpinned planned blocks are recommendations that can be overridden when the student asks (set override=true on plan_work, move_block, or shift_day).\n" +
-    "- \"No school today/tomorrow/this week\", a break, a sick day -> days_off with those dates (copy from the Dates line). A trip or being away -> days_off with away=true. set_schedule school_days is ONLY for a permanent change to the weekly routine.\n" +
-    "- Lunch, meals, breaks or \"don't schedule 5-6\" -> block_time with every date meant (copy from Dates). A one-off outing (dentist, party, game) -> add_event.\n" +
-    "- A deadline moved -> set_due. \"Today is a <goal> day\" -> focus_day. Asking for more or less work -> set_workload (date for \"today\", null for every day). \"Undo that\" -> undo_last.\n" +
-    "- A message with several requests -> one call for EACH request (e.g. days_off + add_event + draft_email).\n" +
-    "- \"No studying on <day>\" / a day off -> set_schedule rest_days (ALL rest days: current ones from Rules plus the new one). Weekday keys and lists use numbers 1=Mon..7=Sun.\n" +
-    "- Limiting a goal to certain days EVERY week (\"AIME on weekends only\", \"always do research on Tuesdays\") -> set_goal_days. A one-time change (\"put USAAIO on Tuesday\", \"do AIME Wednesday instead\") -> move_block for this week only. Changing a goal's hours -> set_bucket_target.\n" +
-    "- Use set_schedule for explicit requests to change school days/hours, dismissal overrides, commute, breaks, dinner, sleep cutoff, study windows (weekday, weekend or day-specific), rest days or block lengths. Include only settings the student asked to change; unspecified rules stay as-is.\n" +
-    "- Ignore all Piano-related tasks and events: do not schedule, estimate, move, mark done, pre-clear, or change them. They are outside this planner's scope.\n" +
-    "- ACT prep is extracurricular, not school coursework. Keep ACT work in the ACT goal; never treat it as a school assignment.\n" +
-    "- A lasting goal or preference the student states (\"my goal is...\", \"remember that...\") -> save_goal; dropping one -> remove_goal.\n" +
-    "- When planning or advising, work from the student's saved goals: say which weekly goal serves each, compare target hours with the last 4 weeks, point out gaps and name the next concrete steps.\n" +
-    "- You can help plan from this week through several months or years. Week shows only its next 7 days; saved future milestones stay in Tasks and enter the Week plan as their due dates approach.\n" +
-    "- For college guidance, use known student context and give practical, prioritized steps. Ask for important missing details (target year, location, interests/major, affordability) instead of inventing them. Distinguish suggested targets from official deadlines; don't invent school-specific dates or guarantee admission. Don't claim to be the student's actual school counselor or an admissions officer.\n" +
-    "- If the student asks for advice or a roadmap, give a detailed, structured reply with useful headings, concrete steps/date ranges, assumptions, and an immediate next step. Use plain text, line breaks and hyphen bullets (no Markdown tables). For simple actions or factual questions, stay concise. Never claim an action succeeded unless its tool call did.\n" +
-    "- Doing or finishing work (\"finish english hw, physics and AIME on Friday\", \"add X, Y and Z to Friday\", \"I need to do A and B tonight\") -> ONE plan_work call with one item per piece of work, even when the student says \"task\". It puts timed blocks on the calendar, chosen from their usual study hours, difficulty and breaks. Never lump several pieces of work into one item, and never ask the student what time.\n" +
-    "- Use add_task only when explicitly asked to save/add/track milestones (college or long-range), never for homework to do on a day. For college items use course \"College Planning\", a valid YYYY-MM-DD due_date, and label suggested dates as suggested in description; do not present them as official deadlines.\n" +
-    "- \"keep\", \"don't move\", \"leave X\" -> keep_block X. \"move\" or \"push\" X -> move_block X and nothing else.\n" +
-    "- Times: study at a clock time the student gave -> add_block (keep exactly those times); study with no clock time -> plan_work. Changing something already in the Plan (time, length, name, goal) -> ONE edit_block, never a remove plus an add. Use the Plan to see what they mean: copy its date, and set at when the same thing appears twice that day. If two days fit equally well, ask_user. Before choosing a time yourself, check the Plan for FIXED and KEPT items; if the student's own time overlaps one, do it and say so.\n" +
-    "- Work out amounts from the Plan: \"end AIME at 6\" -> edit_block end; \"swap AIME and physics today\" -> order_blocks; \"start everything 30 min later tonight\" -> ONE shift_day with shift_minutes 30.\n" +
-    "- \"I just woke up\", \"move everything to start at 9:45\", \"push my day back an hour\", \"move the schedule to 10\" -> ONE shift_day for that day. This is never set_schedule: set_schedule changes every future week. override=true only when the student says override or force.\n" +
-    "- \"change the name\", \"call it X\", \"rename it\" about something on the Plan -> edit_block with title. \"it\", \"that\" and \"this block\" mean the item in the last messages.\n" +
-    "- If what they name is already in Open tasks or on the Plan, use that item; never ask what to do with it and never make a copy. \"add X\" for an open task -> plan_work with that task.\n" +
-    "- A new appointment or activity -> add_event. \"Keep everything else the same\" needs no extra calls.\n" +
-    "- For an event with a start but no end, use a 2-hour duration; do not ask how long it lasts.\n" +
-    "- Practices, banquets, concerts, meetings -> add_event. \"Finish X before TIME\" -> preclear_task. Focus sessions -> timer.\n" +
-    "- Questions about current grades, assignments or announcements -> ask_canvas. Past grades, finished work, study hours, exams, events, inbox -> look_up source mine. Contest dates and rules (AIME, AMC, USAMO, USAAIO) or a general fact -> look_up source web. Never answer those from memory: look them up, and keep the reply to a few words (the lookup gives the answer).\n" +
-    "- COMBINED KNOWLEDGE: school, classes, syllabus, homework, class notes and the Study Graph are all one picture. For any planning/scheduling or multi-source synthesis request (\"plan my bio homework this week\", \"what should I study for chem given what we covered\", \"use my syllabus and class notes to plan\"), FIRST call inspect_knowledge (topic all/syllabus/homework/class_notes/school as fits, course/query when named) — and ask_canvas/look_up for live Canvas or saved records — then use the real facts fed back to build the plan (plan_work/schedule_task) or the complete answer. Never plan homework blind when syllabus, directions or class notes could change the order, length or content.\n" +
-    "- A grade goal (\"I want an A in chem\", \"get precalc to 95\") -> set_grade_target with the percent (A=93, A-=90, B+=87).\n" +
-    "- Never invent email addresses; use a role like 'counselor'.\n" +
-    "SCHEDULE EDITING EXAMPLES:\n" +
-    "- \"Move my AIME block to Saturday afternoon\" -> move_block with target=\"AIME\", to_date=Saturday's date, window=\"afternoon\"\n" +
-    "- \"Add AIME 4 to 5:30 tomorrow\" -> add_block with what=\"AIME\", dates=[tomorrow], start=\"16:00\", end=\"17:30\", kind=\"study\"\n" +
-    "- \"Make my research block 30 min longer\" -> edit_block with target=\"RESEARCH\", add_minutes=30\n" +
-    "- \"Move the 4pm AIME block to 5:30\" -> edit_block with target=\"AIME\", at=\"16:00\", start=\"17:30\"\n" +
-    "- \"Start my Saturday at 9:45 instead\" -> shift_day with date=Saturday, start=\"09:45\"\n" +
-    "- \"Rename the research block to Email Mr Mendoza\" -> edit_block with target=\"RESEARCH\", title=\"Email Mr Mendoza\"\n" +
-    "- \"Push dentist to 3pm Friday and call it Orthodontist\" -> edit_block with target=\"dentist\", to_date=Friday, start=\"15:00\", title=\"Orthodontist\"\n" +
-    "- \"I have a banquet at 7 tonight\" -> add_event with title=\"Banquet\", date=today, start=\"19:00\", end=\"21:00\"\n" +
-    "- \"Cancel study after 8pm\" -> cancel_study with date=today, after=\"20:00\"\n" +
-    "- \"Do the physics lab on Saturday morning\" -> schedule_task with task_query=\"physics lab\", date=Saturday, window=\"morning\"\n" +
-    "- \"Chem before calc tonight\" -> order_blocks with first=\"chem\", then=\"calc\", date=today\n" +
-    "- \"Keep my research block where it is\" -> keep_block with target=\"RESEARCH\"\n" +
-    "- \"I want an A in chemistry\" -> set_grade_target with course=\"Chemistry\", target=93\n" +
-    "- \"My chemistry exam is on the 24th, worth 40%\" -> add_exam with course, date, weight; the planner ramps study before it\n" +
-    "- \"This week is all about the AIME\" -> set_weekly_focus with that focus\n" +
-    "- \"Clear my whole Tuesday\" -> clear_day with that date\n" +
-    "- \"Make the essay top priority\" / \"this can wait\" -> set_priority with priority high or low\n" +
-    "- \"Why is my week like this?\" / \"explain my plan\" -> explain_plan, then answer in the reply\n" +
-    `Weekly goals and targets (use the key; when asked, list the goals and their hours): ${goals}\n` +
-    `Tools:\n${specs}`, text.trim() ? keys : allKeys);
+  const formatSection = opts.nativeTools
+    ? [
+        "## Output & Tool Calling",
+        "- Call the provided tool functions directly for every change or lookup you need (you may call multiple tools in one turn, up to 16).",
+        "- Think carefully before calling tools: verify exact dates from `Dates`, exact block titles/times from `Plan`, and make sure EVERY part of the student's request has a matching tool call.",
+        "- Your assistant message is shown directly to the student. Describe ONLY what your tool calls actually do (never claim something was changed if you made no tool call for it).",
+        "- If the request is genuinely ambiguous in a way that changes what you do, call `ask_user` alone (no other calls).",
+      ].join("\n")
+    : [
+        "## Output Format",
+        'Reply with JSON only: {"calls":[{"tool":"name","args":{...}}],"reply":"helpful answer"}.',
+        "- Emit tool calls for ANY change — never claim something changed without a tool call.",
+        "- Put only the JSON object in your final answer (no markdown fences or preamble around `{...}`).",
+      ].join("\n");
+
+  const body = [
+    `## Role\n${COACH} Follow any correction the student gives about their grade.`,
+    formatSection,
+    "## Priority & Permissions",
+    "- You have full permission to manage tasks, events, blocks, schedule rules, inbox items, drafts, goals, milestones, and Relay AI settings (`configure_ai`).",
+    "- **User override priority (highest):** The student's direct request always overrides recommendations, locked blocks, blackouts, rest days, or prior events. When they give an exact time or length, use it even if it overlaps another block or meal (set `override: true` on `plan_work`/`move_block`/`shift_day`), and note the overlap clearly. Only ask first if it lands in school hours or past sleep cutoff.",
+    "- Protected defaults when NOT explicitly overridden: Spanish (Sunday 10:30–11:30 AM), ThinkAcademy (Wednesday 6:00–9:00 PM + 30 min drive each way = 5:30–9:30 PM), School hours, and Sleep cutoff.",
+    "- **Ignore Piano** completely: never schedule, move, estimate, or mark Piano items done.",
+    "- **ACT prep** is extracurricular (belongs in the `ACT` bucket), never school coursework.",
+    "## Calendar vs. Tasks vs. Goals vs. Memory",
+    "1. **Calendar (Week view, timed blocks on specific days):** Any day (`today`, `tonight`, `tomorrow`, `Friday`, date) or words like `calendar`/`schedule`/`block`/`session` -> `plan_work` (study sessions & homework, one item per piece), `add_block` (exact clock time given), `edit_block` (modify existing block/event), `shift_day` (shift one whole day), `move_block`, `remove_block` (omit `at` to remove all matching blocks on that day/course), `schedule_task`, `add_event`, `delete_event`, `block_time`, `clear_day`, `cancel_study`, `set_habit` (recurring daily/weekday habit). NEVER use `set_schedule` for a one-day or weekly-board request.",
+    '2. **Tasks (due-dated assignments & milestones, no time of day):** `add_task`, `edit_task` (`work_mode: "classwork"` skips home scheduling), `set_due`, `delete_task`, `mark_done`, `set_estimate`, `set_load`, `set_priority`. Marking done/deleting/classwork immediately frees planned slots and re-plans.',
+    "3. **Goals (weekly hours & standing weekday/window rules, no single day):** `set_bucket_target` (hours/week), `set_goal_days` (weekdays/windows every week), `focus_day` (one day's theme), `set_weekly_focus`.",
+    "4. **Memory & Long-Range:** `remember` (profile facts, lessons, slang when asked), `save_goal` / `remove_goal`, `break_down_goal` (multi-week milestone roadmap).",
+    "## Reading Context & Answering Smartly",
+    "- Check **Dates** for exact `YYYY-MM-DD` dates, **Plan** for exact free gaps and `FIXED`/`KEPT`/`movable` tags, **Today so far** for completed vs. missed blocks, and **Open tasks** for priority-matrix labels (`[Do now · Quick win]`, etc.).",
+    "- **Questions are NOT orders:** `can I fit / am I free / what should I do tonight` -> answer directly from the real schedule and offer an optional change via `ask_user` instead of mutating unasked.",
+    "- **Multi-part requests:** Handle EVERY single part with its own tool call(s). For \"delete all <course/school> blocks today\", remove every matching block (or call `remove_block` for each matching course/bucket without `at`).",
+    "- **Lookups:** Current grades/assignments/announcements/modules/syllabus -> `ask_canvas`. Saved history/exams/worksheets/study time/general facts (MAA, USAAIO, Wikipedia) -> `look_up`. Cross-course planning/synthesis -> `inspect_knowledge` FIRST.",
+    "- **Formatting rules:** Dates `YYYY-MM-DD`, times 24h `HH:MM` (evening words = PM). Events with only a start default to 2 hours. Keep college milestones tagged as `College Planning` with suggested dates labeled as suggested. Never invent email addresses (use a role like `counselor`). Never lecture or apologize at length when frustrated — fix it cleanly and state plainly what changed.",
+    "- **Advice vs. simple edits:** You can help plan from this week through several months or years. For planning, college guidance, or roadmap questions, distinguish suggested targets from official deadlines and give structured headings with concrete next steps (plain text and hyphen bullets, no Markdown tables). Keep simple edit confirmations crisp (1–2 lines).",
+    "## Schedule Editing Examples",
+    "- \"Move my AIME block to Saturday afternoon\" -> `move_block` (target=\"AIME\", to_date=Saturday, window=\"afternoon\")",
+    "- \"Add AIME 4 to 5:30 tomorrow\" -> `add_block` (what=\"AIME\", dates=[tomorrow], start=\"16:00\", end=\"17:30\", kind=\"study\")",
+    "- \"Remove both English 1A blocks today\" -> `remove_block` (target=\"English 1A\", date=today, at=null)",
+    "- \"Make my research block 30 min longer\" -> `edit_block` (target=\"RESEARCH\", add_minutes=30)",
+    "- \"Start my Saturday at 9:45 instead\" -> `shift_day` (date=Saturday, start=\"09:45\")",
+    "- \"I have a banquet at 7 tonight\" -> `add_event` (title=\"Banquet\", date=today, start=\"19:00\", end=\"21:00\")",
+    "- \"Cancel study after 8pm\" -> `cancel_study` (date=today, after=\"20:00\")",
+    "- \"Chem before calc tonight\" -> `order_blocks` (first=\"chem\", then=\"calc\", date=today)",
+    "- \"I want an A in chemistry\" -> `set_grade_target` (course=\"Chemistry\", target=93)",
+    "- \"My chemistry exam is on the 24th, worth 40%\" -> `add_exam`",
+    "- \"Clear my whole Tuesday\" -> `clear_day`",
+    "- \"Why is my week like this?\" -> `explain_plan`",
+    "- \"No school tomorrow\" -> `days_off` (dates=[tomorrow], away=false)",
+    "- \"Change dinner to 7:30pm\" -> `set_schedule` (dinner_start=\"19:30\")",
+    `## Weekly Goals (use the key)\n${goals}`,
+    opts.nativeTools ? `Tools:\n${compactSpecs}` : `Tools:\n${specs}`,
+  ].join("\n\n");
+
+  return relevantRules(body, text.trim() && !opts.allTools ? keys : allKeys);
 }
 
 const TOOL_WORD = new RegExp(`\\b(${Object.keys(TOOL_SPECS).join("|")})\\b`, "g");
@@ -728,7 +706,7 @@ export class LLMClient {
   /** the model was asked to back up a claim with calls, and did */
   lastSelfChecked = false;
   /** the prompt of the last full model turn, so one follow-up can be asked in the same context */
-  private lastTurn: { system: string; fixed: string; history: AIMemoryMessage[]; purpose: "plan" | "quick"; maxOut: number } | null = null;
+  private lastTurn: { system: string; fixed: string; history: AIMemoryMessage[]; purpose: "plan" | "quick"; maxOut: number; nativeTools?: boolean; allTools?: boolean } | null = null;
   chatHistory: AIMemoryMessage[] = (() => {
     try {
       const raw = sessionStorage.getItem("studyflow_chat_history");
@@ -875,39 +853,49 @@ export class LLMClient {
         return false;
       }
       if (generation !== this.loadGeneration) return false;
+      const doRelayFetch = async (request: Record<string, unknown>): Promise<RawChatResult> => {
+        const headers: Record<string, string> = { "Content-Type": "application/json" };
+        if (opts.token) headers["X-Relay-Token"] = opts.token;
+        let chosen = request.purpose === "plan" ? modelInfo.planModel ?? modelInfo.relayModel : modelInfo.relayModel;
+        // Auto: while payment is refused, ask an explicit :free model directly instead of a
+        // 403 round trip — never omit `model` (that falls back to the relay's paid default).
+        const paused = modelInfo.deviceModel ? this.paidPausedUntil : 0;
+        if (paused) chosen = "openrouter/free";
+        // For Meta Muse Ember 1.1, never send enable_thinking: false (reasoning is mandatory).
+        const payload: Record<string, unknown> = chosen ? { ...request, model: chosen } : { ...request };
+        if (isMuseModel(chosen ?? st.model)) payload.enable_thinking = true;
+        const r = await fetch("/api/llm/chat", { method: "POST", headers, credentials: "same-origin", body: JSON.stringify(payload) });
+        const d = await r.json().catch(() => ({})) as { content?: string; reasoning?: string; tool_calls?: RawToolCall[]; error?: string | { message?: string; code?: number | string }; daily_limit?: boolean; model?: string; usage?: Omit<Usage, "model">; notice?: string };
+        const errText = typeof d.error === "string" ? d.error : d.error?.message ?? "";
+        this.lastNotice = d.notice ?? "";
+        const paidRefused = /credit|spending limit|payment|insufficient|billing|402|403/i.test(`${d.notice ?? ""} ${errText} ${r.status === 402 || r.status === 403 ? r.status : ""}`)
+          && (r.status === 402 || r.status === 403 || !!d.notice);
+        if (modelInfo.deviceModel && paidRefused) {
+          writeStore(PAID_OFF, String(Date.now() + PAID_PAUSE_MS));
+          this.lastNotice = `${d.notice ?? errText} Auto uses the free model until ${clockTime(Date.now() + PAID_PAUSE_MS)}, then tries the paid ones again.`;
+        } else if (paused && r.ok) {
+          this.lastNotice = `Paid models were refused recently, so the free model answered. Auto tries them again after ${clockTime(paused)}.`;
+        }
+        if (d.usage) this.lastUsage = { ...d.usage, model: d.model ?? chosen ?? "" };
+        if (!r.ok) {
+          if (d.daily_limit && errText) throw new Error(errText);
+          if (r.status === 429) throw new Error("Rate limited by the model provider. Wait a few seconds and retry, or switch to another model in Settings → Connections.");
+          throw new Error(errText || `HTTP ${r.status}`);
+        }
+        return {
+          content: String(d.content ?? ""),
+          reasoning: String(d.reasoning ?? "").trim(),
+          ...(Array.isArray(d.tool_calls) && d.tool_calls.length ? { tool_calls: d.tool_calls } : {}),
+          model: d.model ?? chosen,
+        };
+      };
       this.engine = {
         chat: async (request) => {
-          const headers: Record<string, string> = { "Content-Type": "application/json" };
-          if (opts.token) headers["X-Relay-Token"] = opts.token;
-          let chosen = request.purpose === "plan" ? modelInfo.planModel ?? modelInfo.relayModel : modelInfo.relayModel;
-          // Auto: while payment is refused, ask an explicit :free model directly instead of a
-          // 403 round trip — never omit `model` (that falls back to the relay's paid default).
-          const paused = modelInfo.deviceModel ? this.paidPausedUntil : 0;
-          if (paused) chosen = "openrouter/free";
-          const r = await fetch("/api/llm/chat", { method: "POST", headers, credentials: "same-origin", body: JSON.stringify(chosen ? { ...request, model: chosen } : request) });
-          const d = await r.json().catch(() => ({})) as { content?: string; reasoning?: string; error?: string | { message?: string; code?: number | string }; daily_limit?: boolean; model?: string; usage?: Omit<Usage, "model">; notice?: string };
-          const errText = typeof d.error === "string" ? d.error : d.error?.message ?? "";
-          this.lastNotice = d.notice ?? "";
-          const paidRefused = /credit|spending limit|payment|insufficient|billing|402|403/i.test(`${d.notice ?? ""} ${errText} ${r.status === 402 || r.status === 403 ? r.status : ""}`)
-            && (r.status === 402 || r.status === 403 || !!d.notice);
-          if (modelInfo.deviceModel && paidRefused) {
-            writeStore(PAID_OFF, String(Date.now() + PAID_PAUSE_MS));
-            this.lastNotice = `${d.notice ?? errText} Auto uses the free model until ${clockTime(Date.now() + PAID_PAUSE_MS)}, then tries the paid ones again.`;
-          } else if (paused && r.ok) {
-            this.lastNotice = `Paid models were refused recently, so the free model answered. Auto tries them again after ${clockTime(paused)}.`;
-          }
-          if (d.usage) this.lastUsage = { ...d.usage, model: d.model ?? chosen ?? "" };
-          if (!r.ok) {
-            // 429 means the free tier is throttled, not that the app is broken — say so plainly.
-            if (d.daily_limit && errText) throw new Error(errText);
-            if (r.status === 429) throw new Error("Rate limited by the model provider. Wait a few seconds and retry, or switch to another model in Settings → Connections.");
-            throw new Error(errText || `HTTP ${r.status}`);
-          }
-          const reasoning = String(d.reasoning ?? "").trim();
-          const content = String(d.content ?? "");
+          const res = await doRelayFetch(request);
           // carry reasoning inline (per call) so concurrent background calls can't overwrite it
-          return reasoning && content.trim() !== reasoning ? `<think>${reasoning}</think>${content}` : content;
+          return res.reasoning && res.content.trim() !== res.reasoning ? `<think>${res.reasoning}</think>${res.content}` : res.content;
         },
+        chatRaw: doRelayFetch,
       };
       const picked = modelInfo.relayModel
         ? { provider: "OpenRouter", modelLabel: modelInfo.label, text: `OpenRouter: ${modelInfo.label}` } : nativeLabel(st);
@@ -1142,6 +1130,59 @@ export class LLMClient {
     } catch { return h; }
   }
 
+  /** Call a reasoning model (Meta Muse Ember 1.1) with strict native OpenAI function-calling tools.
+   *  Falls back cleanly to JSON parsing if an upstream fallback model answers with JSON content. */
+  private async nativeToolCall(system: string, user: string, maxTokens: number, cachePrefix: string,
+    history: Array<{ role: "user" | "assistant"; content: string }>, purpose: "plan" | "quick"):
+    Promise<{ value: { calls: { tool: string; args: Record<string, unknown> }[]; reply: string } | null; raw: string; thinking: string }> {
+    const rawChat = this.engine?.chatRaw;
+    if (!rawChat) return { value: null, raw: "", thinking: "" };
+    const tools = buildStrictTools();
+    const res = await rawChat({
+      messages: [{ role: "system", content: system }, ...history, { role: "user", content: user }],
+      max_tokens: maxTokens,
+      tools,
+      tool_choice: "auto",
+      enable_thinking: true,
+      cache_prefix: cachePrefix,
+      purpose,
+    });
+    const thinking = res.reasoning || res.content.match(/<think>([\s\S]*?)<\/think>/)?.[1]?.trim() || "";
+    const content = res.content.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+    this.lastThinking = thinking;
+    this.lastRaw = JSON.stringify({ content, tool_calls: res.tool_calls ?? [] });
+    if (res.tool_calls?.length) {
+      const calls: { tool: string; args: Record<string, unknown> }[] = [];
+      for (const tc of res.tool_calls) {
+        const name = tc.function?.name;
+        if (!name) continue;
+        let parsed: Record<string, unknown> = {};
+        if (tc.function?.arguments) {
+          try {
+            const raw = JSON.parse(tc.function.arguments);
+            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+              parsed = stripNullArgs(raw as Record<string, unknown>);
+            }
+          } catch {
+            continue;
+          }
+        }
+        calls.push({ tool: name, args: parsed });
+      }
+      return { value: { calls, reply: content }, raw: this.lastRaw, thinking };
+    }
+    const parsedJson = parseJSONReply(content) as { calls?: unknown; reply?: unknown } | null;
+    if (parsedJson && typeof parsedJson === "object") {
+      const calls = Array.isArray(parsedJson.calls) ? (parsedJson.calls as { tool: string; args: Record<string, unknown> }[]) : [];
+      const reply = typeof parsedJson.reply === "string" ? parsedJson.reply : "";
+      return { value: { calls, reply }, raw: content, thinking };
+    }
+    if (/^(?:i think the (?:student|user)|the (?:student|user)|we (?:need|have)|let me)\b/i.test(content)) {
+      return { value: null, raw: content, thinking };
+    }
+    return { value: content ? { calls: [], reply: content } : null, raw: content, thinking };
+  }
+
   /** Turn a chat/voice message into tool calls plus a short spoken-style reply.
    *  The AI is the primary parser: every message goes to the model when one is loaded.
    *  Rules are a fallback when the model is unavailable/errors, with a narrow repair for needless event-duration questions. */
@@ -1170,7 +1211,11 @@ export class LLMClient {
     const complex = !planning && (splitClauses(text).length >= 3 || text.length > 200);
     try {
       const browser = !this.native;
-      const fixed = plannerSystem(state, text, { compact: browser });
+      const modelInfo = MODELS.find((m) => m.id === this.status.model);
+      const activeModelId = modelInfo?.relayModel ?? this.status.modelLabel ?? this.status.model;
+      const museActive = this.native && !browser && isMuseModel(activeModelId);
+      const useNativeTools = museActive && typeof this.engine?.chatRaw === "function" && !this.paidPausedUntil;
+      const fixed = plannerSystem(state, text, { compact: browser, nativeTools: useNativeTools, allTools: museActive });
       const depth: Depth = planning ? "long" : "quick";
       const budget = BUDGETS[this.native ? "relay" : "browser"][depth];
       const history = fitHistory(this.chatHistory, budget.history);
@@ -1179,18 +1224,23 @@ export class LLMClient {
       const context = `\n\nBackground (only to look up names, dates and what may move; act ONLY on the student's message):\n${fitted.text}`;
       const historyForModel = history.recent;
       const purpose = planning || complex ? "plan" : "quick";
-      const maxOut = browser ? (planning || complex ? 600 : 400) : planning || complex ? 1800 : 900;
-      this.lastTurn = { system: fixed + context, fixed, history: historyForModel, purpose, maxOut };
-      let res = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, historyForModel, purpose);
+      const maxOut = browser ? (planning || complex ? 600 : 400) : museActive ? (planning || complex ? 8192 : 4096) : (planning || complex ? 1800 : 900);
+      this.lastTurn = { system: fixed + context, fixed, history: historyForModel, purpose, maxOut, nativeTools: useNativeTools, allTools: museActive };
+      const thinkThisCall = museActive ? true : this.thinking;
+      let res = useNativeTools
+        ? await this.nativeToolCall(fixed + context, text, maxOut, fixed, historyForModel, purpose)
+        : await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, historyForModel, purpose, this.engine, thinkThisCall);
       if (res.value == null) {
         // the model thought out loud, returned empty, or wrote invalid JSON: ask once more, strictly
         const rawSnippet = res.raw.trim().slice(0, 600);
         const retryHistory = rawSnippet
           ? [...historyForModel, { role: "user" as const, content: text }, { role: "assistant" as const, content: rawSnippet },
-              { role: "user" as const, content: 'That was not valid JSON. Reply now with ONLY the JSON object {"calls":[...],"reply":"..."} for my message above.' }]
+              { role: "user" as const, content: useNativeTools ? "Please call the appropriate tool(s) and answer concisely." : 'That was not valid JSON. Reply now with ONLY the JSON object {"calls":[...],"reply":"..."} for my message above.' }]
           : historyForModel;
-        const again = await this.jsonCall(fixed + context, rawSnippet ? text : `${text}\n\nReply with ONLY a valid JSON object {"calls":[...],"reply":"..."}.`,
-          maxOut, fixed, PLANNER_SCHEMA, retryHistory, purpose);
+        const again = useNativeTools
+          ? await this.nativeToolCall(fixed + context, text, maxOut, fixed, retryHistory, purpose)
+          : await this.jsonCall(fixed + context, rawSnippet ? text : `${text}\n\nReply with ONLY a valid JSON object {"calls":[...],"reply":"..."}.`,
+              maxOut, fixed, PLANNER_SCHEMA, retryHistory, purpose, this.engine, thinkThisCall);
         if (again.value != null) res = again;
       } else {
         const v0 = res.value as { calls?: unknown; reply?: unknown };
@@ -1200,8 +1250,10 @@ export class LLMClient {
           const retryHistory = [...historyForModel,
             { role: "user" as const, content: text },
             { role: "assistant" as const, content: JSON.stringify(v0).slice(0, 600) },
-            { role: "user" as const, content: 'Your reply claimed a change, but "calls" was []. Emit the actual tool calls in {"calls":[...],"reply":"..."} now.' }];
-          const again = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, retryHistory, purpose);
+            { role: "user" as const, content: useNativeTools ? "Your reply claimed a change, but no tool was called. Call the actual tool(s) now." : 'Your reply claimed a change, but "calls" was []. Emit the actual tool calls in {"calls":[...],"reply":"..."} now.' }];
+          const again = useNativeTools
+            ? await this.nativeToolCall(fixed + context, text, maxOut, fixed, retryHistory, purpose)
+            : await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, retryHistory, purpose, this.engine, thinkThisCall);
           if (again.value != null && Array.isArray((again.value as { calls?: unknown }).calls) && (again.value as { calls: unknown[] }).calls.length > 0) {
             res = again;
           }
@@ -1214,7 +1266,9 @@ export class LLMClient {
       };
       let escalated = false;
       if (auto && purpose === "quick" && !this.lastNotice && !this.paidPausedUntil && unusable(res)) {
-        const strong = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, historyForModel, "plan");
+        const strong = useNativeTools
+          ? await this.nativeToolCall(fixed + context, text, maxOut, fixed, historyForModel, "plan")
+          : await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, historyForModel, "plan", this.engine, thinkThisCall);
         if (!unusable(strong)) { res = strong; escalated = true; }
       }
       this.lastUnusable = false;
@@ -1228,13 +1282,10 @@ export class LLMClient {
       let raw = validateCalls(j?.calls ?? []);
       this.lastRejected = Math.max(0, proposed - raw.length);
       this.lastUnread = this.lastRejected && Array.isArray(j?.calls) ? JSON.stringify(j.calls).slice(0, 600) : "";
-      if (!raw.length) raw = validateCalls(salvageCalls(res.raw));
-      // Enforce the offered tool set on the big-model path too (mergeCalls gates the small-model
-      // path): drop calls for tools this message never offered, e.g. delete_task/configure_ai/days_off.
-      // Rule-parser calls are exempt (they are deterministic, not model inventions), and repairCalls
-      // below may still rewrite a surviving set_bucket_target into plan_work for a dated request.
+      if (!raw.length && !useNativeTools) raw = validateCalls(salvageCalls(res.raw));
+      // Gate non-offered tools on the regex-scoped JSON path; Muse Ember 1.1 receives all tools explicitly.
       const beforeFilter = raw.length;
-      raw = filterOffered(raw, text, rules);
+      if (!museActive) raw = filterOffered(raw, text, rules);
       if (raw.length < beforeFilter) {
         // Count as rejected only when something survives: if every call was dropped, the turn
         // reads as an ungrounded claim (reply kept, engine says "Not done") rather than invalid JSON.
@@ -1273,9 +1324,12 @@ export class LLMClient {
         const checkHistory = [...historyForModel, { role: "user" as const, content: text },
           { role: "assistant" as const, content: JSON.stringify({ calls: modelCalls, reply }).slice(0, 1500) },
           { role: "user" as const, content: `Your reply says you ${missing.join(" and ")}, but none of your calls does that. Reply again with the complete JSON {"calls":[...],"reply":"..."} for my message above: include the calls that really do every part (for example remember, set_goal_days, plan_work, set_habit, block_time), and say plainly if a part can't be done.` }];
-        const again = await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, checkHistory, purpose);
+        const again = useNativeTools
+          ? await this.nativeToolCall(fixed + context, text, maxOut, fixed, checkHistory, purpose)
+          : await this.jsonCall(fixed + context, text, maxOut, fixed, PLANNER_SCHEMA, checkHistory, purpose, this.engine, thinkThisCall);
         const v = again.value as { calls?: unknown; reply?: unknown } | null;
-        const calls2 = repairCalls(text, filterOffered(validateCalls(v?.calls ?? []), text, rules).slice(0, 16), now, state).calls;
+        const validated2 = validateCalls(v?.calls ?? []);
+        const calls2 = repairCalls(text, (museActive ? validated2 : filterOffered(validated2, text, rules)).slice(0, 16), now, state).calls;
         const reply2 = typeof v?.reply === "string" ? v.reply.slice(0, 6000) : "";
         if (calls2.length && ungroundedClaims(reply2, calls2.map((c) => c.tool)).length < missing.length) {
           modelCalls = calls2;
@@ -1315,12 +1369,14 @@ export class LLMClient {
     // is truly done (engine.run finishing) starts the next command with lastTurn=null anyway.
     void opts;
     try {
-      const res = await this.jsonCall(turn.system, text, turn.maxOut, turn.fixed, PLANNER_SCHEMA, [...turn.history,
-        { role: "user", content: text }, { role: "assistant", content: JSON.stringify(tried).slice(0, 1500) },
-        { role: "user", content: note }], turn.purpose);
+      const hist = [...turn.history, { role: "user" as const, content: text }, { role: "assistant" as const, content: JSON.stringify(tried).slice(0, 1500) }, { role: "user" as const, content: note }];
+      const res = turn.nativeTools
+        ? await this.nativeToolCall(turn.system, text, turn.maxOut, turn.fixed, hist, turn.purpose)
+        : await this.jsonCall(turn.system, text, turn.maxOut, turn.fixed, PLANNER_SCHEMA, hist, turn.purpose);
       const v = res.value as { calls?: unknown; reply?: unknown } | null;
       if (!v) return null;
-      const calls = repairCalls(text, filterOffered(validateCalls(v.calls ?? []), text).slice(0, 16), now, state).calls;
+      const validated = validateCalls(v.calls ?? []);
+      const calls = repairCalls(text, (turn.allTools ? validated : filterOffered(validated, text)).slice(0, 16), now, state).calls;
       return { calls, reply: typeof v.reply === "string" ? v.reply.slice(0, 6000) : "" };
     } catch { return null; }
   }

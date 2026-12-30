@@ -20,9 +20,10 @@ export const openTasks = (state: State): Task[] => state.tasks.filter((t) => t.s
 
 export type Depth = "quick" | "long";
 export interface Budget { context: number; history: number }
-/** Token budgets. Keep context lean via vector retrieval so small/fast models stay sharp. */
+/** Token budgets. Cloud relay (Muse Ember 1.1, 1M ctx) gets generous room so schedules, syllabi,
+ *  class notes, and goals stay intact; on-device WebLLM stays compact for its 2048-token window. */
 export const BUDGETS: Record<"relay" | "browser", Record<Depth, Budget>> = {
-  relay: { quick: { context: 3000, history: 800 }, long: { context: 3600, history: 1200 } },
+  relay: { quick: { context: 6000, history: 1600 }, long: { context: 10000, history: 2500 } },
   browser: { quick: { context: 700, history: 300 }, long: { context: 900, history: 400 } },
 };
 

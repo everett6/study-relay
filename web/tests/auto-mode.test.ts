@@ -203,20 +203,32 @@ describe("audit #524 #5/#7: trial clone + repair trace", () => {
     // shift_day ("I woke up late" + weekend_start, no permanent wording). The
     // second answer satisfies the ungrounded-claims re-ask with a grounded reply.
     let n = 0;
-    const a = await auto(undefined, () => {
+    const sent: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/llm/status") return Response.json({ ok: true, model: "free/model:free", url: "https://openrouter.ai/api/v1" });
+      const body = JSON.parse(String(init?.body)) as { model: string };
+      sent.push(body.model);
       n++;
-      if (n === 1) return JSON.stringify({
-        calls: [
-          { tool: "delete_task", args: { task_query: "essay" } },
-          { tool: "set_schedule", args: { weekend_start: "09:45" } },
-        ],
-        reply: "I shifted today's schedule to start at 9:45.",
+      if (n === 1) return Response.json({
+        model: body.model,
+        content: JSON.stringify({
+          calls: [
+            { tool: "delete_task", args: { task_query: "essay" } },
+            { tool: "set_schedule", args: { weekend_start: "09:45" } },
+          ],
+          reply: "I shifted today's schedule to start at 9:45.",
+        }),
       });
-      return JSON.stringify({ calls: [{ tool: "shift_day", args: { date: "2026-11-30", start: "09:45", override: false } }], reply: "I shifted today's schedule to start at 9:45." });
-    });
-    const r = await a.say("I woke up late, move the schedule to 9:45");
+      return Response.json({
+        model: body.model,
+        content: JSON.stringify({ calls: [{ tool: "shift_day", args: { date: "2026-11-30", start: "09:45", override: false } }], reply: "I shifted today's schedule to start at 9:45." }),
+      });
+    }));
+    const client = new LLMClient();
+    await client.load("relay:luna");
+    const r = await client.command("I woke up late, move the schedule to 9:45", defaultState(), NOW);
     expect(r.calls.some((c) => c.tool === "shift_day")).toBe(true);
-    expect(a.client.lastRepairs.some((s) => /dropped 1 call\(s\) for tools not offered/.test(s))).toBe(true);
-    expect(a.client.lastRepairs.some((s) => /became a one-day move/.test(s))).toBe(true);
+    expect(client.lastRepairs.some((s) => /dropped 1 call\(s\) for tools not offered/.test(s))).toBe(true);
+    expect(client.lastRepairs.some((s) => /became a one-day move/.test(s))).toBe(true);
   });
 });

@@ -82,3 +82,55 @@ func TestGoalsSurviveSync(t *testing.T) {
 		t.Fatalf("goals lost: %+v", got.Goals)
 	}
 }
+
+func TestMuseEmberMandatoryReasoningAndToolPassthrough(t *testing.T) {
+	var gotPayload map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"model":"meta/muse-ember-1.1","choices":[{"message":{"content":"Done.","reasoning":"Checked schedule.","tool_calls":[{"id":"c1","type":"function","function":{"name":"remove_block","arguments":"{\"target\":\"English 1A\",\"date\":\"2026-12-29\"}"}}]}}]}`)
+	}))
+	defer srv.Close()
+
+	// Verify OpenRouter Muse Ember shaping directly (never "none", generous max_tokens).
+	p := map[string]any{"max_tokens": 900, "temperature": 0.2}
+	applyOpenRouterModelParams(p, "https://openrouter.ai/api/v1", "meta/muse-ember-1.1", "quick", false, nil, 0.2, 100000)
+	if r, _ := p["reasoning"].(map[string]any); r["effort"] != "high" {
+		t.Fatalf("muse quick effort = %v, want high", p["reasoning"])
+	}
+	if p["max_tokens"] != 4096 || p["temperature"] != nil {
+		t.Fatalf("muse quick payload = %v", p)
+	}
+	p2 := map[string]any{"max_tokens": 1800, "temperature": 0.2}
+	applyOpenRouterModelParams(p2, "https://openrouter.ai/api/v1", "meta/muse-ember-1.1", "plan", true, nil, 0.2, 100000)
+	if r, _ := p2["reasoning"].(map[string]any); r["effort"] != "xhigh" {
+		t.Fatalf("muse plan effort = %v, want xhigh", p2["reasoning"])
+	}
+	if p2["max_tokens"] != 8192 {
+		t.Fatalf("muse plan max_tokens = %v, want 8192", p2["max_tokens"])
+	}
+
+	// Verify native tools / tool_calls passthrough.
+	s, _, _ := newTestServer(t, Config{})
+	s.cfg.LocalLLMURL, s.cfg.LocalLLMModel, s.cfg.LocalLLMAPIKey = srv.URL, "meta/muse-ember-1.1", "k"
+	rec := httptest.NewRecorder()
+	s.localLLMChatHTTP(rec, httptest.NewRequest("POST", "/api/llm/chat",
+		strings.NewReader(`{"messages":[{"role":"user","content":"remove english"}],"model":"meta/muse-ember-1.1","purpose":"quick","tools":[{"type":"function","function":{"name":"remove_block","strict":true,"parameters":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"],"additionalProperties":false}}}]}`)))
+	if rec.Code != 200 {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		Content   string           `json:"content"`
+		Reasoning string           `json:"reasoning"`
+		ToolCalls []map[string]any `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.Content != "Done." || out.Reasoning != "Checked schedule." || len(out.ToolCalls) != 1 {
+		t.Fatalf("unexpected response: %+v", out)
+	}
+	if ts, ok := gotPayload["tools"].([]any); !ok || len(ts) != 1 {
+		t.Fatalf("tools not forwarded upstream: %+v", gotPayload)
+	}
+}

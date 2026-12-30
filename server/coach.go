@@ -764,6 +764,50 @@ var sharedLLMClient = &http.Client{
 	},
 }
 
+// applyOpenRouterModelParams configures reasoning effort, temperature, and generous output
+// token budgets for OpenRouter models. Muse Ember 1.1 requires reasoning to remain enabled
+// (supported efforts: minimal|low|medium|high|xhigh|max; never "none") and shares max_tokens
+// between reasoning and output.
+func applyOpenRouterModelParams(payload map[string]any, baseURL, model, purpose string, thinking bool, explicitThinking *bool, temp float64, effCtx int) {
+	if !strings.Contains(baseURL, "openrouter.ai") {
+		return
+	}
+	if isMuseEmber(model) {
+		delete(payload, "temperature")
+		effort := "high"
+		minOut := 4096
+		if purpose == "plan" {
+			effort = "xhigh"
+			minOut = 8192
+		}
+		if effCtx > 0 && minOut > effCtx {
+			minOut = effCtx
+		}
+		if cur, ok := payload["max_tokens"].(int); !ok || cur < minOut {
+			payload["max_tokens"] = minOut
+		}
+		payload["reasoning"] = map[string]any{"effort": effort}
+		return
+	}
+	if smallPaidModel(model) {
+		delete(payload, "temperature")
+		effort := "low"
+		if !thinking {
+			effort = "none"
+		} else if purpose == "plan" {
+			effort = "medium"
+		}
+		payload["reasoning"] = map[string]any{"effort": effort}
+		return
+	}
+	payload["temperature"] = temp
+	if (explicitThinking != nil && *explicitThinking) || (explicitThinking == nil && purpose == "plan") {
+		payload["reasoning"] = map[string]any{"enabled": true}
+	} else {
+		delete(payload, "reasoning")
+	}
+}
+
 func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Messages       []map[string]any `json:"messages"`
@@ -771,6 +815,8 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		MaxTokens      int              `json:"max_tokens"`
 		Model          string           `json:"model"`
 		ResponseFormat map[string]any   `json:"response_format"`
+		Tools          []map[string]any `json:"tools"`
+		ToolChoice     any              `json:"tool_choice"`
 		EnableThinking *bool            `json:"enable_thinking"`
 		JSONSchema     string           `json:"json_schema"`
 		Purpose        string           `json:"purpose"` // quick | plan
@@ -898,30 +944,27 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 			payload["max_tokens"] = bumped
 		}
 	}
+	if len(in.Tools) > 0 && apiKey != "" {
+		payload["tools"] = in.Tools
+		if in.ToolChoice != nil {
+			payload["tool_choice"] = in.ToolChoice
+		} else {
+			payload["tool_choice"] = "auto"
+		}
+	}
 	if schema != nil && !isCloudLLM(baseURL) && !t.fallback {
 		// llama.cpp constrains the reply to this grammar, which is what makes a small model reliable
 		payload["response_format"] = map[string]any{"type": "json_object", "schema": schema}
 	}
+	thinking := in.EnableThinking == nil || *in.EnableThinking
 	if apiKey == "" {
 		payload["options"] = map[string]any{"num_ctx": effCtx}
 		// local thinking models (Qwen3/Jan) otherwise spend the whole token budget thinking and return no text
 		if in.EnableThinking == nil || !*in.EnableThinking {
 			payload["reasoning_effort"] = "none"
 		}
-	} else if strings.Contains(baseURL, "openrouter.ai") && ((in.EnableThinking != nil && *in.EnableThinking) || (in.EnableThinking == nil && in.Purpose == "plan")) {
-		payload["reasoning"] = map[string]any{"enabled": true}
-	}
-	thinking := in.EnableThinking == nil || *in.EnableThinking
-	if strings.Contains(baseURL, "openrouter.ai") && smallPaidModel(model) {
-		// they take no temperature; reasoning is billed, so only planning gets more than a little
-		delete(payload, "temperature")
-		effort := "low"
-		if !thinking {
-			effort = "none"
-		} else if in.Purpose == "plan" {
-			effort = "medium"
-		}
-		payload["reasoning"] = map[string]any{"effort": effort}
+	} else {
+		applyOpenRouterModelParams(payload, baseURL, model, in.Purpose, thinking, in.EnableThinking, temp, effCtx)
 	}
 	raw, _ := json.Marshal(payload)
 	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
@@ -1017,23 +1060,7 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 			payload["model"] = alt
 			delete(payload, "models")
 			if strings.Contains(baseURL, "openrouter.ai") {
-				if smallPaidModel(alt) {
-					delete(payload, "temperature")
-					effort := "low"
-					if !thinking {
-						effort = "none"
-					} else if in.Purpose == "plan" {
-						effort = "medium"
-					}
-					payload["reasoning"] = map[string]any{"effort": effort}
-				} else {
-					payload["temperature"] = temp
-					if thinking {
-						payload["reasoning"] = map[string]any{"enabled": true}
-					} else {
-						delete(payload, "reasoning")
-					}
-				}
+				applyOpenRouterModelParams(payload, baseURL, alt, in.Purpose, thinking, in.EnableThinking, temp, effCtx)
 			} else {
 				payload["temperature"] = temp
 			}
@@ -1045,8 +1072,10 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			lastAltErr = nil
-			if (resp2.StatusCode == http.StatusBadRequest || resp2.StatusCode == http.StatusUnprocessableEntity) && payload["response_format"] != nil {
+			if (resp2.StatusCode == http.StatusBadRequest || resp2.StatusCode == http.StatusUnprocessableEntity) && (payload["response_format"] != nil || payload["tools"] != nil) {
 				delete(payload, "response_format")
+				delete(payload, "tools")
+				delete(payload, "tool_choice")
 				raw, _ = json.Marshal(payload)
 				resp3, body3, err3 := sendReq(raw)
 				if err3 != nil {
@@ -1088,21 +1117,11 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		if fb := openRouterFallbacks(baseURL, def, os.Getenv("LOCAL_LLM_FALLBACKS")); len(fb) > 1 {
 			payload["models"] = fb
 		}
-		// Apply smallPaidModel shaping on this path too (they reject temperature).
-		if strings.Contains(baseURL, "openrouter.ai") && smallPaidModel(def) {
-			delete(payload, "temperature")
-			effort := "low"
-			if !thinking {
-				effort = "none"
-			} else if in.Purpose == "plan" {
-				effort = "medium"
-			}
-			payload["reasoning"] = map[string]any{"effort": effort}
+		// Apply unified OpenRouter model shaping on this fallback path too.
+		if strings.Contains(baseURL, "openrouter.ai") {
+			applyOpenRouterModelParams(payload, baseURL, def, in.Purpose, thinking, in.EnableThinking, temp, effCtx)
 		} else {
 			payload["temperature"] = temp
-			if thinking && strings.Contains(baseURL, "openrouter.ai") {
-				payload["reasoning"] = map[string]any{"enabled": true}
-			}
 		}
 		raw, _ = json.Marshal(payload)
 		resp2, body2, err2 := sendReq(raw)
@@ -1147,8 +1166,9 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		} `json:"error"`
 		Choices []struct {
 			Message struct {
-				Content   string `json:"content"`
-				Reasoning string `json:"reasoning"`
+				Content   string           `json:"content"`
+				Reasoning string           `json:"reasoning"`
+				ToolCalls []map[string]any `json:"tool_calls"`
 			} `json:"message"`
 		} `json:"choices"`
 	}
@@ -1168,6 +1188,7 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reasoning := strings.TrimSpace(out.Choices[0].Message.Reasoning)
 	content := out.Choices[0].Message.Content
+	toolCalls := out.Choices[0].Message.ToolCalls
 	answered := model
 	if out.Model != "" {
 		answered = out.Model
@@ -1180,6 +1201,9 @@ func (s *Server) localLLMChatHTTP(w http.ResponseWriter, r *http.Request) {
 		"reasoning":      reasoning,
 		"model":          answered,
 		"context_window": ctxLen,
+	}
+	if len(toolCalls) > 0 {
+		res["tool_calls"] = toolCalls
 	}
 	if notice != "" {
 		res["notice"] = notice

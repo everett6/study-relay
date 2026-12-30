@@ -46,9 +46,15 @@ type UsageTotal struct {
 	Cost             float64 `json:"cost"`
 }
 
+// isMuseEmber is true for Meta Muse Ember models, which require reasoning to stay on
+// (supported efforts: minimal|low|medium|high|xhigh|max) and support strict tool calling.
+func isMuseEmber(model string) bool {
+	return strings.Contains(strings.ToLower(model), "muse-ember")
+}
+
 // smallPaidModel is true for the small paid models the app offers (they share request quirks).
 func smallPaidModel(model string) bool {
-	return strings.Contains(model, "muse-ember") || strings.Contains(model, "claude-haiku-5") || strings.Contains(model, "gpt-6-luna")
+	return isMuseEmber(model) || strings.Contains(model, "claude-haiku-5") || strings.Contains(model, "gpt-6-luna")
 }
 
 // paymentRefused is a refusal because the account or key has no money for this model.
