@@ -4605,7 +4605,7 @@ function parentLinkSection(): HTMLElement {
   const out = h("input", { readonly: true, hidden: true, "aria-label": "Mom's link" }) as HTMLInputElement;
   const offBtn = h("button", { type: "button", class: "btn ghost sm", hidden: true }, "Turn off") as HTMLButtonElement;
   const show = (on: boolean) => {
-    info.textContent = on ? "On. Her link is her sign-in: she sees your next 7 days, weekly goal hours and what's due, and can add tasks and appointments. She can't change or delete anything, or see notes, grades, inbox or AI chats. A new link signs her old one out."
+    info.textContent = on ? "On. Her link is her sign-in: she sees your next 7 days, weekly goal hours and what's due, and can add tasks and appointments. She can't change or delete anything, or see notes, grades, inbox or AI chats. She opens the link once; after that her phone also remembers it at /parent. A new link signs her old one out."
       : "Off. Make a link to give your mom her own view of your schedule and progress, where she can add tasks and appointments.";
     offBtn.hidden = !on;
   };

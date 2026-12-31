@@ -279,7 +279,9 @@ button{margin-top:1rem;padding:.75rem;border:0;border-radius:8px;background:#2f5
 <div class="row"><div><label for="es">Start</label><input id="es" type="time"></div><div><label for="ee">End</label><input id="ee" type="time"></div></div></div>
 <button>Add</button><p id="msg" role="status"></p></form></div>
 <script>
-var tok=location.hash.slice(1),H={"Content-Type":"application/json","X-Parent-Token":tok};
+// the full link is needed once: this phone keeps the key, so the short address works afterwards
+var tok=location.hash.slice(1);try{if(tok)localStorage.setItem("parent_key",tok);else tok=localStorage.getItem("parent_key")||""}catch(e){}
+var H={"Content-Type":"application/json","X-Parent-Token":tok};
 function $(id){return document.getElementById(id)}
 function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
 function hm(s){var h=+s.slice(11,13),m=s.slice(14,16);return ((h+11)%12+1)+":"+m+(h<12?" AM":" PM")}
@@ -1557,7 +1559,9 @@ button{margin-top:1rem;padding:.75rem;border:0;border-radius:8px;background:#2f5
 <div class="quick" id="quick"></div></div>
 <button>Add</button><p id="msg" role="status"></p></form></div>
 <script>
-var tok=location.hash.slice(1),H={"Content-Type":"application/json","X-Linked-Token":tok};
+// the full link is needed once: this phone keeps the key, so the short address works afterwards
+var tok=location.hash.slice(1);try{if(tok)localStorage.setItem("linked_key",tok);else tok=localStorage.getItem("linked_key")||""}catch(e){}
+var H={"Content-Type":"application/json","X-Linked-Token":tok};
 function $(id){return document.getElementById(id)}
 function el(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
 function hm(s){var h=+s.slice(11,13),m=s.slice(14,16);return ((h+11)%12+1)+":"+m+(h<12?" AM":" PM")}
