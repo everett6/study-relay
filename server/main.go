@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -69,6 +70,7 @@ type Server struct {
 	client      *http.Client
 	sse         *mcpSessions
 	static      fs.FS
+	gzipped     sync.Map // path -> []byte: each embedded file is compressed once, at the best level
 	oauth       *oauthStore
 	login       loginLimiter
 	parentLogin loginLimiter
@@ -822,9 +824,15 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", ct)
 			w.Header().Set("Content-Encoding", "gzip")
 			w.Header().Set("Vary", "Accept-Encoding")
-			gz, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
-			_, _ = gz.Write(data)
-			_ = gz.Close()
+			packed, ok := s.gzipped.Load(p)
+			if !ok {
+				var buf bytes.Buffer
+				gz, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+				_, _ = gz.Write(data)
+				_ = gz.Close()
+				packed, _ = s.gzipped.LoadOrStore(p, buf.Bytes())
+			}
+			_, _ = w.Write(packed.([]byte))
 			return
 		}
 	}

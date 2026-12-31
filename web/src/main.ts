@@ -22,9 +22,7 @@ import { ICON, btn, closeTopSheet, confetti, confirmSheet, h, hasOpenSheet, ring
 import { TRACKS, currentDay, dayLink, doneDays, driveFolderUrl, phaseOf, roadmapUrl, setDone, trackFor, type Track, type TrackDay } from "./core/tracks";
 import { renderTaskWorksheetBar, renderWorksheetEditorForm, renderWorksheetsPanel } from "./app/worksheetsView";
 import { assignWorksheetAsTask, buildTrackDriveSeed, createOrUpdateWorksheet, deleteWorksheetItem, downloadWorksheetFile, extractDriveFolderId, fetchWorksheets, syncDriveWorksheets, uploadWorksheetFile, type DriveFolderItem, type DriveStatusInfo, type WorksheetItem } from "./app/worksheetsApi";
-import { openExtensionSheet } from "./app/extensionView";
-import { openStudyGraphSheet } from "./app/studyGraphView";
-import { distillTranscriptWithModel, openClassNotes, type ClassNoteNode } from "./app/classNotes";
+import type { ClassNoteNode } from "./app/classNotes";
 import { safeHref } from "./core/urls";
 import { buildStudyGraph } from "./core/studyGraph";
 import { linkedAccountsSection } from "./app/linkedAccountsView";
@@ -557,6 +555,10 @@ function winsTodayCount(s: State, today: string): number {
   return doneBlocks + doneSteps + doneSess;
 }
 
+/** Screens only some visits need are downloaded when first opened, so the app itself loads sooner. */
+const later = <T,>(part: Promise<T>, open: (m: T) => unknown): void =>
+  void part.then(open, () => toast("Couldn't open that. Check your connection and reload the page.", "warn"));
+
 function openClassNotesModal(): void {
   // Seed concept nodes from the Study Graph (curated concepts + persisted lecture nodes)
   // so the first Whisper chunk already knows the class vocabulary.
@@ -579,7 +581,7 @@ function openClassNotesModal(): void {
         last_seen_at: typeof n.meta?.lastSeenAt === "string" ? n.meta.lastSeenAt : undefined,
       }));
   } catch { /* graph priming is best-effort; server nodes still load in the sheet */ }
-  void openClassNotes(classNames(store.state), {
+  later(import("./app/classNotes"), ({ openClassNotes, distillTranscriptWithModel }) => openClassNotes(classNames(store.state), {
     initialNodes,
     // Knowledge wiring (optional deps; harmless if the sheet doesn't support them yet).
     initialProfiles: store.state.teacher_profiles ?? [],
@@ -610,7 +612,7 @@ function openClassNotesModal(): void {
       } catch { /* fall back to direct markdown prompt */ }
       return distillTranscriptWithModel(transcript, opts.model, opts.className, api);
     },
-  });
+  }));
 }
 
 async function openHomeworkDistillSheet(t: Task): Promise<void> {
@@ -4561,7 +4563,7 @@ function openProtectedBlocks() {
 }
 
 function openStudyGraph() {
-  openStudyGraphSheet({
+  later(import("./app/studyGraphView"), ({ openStudyGraphSheet }) => openStudyGraphSheet({
     state: () => store.state,
     now,
     sheet,
@@ -4592,7 +4594,7 @@ function openStudyGraph() {
       openTaskId = taskId;
       render();
     },
-  });
+  }));
 }
 
 function classNames(s: State): string[] {
@@ -4682,13 +4684,13 @@ function openSettings() {
         class: "btn",
         onclick: () => {
           close();
-          openExtensionSheet({
+          later(import("./app/extensionView"), ({ openExtensionSheet }) => openExtensionSheet({
             sheet,
             toast,
             api,
             state: store.state,
             onSaved: () => { void store.pull(); },
-          });
+          }));
         },
       }, "Focus Extension & Website Insights…"),
       btn("btn ghost", () => { close(); void openSetupWizard(); }, "Setup Wizard")),
